@@ -58,6 +58,7 @@ docker build -t loke-bench .         # pinned environment
 benchmarks/
   lib/result.py     numeric result sink and its guards (VM1.1)
   results/          recorded measurements, JSON Lines, git-ignored
+  cb1/              correctness-benchmark harness, three arms, paired statistics (CB1.2-CB1.5); no model run yet
   toon/             serialisation baselines — B1/B2/B3 measured with real tokenisers (VM1.7)
 ```
 

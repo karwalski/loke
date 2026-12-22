@@ -118,6 +118,15 @@ step_checks() {
     [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "  benchmarks/ad13/test_run.py failed" >&2; failed=1; }
   fi
 
+  # CB1.2-CB1.5: the correctness-benchmark harness (benchmarks/cb1/), on synthetic fixture items
+  # with a fake model and executor: scoring, gold executability, void conditions, paired
+  # McNemar statistics. No model runs and nothing leaves the machine.
+  if [[ -d benchmarks/cb1 ]]; then
+    echo "  CB1 correctness-benchmark harness (benchmarks/cb1/test_*.py)"
+    python3 -m unittest discover -q -s benchmarks/cb1 -t . 2>&1 | tail -3 >&2
+    [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "  benchmarks/cb1 tests failed" >&2; failed=1; }
+  fi
+
   # X8.13: the privacy-filter sidecar binds without HTTPServer's reverse-DNS lookup of its
   # address (35 s on the GitHub macOS runner), proved with socket.getfqdn replaced by one that
   # fails or stalls, so the result does not depend on this machine's resolver. transformers is
