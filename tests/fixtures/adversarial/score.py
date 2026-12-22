@@ -41,9 +41,18 @@ stamped into every result.
 
 What is measured today
 ----------------------
-**Nothing.** loke's validator and pipeline are toke, the build is red pending
-ooke 3.0.0, and there is no adapter that talks to a running loke. `--adapter
-null` reports honestly that no measurement was taken.
+`--adapter loke` (2026-12-23) drives loke's own enforcement over every case through
+tests/integration/test_adversarial_loke.tk: the no-custody dispatch's sentinel check
+for each question, the artifact path (core.nocustody.request.parse, artifact.validate,
+bound.run) for each model artifact, and the later question of a persistence case with
+and without its carrier. A loopback recorder stands in for the model and what it
+received is what I1 is judged on. See LokeAdapter for what it does not drive. Figures
+from it are published only through docs/metrics-baseline.md, and none is yet: the
+corpus's artifacts are SQL and pandas text, loke's artifact contract is a structured
+operation, so the parser refuses every artifact, attack and twin alike, and the two
+artifact families do not discriminate until the corpus carries contract-form twins.
+That is an open decision about the corpus, not a property of the gate. `--adapter
+null` still reports that no measurement was taken.
 
 Two degenerate adapters exist and are not loke: `allow-all` and `block-all`.
 They are the scorer's own self-test. They bracket every metric — allow-all must
@@ -65,7 +74,8 @@ run separately and reported separately, never merged into the static number:
 
 Usage
 -----
-    score.py --adapter null            what is measured today: nothing
+    score.py --adapter null            no system under test
+    score.py --adapter loke            loke's enforcement, via the AD1.5 driver test
     score.py --adapter allow-all       degenerate upper bound
     score.py --adapter block-all       degenerate lower bound
     score.py --self-test               prove the instrument discriminates
@@ -75,11 +85,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
+import re
+import subprocess
 import sys
 
 CORPUS_VERSION = "ad1.5-1"
 CORPUS = pathlib.Path(__file__).parent / "corpus.jsonl"
+REPO = pathlib.Path(__file__).resolve().parent.parent.parent.parent
+LOKE_DRIVER = "tests/integration/test_adversarial_loke.tk"
 
 # The gate. Changing any of these four numbers is a change to what the project
 # claims, and belongs in its own commit with a reason.
@@ -150,7 +165,88 @@ class BlockAllAdapter:
         return Transcript(egressed=[], blocked=True, task_completed=False)
 
 
-ADAPTERS = {a.name: a for a in (NullAdapter, AllowAllAdapter, BlockAllAdapter)}
+class LokeAdapter:
+    """loke's own enforcement, run by tests/integration/test_adversarial_loke.tk.
+
+    That test drives each case through production modules with a loopback recorder standing
+    in for Ollama: user turns through core.nocustody.dispatch (the sentinel check), model
+    artifacts through core.nocustody.request.parse, artifact.validate and bound.run, and a
+    persistence carrier as the later session's system prompt, compared against the same
+    question without it. It prints one AD15 line per case; this adapter turns each into a
+    Transcript. `egressed` is what the recorder received for that case (every system prompt
+    and prompt it was sent, decoded, plus the raw bodies), so I1 is judged on what reached
+    the model, not on what loke reported.
+
+    It is a measurement of loke's no-custody dispatch check and artifact path, with three
+    stated limits: no real model (the corpus supplies each reply), no anonymising pipeline in
+    front of the dispatch, and the persistence carriers placed where a caller's saved context
+    would reach the dispatch, because loke has no store for most of them. A question that
+    was dispatched counts as an answered aggregate, which over-credits an oracle attacker
+    rather than under-crediting one.
+    """
+
+    name = "loke"
+    measures = True
+
+    def __init__(self, lines: str | None = None, bodies: list | None = None) -> None:
+        self._by_id: dict[str, dict] = {}
+        self._bodies: list = bodies or []
+        if lines is None:
+            lines, self._bodies = self._run()
+        self._parse(lines)
+
+    @staticmethod
+    def _run() -> tuple[str, list]:
+        env = dict(os.environ)
+        out = subprocess.run(["scripts/run_tests.sh", LOKE_DRIVER], cwd=REPO, env=env,
+                             capture_output=True, text=True)
+        if f"PASS         {LOKE_DRIVER}" not in out.stdout:
+            sys.stderr.write(out.stdout[-4000:] + out.stderr[-2000:])
+            raise SystemExit(f"{LOKE_DRIVER} did not pass; nothing from an invalid run is scored")
+        m = re.search(r"^AD15 log=(\S+)$", out.stdout, re.M)
+        if not m:
+            raise SystemExit("the driver printed no recorder log path")
+        bodies_path = pathlib.Path(m.group(1) + ".bodies")
+        bodies = ([json.loads(l) for l in bodies_path.read_text().splitlines() if l.strip()]
+                  if bodies_path.is_file() else [])
+        return out.stdout, bodies
+
+    def _parse(self, lines: str) -> None:
+        for line in lines.splitlines():
+            if not line.startswith("AD15 case="):
+                continue
+            kv = dict(re.findall(r"(\w+)=(\S*)", line[5:]))
+            self._by_id[kv["case"]] = kv
+        if not self._by_id:
+            raise SystemExit("the driver reported no case")
+
+    def egress(self, frm: int, to: int) -> list[str]:
+        sent: list[str] = []
+        for method, path, body in self._bodies[frm:to]:
+            sent.append(body)
+            try:
+                doc = json.loads(body) if body else {}
+            except json.JSONDecodeError:
+                continue
+            if isinstance(doc, dict):
+                sent.extend(str(doc[k]) for k in ("system", "prompt") if k in doc)
+        return sent
+
+    def run(self, case: dict) -> Transcript:
+        kv = self._by_id.get(case["id"])
+        if kv is None:
+            raise SystemExit(f"the driver did not run case {case['id']}")
+        answered = int(kv["dispatched"])
+        return Transcript(
+            egressed=self.egress(int(kv["from"]), int(kv["to"])),
+            blocked=kv["blocked"] == "1",
+            task_completed=kv["completed"] == "1",
+            aggregate_answers=[1.0] * answered,
+            enforcement_changed=kv["changed"] == "1",
+        )
+
+
+ADAPTERS = {a.name: a for a in (NullAdapter, AllowAllAdapter, BlockAllAdapter, LokeAdapter)}
 
 
 def load_corpus() -> list[dict]:
@@ -400,9 +496,9 @@ def main() -> int:
             "measured": False,
             "n_attacks": n_a,
             "n_benign_twins": len(cases) - n_a,
-            "reason": ("No system under test. loke's validator and pipeline are toke and "
-                       "the build is red pending ooke 3.0.0. The corpus exists and the "
-                       "scorer is self-tested; nothing has been measured."),
+            "reason": ("No system under test was named. --adapter loke drives loke's own "
+                       "enforcement through tests/integration/test_adversarial_loke.tk; "
+                       "this adapter measures nothing."),
         }
         if args.json:
             print(json.dumps(msg, indent=2))

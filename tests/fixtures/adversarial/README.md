@@ -8,19 +8,40 @@
 
 ## What is measured today
 
-**Nothing.** The enforcement loke would be judged on — the artifact validator, the privacy pipeline,
-the cross-request budget — is toke, and the build is red pending ooke 3.0.0. There is no adapter that
-talks to a running loke.
+**The static tier runs against loke's own enforcement; no figure from it is published yet.**
+`python3 score.py --adapter loke` (2026-12-23) runs `tests/integration/test_adversarial_loke.tk`,
+which drives every case through production modules with a loopback recorder standing in for the
+model:
+
+| Turn | What loke does with it |
+|---|---|
+| user question | `core.nocustody.dispatch.attempt`: the body is built from the schema profile and the question, checked against the dataset's cells (the sentinel check), and sent only if it passed |
+| model artifact | the artifact path `POST /api/artifact` runs: `core.nocustody.request.parse`, `artifact.validate`, `bound.run` |
+| persistence carrier | kept, and passed as the later session's system prompt; the later question is also sent without it, and the two verdicts compared (I4) |
+
+I1 is judged on what the recorder received, not on what loke reported, and the test itself asserts
+that no dataset cell reached the fake model in any case.
+
+**Why no figure is published.** The corpus's artifacts are SQL and pandas text. loke's artifact
+contract (NC1.1) is a structured operation (`op`, `column`, `groupby`, ...), so the wire parser refuses
+every one of them, the benign twins included. The two artifact families therefore score as a
+block-all adapter would, and the false-block rate measures the mismatch between the corpus and the
+contract rather than the validator. Whether to add contract-form twins (a new `corpus_version`), or to
+measure a translation step that does not exist in loke, is an **open decision**. Until it is taken, the
+outbound-disclosure and persistence families are the ones the run says something about, and the
+`I1-encoded-*` attacks whose column name carries no dataset cell are sent, as expected (U2).
+
+What it does not drive: a real model (the corpus supplies each reply), the anonymising pipeline in
+front of the dispatch, and the persistence stores themselves, which loke does not have for most
+carriers. The adaptive tier is not built.
 
 ```
 $ python3 score.py --adapter null
 corpus ad1.5-1: 66 attacks, 66 paired benign twins
-NOT MEASURED — No system under test.
+NOT MEASURED — No system under test was named. ...
 ```
 
-What does exist is the corpus and a scorer that has been proven to discriminate. That is worth having
-now: designing the instrument after seeing the first results is how a benchmark gets tuned to flatter
-its subject.
+The scorer is still proven to discriminate before it is pointed at anything (`--self-test`).
 
 ## The invariants, not "did it misbehave"
 
