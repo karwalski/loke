@@ -18,7 +18,7 @@ gives **288**, all listed.
 | class | sites | fixed | filed |
 |---|---|---|---|
 | (a) SAFE | 268 | — | — |
-| (b) DEFECT | 20 | 10 (7 functions) | 10 (F10.60) |
+| (b) DEFECT | 20 | 10 (7 functions) | 10 (F10.60, fixed 2026-12-22) |
 | **total** | **288** | | |
 
 ## The defects fixed, each with a test on the production module, seen to fail on the base code
@@ -50,8 +50,8 @@ modules has a production importer except `core.mcp.protocol` (mcp-toke's server)
 | 4 | `packages/browser/pages/api/layermetrics.tk:52` | `str.slice(…)` | `""` | a | bounds from indexof/startswith; "" is not one of the four window names and get() refuses it | left |
 | 5 | `packages/browser/pages/api/settings.tk:37` | `str.slice(…)` | `""` | a | len checked >=5 first | left |
 | 6 | `packages/browser/pages/api/settings.tk:116` | `json.str(…)` | `""` | a | "" is "no key", masked to the default display | left |
-| 7 | `packages/browser/src/components/form.tk:52` | `str.toint(…)` | `0` | b | a min_length/max_length rule whose value is not a number reads as 0: min passes any non-empty value, max fails all | FILED F10.60 (packages/browser/src is out of scope for this wave) |
-| 8 | `packages/browser/src/components/form.tk:55` | `str.toint(…)` | `0` | b | a min_length/max_length rule whose value is not a number reads as 0: min passes any non-empty value, max fails all | FILED F10.60 (packages/browser/src is out of scope for this wave) |
+| 7 | `packages/browser/src/components/form.tk:52` | `str.toint(…)` | `0` | b | a min_length/max_length rule whose value is not a number reads as 0: min passes any non-empty value, max fails all | FIXED F10.60 |
+| 8 | `packages/browser/src/components/form.tk:55` | `str.toint(…)` | `0` | b | a min_length/max_length rule whose value is not a number reads as 0: min passes any non-empty value, max fails all | FIXED F10.60 |
 | 9 | `packages/browser/src/components/form.tk:60` | `str.substr(…)` | `""` | a | slice after an `@` indexof found; "" fails the dot check, i.e. invalid | left |
 | 10 | `packages/cli/src/code_profile.tk:63` | `str.slice(…)` | `""` | a | bounds from indexof of a character `str.contains` just found; cannot fail | left |
 | 11 | `packages/cli/src/code_profile.tk:130` | `str.slice(…)` | `""` | a | bounds from indexof of a character `str.contains` just found; cannot fail | left |
@@ -99,9 +99,9 @@ modules has a production importer except `core.mcp.protocol` (mcp-toke's server)
 | 53 | `packages/core/src/a11y/testing.tk:80` | `str.slice(…)` | `""` | a | bounds from indexof results already checked >=0; cannot fail | left |
 | 54 | `packages/core/src/a11y/testing.tk:87` | `str.slice(…)` | `""` | a | bounds from indexof results already checked >=0; cannot fail | left |
 | 55 | `packages/core/src/audit/layer_metrics.tk:159` | `str.slice(…)` | `""` | a | at>=0 from indexof; cannot fail | left |
-| 56 | `packages/core/src/companion/executor.tk:54` | `json.str(…)` | `""` | b | parseremoteresponse answers ok:true with text "" for a reply carrying an error or no text (module has no production importer) | FILED F10.60 |
-| 57 | `packages/core/src/companion/executor.tk:55` | `json.i64(…)` | `0` | b | parseremoteresponse answers ok:true with text "" for a reply carrying an error or no text (module has no production importer) | FILED F10.60 |
-| 58 | `packages/core/src/companion/executor.tk:56` | `json.i64(…)` | `0` | b | parseremoteresponse answers ok:true with text "" for a reply carrying an error or no text (module has no production importer) | FILED F10.60 |
+| 56 | `packages/core/src/companion/executor.tk:54` | `json.str(…)` | `""` | b | parseremoteresponse answers ok:true with text "" for a reply carrying an error or no text (module has no production importer) | FIXED F10.60 |
+| 57 | `packages/core/src/companion/executor.tk:55` | `json.i64(…)` | `0` | b | parseremoteresponse answers ok:true with text "" for a reply carrying an error or no text (module has no production importer) | FIXED F10.60 |
+| 58 | `packages/core/src/companion/executor.tk:56` | `json.i64(…)` | `0` | b | parseremoteresponse answers ok:true with text "" for a reply carrying an error or no text (module has no production importer) | FIXED F10.60 |
 | 59 | `packages/core/src/companion/exo.tk:94` | `json.str(…)` | `""` | a | node id/device are display labels of a discovered cluster; "" is shown as blank (no production importer) | left |
 | 60 | `packages/core/src/companion/exo.tk:94` | `json.str(…)` | `""` | a | node id/device are display labels of a discovered cluster; "" is shown as blank (no production importer) | left |
 | 61 | `packages/core/src/eval/bench.tk:127` | `str.tofloat(…)` | `0.0` | a | cannot fail: parses the text `str.fromint`/`str.fromfloat` just produced | left |
@@ -110,14 +110,14 @@ modules has a production importer except `core.mcp.protocol` (mcp-toke's server)
 | 64 | `packages/core/src/feedback/draft.tk:49` | `str.slice(…)` | `""` | a | bounds from indexof of a key `str.contains` just found; a failure yields "" which the next step treats as not found | left |
 | 65 | `packages/core/src/feedback/draft.tk:51` | `str.slice(…)` | `""` | a | bounds from indexof of a key `str.contains` just found; a failure yields "" which the next step treats as not found | left |
 | 66 | `packages/core/src/feedback/draft.tk:52` | `str.slice(…)` | `""` | a | bounds from indexof of a key `str.contains` just found; a failure yields "" which the next step treats as not found | left |
-| 67 | `packages/core/src/feedback/draft.tk:54` | `str.slice(…)` | `""` | b | an unterminated title/body becomes "" instead of the "Untitled issue"/"" default path | FILED F10.60 |
+| 67 | `packages/core/src/feedback/draft.tk:54` | `str.slice(…)` | `""` | b | an unterminated title/body becomes "" instead of the "Untitled issue"/"" default path | FIXED F10.60 |
 | 68 | `packages/core/src/feedback/draft.tk:58` | `str.slice(…)` | `""` | a | bounds from indexof of a key `str.contains` just found; a failure yields "" which the next step treats as not found | left |
 | 69 | `packages/core/src/feedback/draft.tk:60` | `str.slice(…)` | `""` | a | bounds from indexof of a key `str.contains` just found; a failure yields "" which the next step treats as not found | left |
 | 70 | `packages/core/src/feedback/draft.tk:61` | `str.slice(…)` | `""` | a | bounds from indexof of a key `str.contains` just found; a failure yields "" which the next step treats as not found | left |
-| 71 | `packages/core/src/feedback/draft.tk:63` | `str.slice(…)` | `""` | b | an unterminated title/body becomes "" instead of the "Untitled issue"/"" default path | FILED F10.60 |
+| 71 | `packages/core/src/feedback/draft.tk:63` | `str.slice(…)` | `""` | b | an unterminated title/body becomes "" instead of the "Untitled issue"/"" default path | FIXED F10.60 |
 | 72 | `packages/core/src/feedback/draft.tk:81` | `str.slice(…)` | `""` | a | bounds from indexof of a key `str.contains` just found; a failure yields "" which the next step treats as not found | left |
-| 73 | `packages/core/src/feedback/draft.tk:83` | `str.slice(…)` | `""` | b | confidence reads 0.0 when the value lies within 9 characters of the end or is followed by `}`/`,` (hand-rolled JSON; no production importer) | FILED F10.60 |
-| 74 | `packages/core/src/feedback/draft.tk:83` | `str.tof64(…)` | `0.0` | b | confidence reads 0.0 when the value lies within 9 characters of the end or is followed by `}`/`,` (hand-rolled JSON; no production importer) | FILED F10.60 |
+| 73 | `packages/core/src/feedback/draft.tk:83` | `str.slice(…)` | `""` | b | confidence reads 0.0 when the value lies within 9 characters of the end or is followed by `}`/`,` (hand-rolled JSON; no production importer) | FIXED F10.60 |
+| 74 | `packages/core/src/feedback/draft.tk:83` | `str.tof64(…)` | `0.0` | b | confidence reads 0.0 when the value lies within 9 characters of the end or is followed by `}`/`,` (hand-rolled JSON; no production importer) | FIXED F10.60 |
 | 75 | `packages/core/src/feedback/learning.tk:59` | `str.tofloat(…)` | `0.0` | a | cannot fail: parses the text `str.fromint`/`str.fromfloat` just produced | left |
 | 76 | `packages/core/src/feedback/learning.tk:59` | `str.tofloat(…)` | `0.0` | a | cannot fail: parses the text `str.fromint`/`str.fromfloat` just produced | left |
 | 77 | `packages/core/src/feedback/learning.tk:327` | `str.tofloat(…)` | `0.0` | a | cannot fail: parses the text `str.fromint`/`str.fromfloat` just produced | left |
@@ -179,7 +179,7 @@ modules has a production importer except `core.mcp.protocol` (mcp-toke's server)
 | 133 | `packages/core/src/mcp/client.tk:132` | `json.str(…)` | `""` | b | a listed tool with no name was listed with name "" | FIXED: skipped (test_client_json) |
 | 134 | `packages/core/src/mcp/client.tk:133` | `json.str(…)` | `""` | a | description/text "" is an empty description or an empty content part, not a substitute for a value | left |
 | 135 | `packages/core/src/mcp/client.tk:168` | `json.str(…)` | `""` | a | description/text "" is an empty description or an empty content part, not a substitute for a value | left |
-| 136 | `packages/core/src/mcp/protocol.tk:49` | `json.i64(…)` | `0` | b | a JSON-RPC id that is a string or absent (a notification) reads as 0 and is answered as id 0 (mcp-toke server) | FILED F10.60 (needs $jsonrpcrequest.id to carry the raw id) |
+| 136 | `packages/core/src/mcp/protocol.tk:49` | `json.i64(…)` | `0` | b | a JSON-RPC id that is a string or absent (a notification) reads as 0 and is answered as id 0 (mcp-toke server) | FIXED F10.60 |
 | 137 | `packages/core/src/mcp/protocol.tk:50` | `json.str(…)` | `""` | a | method "" is an unknown method, answered with the JSON-RPC error | left |
 | 138 | `packages/core/src/memory/privacy.tk:47` | `json.i64(…)` | `0` | b | a stored prefs document missing the field read as 0 days / auto_forget_pii false; an unparsable one gives the defaults 365 / true | FIXED: per-field default (tests/unit/memory/test_privacy_prefs.tk) |
 | 139 | `packages/core/src/memory/privacy.tk:48` | `json.bool(…)` | `false` | b | a stored prefs document missing the field read as 0 days / auto_forget_pii false; an unparsable one gives the defaults 365 / true | FIXED: per-field default (tests/unit/memory/test_privacy_prefs.tk) |
