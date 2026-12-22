@@ -1,0 +1,376 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=packages.moke.tests.testfinancebudget;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=json:std.json;
+i=jx:shared.jsonobj;
+i=math:std.math;
+i=ft:moke.finance.types;
+i=mp:moke.finance.mapping;
+i=ci:moke.finance.csvimport;
+i=fs:moke.finance.structure;
+i=fd:moke.finance.dedup;
+i=fc:moke.finance.category;
+i=bg:moke.finance.budget;
+
+(* One ground-truth row, amount in cents. *)
+t=$truthrow{date:str;merchant:str;category:str;cents:i64};
+
+(* MK21.8 - budget review and planning, against the real moke.finance.budget.
+
+   The session is built the way the workspace builds it: both MK21.12 CSV fixtures read by
+   moke.finance.csvimport, their proposed mappings confirmed and applied, structured by
+   moke.finance.structure and deduplicated by moke.finance.dedup, leaving 217 transactions
+   from 2026-04-01 to 2026-08-29. Category assignments are made by hand here, from a merchant
+   table written in this file, so the test does not depend on MK21.7.
+
+   Every expected figure is computed again in this file from tests/fixtures/bank-statements/
+   ground-truth.json, a path that shares nothing with the module: the ground truth's own
+   category field, its own amounts (rounded to cents), and the overlap the fixture declares
+   (the anz statement's first 47 rows are the westpac statement's last 47). A few anchors
+   were also computed by an independent Python pass over the same file (2026-12-23) and are
+   written as numbers: the two recurring payments and the projection.
+
+   Synthetic data only. Nothing is printed or written: every assertion message is fixed
+   text. *)
+
+f=bytesof(name:str):@(byte){
+  <mt file.readbytes("tests/fixtures/bank-statements/\(name)") {
+    $ok:b b;
+    $fileerr:e @()
+  }
+};
+
+f=imported(name:str;ncols:i64):$importresult{
+  let raw=ci.readcsv(name;bytesof(name));
+  <mp.applymapping(raw;mp.confirm(raw.mapping;ncols))
+};
+
+(* The categories the user gave each merchant, by hand. Deliberately not the default ten:
+   categories are the user's own names. *)
+f=catfor(merchant:str):str{
+  let table=@(
+    @("RENT PAYMENT AGENT";"housing");
+    @("OPAL TOP UP";"transport");
+    @("AMPOL 4455 ALEXANDRIA";"transport");
+    @("CITY DENTAL GROUP";"health");
+    @("PRICELINE PHARMACY 882";"health");
+    @("NEWTOWN MEDICAL CENTRE";"health");
+    @("SALARY EXAMPLE PTY LTD";"income");
+    @("SQ *THE LOCAL CAFE";"eating out");
+    @("UBER *EATS SYDNEY";"eating out");
+    @("BODY CORPORATE LEVY";"home");
+    @("BUNNINGS 3099";"home");
+    @("KMART 1188";"home");
+    @("TELSTRA CORP LTD";"utilities");
+    @("ORIGIN ENERGY BPAY";"utilities");
+    @("TRANSFER TO SAVINGS";"transfer");
+    @("AIRBNB * HMXY2R";"travel");
+    @("QANTAS AIRWAYS";"travel");
+    @("COLES 5678 NEWTOWN";"groceries");
+    @("WOOLWORTHS 1234 SYDNEY";"groceries");
+    @("SPORTSBET PTY LTD";"gambling");
+    @("SPOTIFY P2B4C5D6";"subscriptions");
+    @("NETFLIX.COM";"subscriptions")
+  );
+  let out=mut."";
+  lp(let i=0;i<table.len;i=i+1){
+    let row:@str=table.get(i);
+    if(str.eq(row.get(0);merchant)){out=row.get(1)}el{}
+  };
+  <out
+};
+
+(* By-hand assignments for every transaction, except those whose merchant is skip. *)
+f=assignall(txs:@$transaction;skip:str):@$categoryassignment{
+  let out=mut.@();
+  lp(let i=0;i<txs.len;i=i+1){
+    let tx:$transaction=txs.get(i);
+    let c=catfor(tx.merchant);
+    if(str.len(c)>0 && !str.eq(tx.merchant;skip)){
+      out=out.push($categoryassignment{txindex:i;category:c;ruleid:"";how:"user"})
+    }el{
+      out=out.push(fc.uncategorised(i))
+    }
+  };
+  <out
+};
+
+(* ── The independent reference, from ground-truth.json ─────────────────────────────── *)
+
+f=truthfile(name:str):@$truthrow{
+  let text=mt file.read("tests/fixtures/bank-statements/ground-truth.json") {
+    $ok:s s;
+    $fileerr:e "{}"
+  };
+  (* jx.nested matches "key": with no space, and the fixture is written with one. *)
+  let doc=mt json.dec(str.replace(text;"\": ";"\":")) {
+    $ok:o o;
+    $jsonerr:e $jsonval{raw:"{}"}
+  };
+  let arr=mt json.arr(jx.nested(doc;"ground_truth");name) {
+    $ok:a a;
+    $jsonerr:e @()
+  };
+  let out=mut.@();
+  lp(let i=0;i<arr.len;i=i+1){
+    let tr=arr.get(i);
+    let d=mt json.str(tr;"date") {$ok:s s; $jsonerr:e "?"};
+    let mc=mt json.str(tr;"merchant") {$ok:s s; $jsonerr:e "?"};
+    let cg=mt json.str(tr;"category") {$ok:s s; $jsonerr:e "?"};
+    let amt=mt json.f64(tr;"amount") {$ok:v v; $jsonerr:e 0.0};
+    out=out.push($truthrow{date:d;merchant:mc;category:cg;cents:math.round(amt*100.0) as i64})
+  };
+  <out
+};
+
+(* The westpac rows, then the anz rows after the 47 the fixture declares shared. *)
+f=truth():@$truthrow{
+  let wp=truthfile("westpac-shaped.csv");
+  let az=truthfile("anz-shaped.csv");
+  let out=mut.wp;
+  lp(let i=47;i<az.len;i=i+1){out=out.push(az.get(i))};
+  <out
+};
+
+f=refmonth(r:$truthrow):str{
+  <mt str.slice(r.date;0;7){$ok:v v;$err:e ""}
+};
+
+(* Debits (positive cents) in category and month; category "" counts every debit. *)
+f=refspend(rows:@$truthrow;category:str;month:str):i64{
+  let sum=mut.0;
+  lp(let i=0;i<rows.len;i=i+1){
+    let r:$truthrow=rows.get(i);
+    if(r.cents<0 && str.eq(refmonth(r);month) && (str.len(category)==0 || str.eq(r.category;category))){sum=sum-r.cents}el{}
+  };
+  <sum
+};
+
+f=refnet(rows:@$truthrow;month:str):i64{
+  let sum=mut.0;
+  lp(let i=0;i<rows.len;i=i+1){
+    let r:$truthrow=rows.get(i);
+    if(str.eq(refmonth(r);month)){sum=sum+r.cents}el{}
+  };
+  <sum
+};
+
+f=refmerchantspend(rows:@$truthrow;merchant:str;month:str):i64{
+  let sum=mut.0;
+  lp(let i=0;i<rows.len;i=i+1){
+    let r:$truthrow=rows.get(i);
+    if(r.cents<0 && str.eq(refmonth(r);month) && str.eq(r.merchant;merchant)){sum=sum-r.cents}el{}
+  };
+  <sum
+};
+
+(* ── Checks over outputs ───────────────────────────────────────────────────────────── *)
+
+(* A figure keeps the contract: a known state, and no value unless resolved. *)
+f=honest(f1:$financefigure):bool{
+  <fc.isprovenancestate(f1.state) && (str.eq(f1.state;"resolved") || f1.cents==0) && str.len(f1.method)>0
+};
+
+f=findline(lines:@$budgetline;category:str;month:str):$budgetline{
+  let none=fc.nodatafigure("";"");
+  let out=mut.$budgetline{category:"";month:"";spent:none;budget:none;remaining:none;status:""};
+  lp(let i=0;i<lines.len;i=i+1){
+    let l:$budgetline=lines.get(i);
+    if(str.eq(l.category;category) && str.eq(l.month;month)){out=l}el{}
+  };
+  <out
+};
+
+(* The import lines of the module's source: what it can reach. *)
+f=importlines(path:str):@str{
+  let src=mt file.read(path) {$ok:s s; $fileerr:e ""};
+  let lines=str.split(src;"\n");
+  let out=mut.@();
+  lp(let i=0;i<lines.len;i=i+1){
+    let ln=str.trim(lines.get(i));
+    if(str.startswith(ln;"i=")){out=out.push(ln)}el{}
+  };
+  <out
+};
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+
+  (* ── the session, through the real import, structuring and deduplication *)
+  let wp=fs.structure(imported("westpac-shaped.csv";5));
+  let az=fs.structure(imported("anz-shaped.csv";3));
+  let joined=mut.wp.transactions;
+  lp(let i=0;i<az.transactions.len;i=i+1){joined=joined.push(az.transactions.get(i))};
+  let txs=fd.visible(fd.dedupe(joined));
+  if(t.assert(wp.transactions.len==130 && az.transactions.len==134 && txs.len==217;"the session is 217 transactions after the 47 shared rows fold")){pass=pass+1}el{fail=fail+1};
+  let ref=truth();
+  if(t.assert(ref.len==217;"the reference is 217 ground-truth rows")){pass=pass+1}el{fail=fail+1};
+
+  let assigns=assignall(txs;"");
+  let cover=bg.coverageof(txs);
+  let p0:$period=cover.get(0);
+  if(t.assert(cover.len==1 && str.eq(p0.from;"2026-04-01") && str.eq(p0.to;"2026-08-29");"coverage runs from the earliest to the latest transaction")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(bg.monthcoverage("2026-04";cover);"full") && str.eq(bg.monthcoverage("2026-08";cover);"partial") && str.eq(bg.monthcoverage("2026-09";cover);"none");"April is full, August partial (data ends on the 29th), September none")){pass=pass+1}el{fail=fail+1};
+
+  (* ── spend by category and month *)
+  let table=bg.spendtable(txs;assigns;cover);
+  let full=@("2026-04";"2026-05";"2026-06";"2026-07");
+  let checked=mut.0;
+  let wrong=mut.0;
+  let augbad=mut.0;
+  let dishonest=mut.0;
+  lp(let i=0;i<table.len;i=i+1){
+    let row:$categoryspend=table.get(i);
+    let sp:$financefigure=row.spent;
+    if(!honest(sp)){dishonest=dishonest+1}el{};
+    if(str.eq(row.month;"2026-08")){
+      if(str.eq(sp.state;"unresolved") && sp.cents==0){}el{augbad=augbad+1}
+    }el{
+      checked=checked+1;
+      if(str.eq(sp.state;"resolved") && sp.cents==refspend(ref;row.category;row.month)){}el{wrong=wrong+1}
+    }
+  };
+  if(t.assert(table.len==60 && checked==48;"twelve categories in use across five months")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(wrong==0;"every full month's category spend is resolved and equals the ground truth's")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(augbad==0;"every August figure is unresolved with no value: the statements stop before the month does")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(dishonest==0;"every spend figure has a known state, a method, and no value unless resolved")){pass=pass+1}el{fail=fail+1};
+  let tj=bg.spend(txs;assigns;cover;"transfer";"2026-06");
+  if(t.assert(str.eq(tj.state;"resolved") && tj.cents==0;"a full, categorised month with no spend in a category is a resolved 0")){pass=pass+1}el{fail=fail+1};
+
+  let sums=bg.monthsummaries(txs;assigns;cover);
+  let netwrong=mut.0;
+  lp(let i=0;i<4;i=i+1){
+    let s:$monthsummary=sums.get(i);
+    let mo:str=full.get(i);
+    if(str.eq(s.month;mo) && str.eq(s.coverage;"full") && s.net.cents==refnet(ref;mo) && s.spent.cents==refspend(ref;"";mo) && str.eq(s.uncategorised.state;"resolved") && s.uncategorised.cents==0){}el{netwrong=netwrong+1}
+  };
+  let aug:$monthsummary=sums.get(4);
+  if(t.assert(sums.len==5 && netwrong==0;"each full month's spend and net flow match the ground truth, with nothing uncategorised")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(aug.coverage;"partial") && str.eq(aug.net.state;"unresolved") && aug.net.cents==0 && str.eq(aug.spent.state;"unresolved");"the partial month's totals are unresolved")){pass=pass+1}el{fail=fail+1};
+
+  (* ── uncategorised spending makes a month's category figures unresolved *)
+  let spotify="SPOTIFY P2B4C5D6";
+  let partly=assignall(txs;spotify);
+  let apr=bg.spend(txs;partly;cover;"groceries";"2026-04");
+  let may=bg.spend(txs;partly;cover;"groceries";"2026-05");
+  if(t.assert(str.eq(apr.state;"unresolved") && apr.cents==0 && str.eq(may.state;"resolved") && may.cents==refspend(ref;"groceries";"2026-05");"an uncategorised debit in April leaves April's groceries unresolved and May's resolved")){pass=pass+1}el{fail=fail+1};
+  let psum:$monthsummary=bg.monthsummaries(txs;partly;cover).get(0);
+  if(t.assert(str.eq(psum.uncategorised.state;"resolved") && psum.uncategorised.cents==refmerchantspend(ref;spotify;"2026-04") && psum.uncategorised.cents==11168;"April's uncategorised spend is resolved and is the one uncategorised payment")){pass=pass+1}el{fail=fail+1};
+  let dup=assigns.push($categoryassignment{txindex:0;category:"other";ruleid:"";how:"user"}).push($categoryassignment{txindex:9999;category:"groceries";ruleid:"";how:"user"});
+  let cs=bg.categoriesof(txs;dup);
+  if(t.assert(str.eq(cs.get(0);"other") && cs.len==217;"the last assignment for a transaction wins and one outside the list is ignored")){pass=pass+1}el{fail=fail+1};
+
+  (* ── explicit statement periods with a gap: the gap month has no data *)
+  let gap=@($period{from:"2026-04-01";to:"2026-04-30"};$period{from:"2026-06-01";to:"2026-08-31"});
+  let gm=bg.spend(txs;assigns;gap;"housing";"2026-05");
+  let ga=bg.spend(txs;assigns;gap;"housing";"2026-08");
+  if(t.assert(str.eq(gm.state;"no-data") && gm.cents==0 && str.eq(ga.state;"resolved") && ga.cents==refspend(ref;"housing";"2026-08");"a month no period covers is no-data; a stated full August resolves")){pass=pass+1}el{fail=fail+1};
+
+  (* ── trend against a user-set budget *)
+  let budgets=@($budgetamount{category:"groceries";cents:50000};$budgetamount{category:"housing";cents:215000};$budgetamount{category:"health";cents:70000});
+  let lines=bg.budgettrend(txs;assigns;cover;budgets);
+  if(t.assert(lines.len==15;"three budgets across five months")){pass=pass+1}el{fail=fail+1};
+  let g4=findline(lines;"groceries";"2026-04");
+  let g5=findline(lines;"groceries";"2026-05");
+  if(t.assert(str.eq(g4.status;"within") && g4.remaining.cents==50000-refspend(ref;"groceries";"2026-04") && str.eq(g4.remaining.state;"resolved");"April groceries are within budget, with the remainder resolved")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(g5.status;"over") && g5.remaining.cents==50000-refspend(ref;"groceries";"2026-05") && g5.remaining.cents<0;"May groceries are over budget")){pass=pass+1}el{fail=fail+1};
+  let h8=findline(lines;"health";"2026-08");
+  let r8=findline(lines;"housing";"2026-08");
+  let r7=findline(lines;"housing";"2026-07");
+  if(t.assert(str.eq(h8.status;"over") && str.eq(h8.spent.state;"unresolved") && str.eq(h8.remaining.state;"unresolved") && h8.remaining.cents==0 && refspend(ref;"health";"2026-08")>70000;"health in the partial August is already over budget, and its figures stay unresolved")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(r8.status;"unresolved") && refspend(ref;"housing";"2026-08")<215000 && str.eq(r7.status;"over") && refspend(ref;"housing";"2026-07")>215000;"housing under budget so far in a partial month is unresolved, not within")){pass=pass+1}el{fail=fail+1};
+  let lbad=mut.0;
+  lp(let i=0;i<lines.len;i=i+1){
+    let l:$budgetline=lines.get(i);
+    if(!honest(l.spent) || !honest(l.budget) || !honest(l.remaining)){lbad=lbad+1}el{}
+  };
+  if(t.assert(lbad==0;"every budget figure keeps the provenance contract")){pass=pass+1}el{fail=fail+1};
+
+  (* ── largest movers *)
+  let mv=bg.movers(txs;assigns;cover;"2026-05";"2026-06");
+  let m0:$mover=mv.get(0);
+  let m1:$mover=mv.get(1);
+  let eo=refspend(ref;"eating out";"2026-06")-refspend(ref;"eating out";"2026-05");
+  let tr=refspend(ref;"travel";"2026-06")-refspend(ref;"travel";"2026-05");
+  if(t.assert(mv.len==12 && str.eq(m0.category;"eating out") && m0.change.cents==eo && eo==(0-98149);"eating out is the largest mover from May to June, down by the ground truth's change")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(m1.category;"travel") && m1.change.cents==tr && str.eq(m1.change.state;"resolved");"travel is second")){pass=pass+1}el{fail=fail+1};
+  let ordered=mut.true;
+  lp(let i=1;i<mv.len;i=i+1){
+    let a:$mover=mv.get(i-1);
+    let b:$mover=mv.get(i);
+    if(bg.absval(a.change.cents)<bg.absval(b.change.cents)){ordered=false}el{}
+  };
+  if(t.assert(ordered;"movers are ranked by size of change")){pass=pass+1}el{fail=fail+1};
+  let late=bg.movers(txs;assigns;cover;"2026-06";"2026-08");
+  let unranked=mut.0;
+  lp(let i=0;i<late.len;i=i+1){
+    let x:$mover=late.get(i);
+    if(str.eq(x.change.state;"unresolved") && x.change.cents==0){unranked=unranked+1}el{}
+  };
+  if(t.assert(late.len==12 && unranked==12;"no change into the partial August is ranked or given a value")){pass=pass+1}el{fail=fail+1};
+
+  (* ── recurring payments *)
+  let rec=bg.findrecurring(txs);
+  let rent:$recurring=rec.get(0);
+  let pay:$recurring=rec.get(1);
+  if(t.assert(rec.len==2;"exactly two recurring payments are found in the fixtures")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(rent.merchant;"RENT PAYMENT AGENT") && str.eq(rent.cadence;"monthly") && str.eq(rent.direction;"debit") && rent.count==5 && str.eq(rent.firstdate;"2026-04-01") && str.eq(rent.lastdate;"2026-08-01") && rent.typical.cents==(0-216335) && str.eq(rent.typical.state;"resolved");"rent is monthly, five payments, typical the median")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(pay.merchant;"SALARY EXAMPLE PTY LTD") && str.eq(pay.cadence;"fortnightly") && str.eq(pay.direction;"credit") && pay.count==5 && str.eq(pay.firstdate;"2026-07-02") && pay.typical.cents==297491;"salary is fortnightly from the week-long break on 2 July, five payments")){pass=pass+1}el{fail=fail+1};
+  let mart="EXAMPLE MART";
+  let gym="EXAMPLE GYM";
+  let bakery="EXAMPLE BAKERY";
+  let wk=@(
+    synth("2026-01-05";mart;0-1000);synth("2026-01-12";mart;0-1050);synth("2026-01-19";mart;0-980);synth("2026-01-26";mart;0-1000);
+    synth("2026-01-06";gym;0-500);synth("2026-01-13";gym;0-500);synth("2026-01-20";gym;0-800);
+    synth("2026-01-07";bakery;0-300);synth("2026-01-14";bakery;0-300)
+  );
+  let wr=bg.findrecurring(wk);
+  let w0:$recurring=wr.get(0);
+  if(t.assert(wr.len==1 && str.eq(w0.cadence;"weekly") && w0.count==4 && w0.typical.cents==(0-1000);"a weekly run is found; an amount over 10 percent off the median and a run of two are not")){pass=pass+1}el{fail=fail+1};
+
+  (* ── projected position *)
+  let start=fc.resolvedfigure("closing balance";640080;"the anz statement's stated closing balance");
+  let pj=bg.project(txs;cover;start;1);
+  let refavg=refnet(ref;"2026-05")+refnet(ref;"2026-06")+refnet(ref;"2026-07");
+  if(t.assert(pj.history.len==3 && str.eq(pj.history.get(0);"2026-07") && str.eq(pj.history.get(2);"2026-05");"the history is the three most recent full months, not the partial August")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(refavg==(0-182272) && pj.average.cents==(0-60757) && str.eq(pj.position.state;"resolved") && pj.position.cents==579323;"the projection is the closing balance plus the rounded mean monthly net flow")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(bg.rounddiv(0-5;2)==(0-3) && bg.rounddiv(5;2)==3 && bg.rounddiv(0-4;3)==(0-1) && bg.rounddiv(0-182272;3)==(0-60757);"the mean rounds half away from zero, to the cent")){pass=pass+1}el{fail=fail+1};
+  let pj3=bg.project(txs;cover;start;3);
+  if(t.assert(pj3.position.cents==640080+3*(0-60757);"three months ahead is three times the mean")){pass=pass+1}el{fail=fail+1};
+  let pu=bg.project(txs;cover;fc.unresolvedfigure("closing balance";"statement does not reconcile");1);
+  let pn=bg.project(txs;cover;fc.nodatafigure("closing balance";"no balance");1);
+  if(t.assert(str.eq(pu.position.state;"unresolved") && pu.position.cents==0 && str.eq(pn.position.state;"no-data");"an unresolved start gives an unresolved projection, a missing one no data")){pass=pass+1}el{fail=fail+1};
+  let pw=bg.project(wp.transactions;bg.coverageof(wp.transactions);start;1);
+  if(t.assert(str.eq(pw.position.state;"unresolved") && pw.position.cents==0 && pw.history.len==2;"two full months are too little history: unresolved")){pass=pass+1}el{fail=fail+1};
+  let lb=bg.latestbalance(wp.transactions);
+  let lz=bg.latestbalance(az.transactions);
+  if(t.assert(str.eq(lb.state;"resolved") && lb.cents==465106 && str.eq(lz.state;"unresolved") && lz.cents==0;"the westpac balance column gives the closing balance; anz has none, so unresolved")){pass=pass+1}el{fail=fail+1};
+
+  (* ── no figure can come from a model: the module reaches only std.str and the contracts *)
+  let imps=importlines("packages/moke/src/finance/budget.tk");
+  let allowed=@("i=str:std.str;";"i=ft:moke.finance.types;";"i=fc:moke.finance.category;");
+  let stray=mut.0;
+  lp(let i=0;i<imps.len;i=i+1){
+    let ln:str=imps.get(i);
+    let ok=mut.false;
+    lp(let k=0;k<allowed.len;k=k+1){
+      if(str.eq(ln;allowed.get(k))){ok=true}el{}
+    };
+    if(!ok){stray=stray+1}el{}
+  };
+  if(t.assert(imps.len==3 && stray==0;"moke.finance.budget imports only std.str and the finance contracts: no http, provider or model module")){pass=pass+1}el{fail=fail+1};
+
+  <fail
+};
+
+(* A synthetic transaction for the recurring rule's edge cases. *)
+f=synth(date:str;merchant:str;cents:i64):$transaction{
+  let none:@$sourceloc=@();
+  <$transaction{date:date;amountcents:cents;merchant:merchant;description:merchant;balancecents:0;hasbalance:false;currency:"";rowindex:0;source:ft.noloc();path:"csv";confidence:1.0;mergenote:"";mergedfrom:none}
+};
