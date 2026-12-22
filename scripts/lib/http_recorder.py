@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """A local HTTP server that records EVERY request it receives, whatever the method. (VM1.6e)
 
-Usage: http_recorder.py <log-file> <port-file> [answer|garbage|silent|echo|mcpecho|analyzepast|harness] [<cert.pem> <key.pem>]
+Usage: http_recorder.py <log-file> <port-file> [answer|garbage|silent|echo|mcpecho|analyzepast|harness|financecat] [<cert.pem> <key.pem>]
 
 It binds a port the OS hands out on 127.0.0.1 and writes the number to <port-file> once it
 is listening, so a test needs no fixed port and two runs cannot collide. Each request is
@@ -112,6 +112,15 @@ MODELS = [m for m in os.environ.get("RECORDER_MODELS", "fake:latest").split(",")
 # to load does, in any mode. The request is still recorded. So a test can see a fallback
 # chain's first local hop fail and its next answer, judged on what each received.
 FAIL_MODELS = [m for m in os.environ.get("RECORDER_FAIL_MODELS", "").split(",") if m]
+
+# MK21.7: `financecat` answers /api/generate as a model asked for a category taxonomy and
+# keyword rules would, in the line format moke.finance.categorise asks for: two category lines,
+# three rules (one for chemists, which the test's sentinel merchant is), and two lines that are
+# not rules (an unknown match kind, a missing keyword), which the parser must drop. It never
+# saw a merchant: its keywords are generic words.
+FINANCECAT = ("category|health\ncategory|pets\nrule|contains|health|chemist\n"
+              "rule|prefix|transport|uber\nrule|regex|dining|.*cafe.*\nrule|exact|dining|\n"
+              "rule|contains|pets|vet clinic")
 
 # Presidio's /analyze answer for "Jane Citizen" at the start of the text, and the NER model's
 # reply, which Ollama wraps as message.content.
@@ -394,6 +403,9 @@ class H(http.server.BaseHTTPRequestHandler):
             self._send({"response": "pipeline-answer"})
         elif p == "/api/generate" and MODE in ("echo", "harness"):
             self._send({"model": "fake", "response": "echo: " + _field(body, "prompt"), "done": True,
+                        "prompt_eval_count": 12, "eval_count": 9})
+        elif p == "/api/generate" and MODE == "financecat":
+            self._send({"model": "fake", "response": FINANCECAT, "done": True,
                         "prompt_eval_count": 12, "eval_count": 9})
         elif p == "/api/generate":
             self._send({"model": "fake", "response": "generated-by-recorder", "done": True})

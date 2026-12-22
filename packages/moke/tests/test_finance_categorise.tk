@@ -1,0 +1,222 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=packages.moke.tests.testfinancecategorise;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=process:std.process;
+i=ft:moke.finance.types;
+i=fc:moke.finance.category;
+i=mp:moke.finance.mapping;
+i=ci:moke.finance.csvimport;
+i=fs:moke.finance.structure;
+i=cg:moke.finance.categorise;
+
+(* MK21.7 - categorisation without disclosure, against the production moke.finance.categorise.
+
+   The transactions are built through the real pipeline: westpac-shaped.csv from
+   tests/fixtures/bank-statements/ with one more line appended that carries a SENTINEL merchant
+   (QZX7 BRAMBLEWICK CHEMIST, a name in no fixture), read by moke.finance.csvimport, mapped and
+   confirmed by moke.finance.mapping, and structured by moke.finance.structure.
+
+   (a) The local rule set: a user rule, an edit, a disable, a move, an override, and the order
+   they apply in. (b) A whole categorisation session against scripts/lib/http_recorder.py in its
+   `financecat` mode, standing in for the local Ollama on a loopback port the OS assigns. The
+   recorder writes down every request that ARRIVES, before it answers, so what is judged is what
+   was sent, not what the code meant to send: the sentinel appears zero times in it, as do every
+   transaction's dates and amounts, and the model's suggested chemist rule, enabled by the user,
+   then categorises the sentinel transaction locally. A user category that spells the sentinel
+   merchant makes the question refused before anything is sent.
+
+   Synthetic data only. Nothing is printed: every assertion message is fixed text. *)
+
+f=sentinel():str{ <"QZX7 BRAMBLEWICK CHEMIST" };
+
+f=testdir():str{ <"/tmp/loke-tests/finance-categorise" };
+
+f=readfile(p:str):str{
+  <mt file.read(p) { $ok:v v; $err:e "" }
+};
+
+f=pause():i64{
+  let h=mt process.spawn(@("sleep";"0.1")) { $ok:h h; $err:e 0 };
+  if(h!=0){ process.wait(h); }el{};
+  <0
+};
+
+f=waitport(portfile:str):str{
+  let p=mut."";
+  lp(let k=0;k<100 && str.len(p)==0;k=k+1){
+    p=readfile(portfile);
+    if(str.len(p)==0){ pause() }el{}
+  };
+  <p
+};
+
+f=occurrences(s:str;needle:str):i64{
+  <(str.split(str.tolower(s);str.tolower(needle)).len as i64)-1
+};
+
+(* The statement with the sentinel row, through csvimport, mapping and structure. *)
+f=transactions():@$transaction{
+  let text=readfile("tests/fixtures/bank-statements/westpac-shaped.csv");
+  let line="30/06/2026,VISA PURCHASE QZX7 BRAMBLEWICK CHEMIST CARD 4111,61.37,,4589.69\r\n";
+  let res=ci.readcsv("westpac-sentinel.csv";str.bytes("\(text)\(line)"));
+  let applied=mp.applymapping(res;mp.confirm(res.mapping;5));
+  <fs.structure(applied).transactions
+};
+
+f=sentinelindex(txs:@$transaction):i64{
+  let at=mut.(0-1);
+  lp(let i=0;i<txs.len;i=i+1){
+    let tx:$transaction=txs.get(i);
+    if(str.eq(tx.merchant;sentinel())){ at=i }el{}
+  };
+  <at
+};
+
+(* How many of the transactions' dates and amounts (ISO date, DD/MM/YYYY, signed and unsigned
+   decimal amount, balance) appear in s. Values shorter than 4 bytes are skipped: a "5.00" is
+   checked, a count like "12" in the question is not a value. *)
+f=valuesin(s:str;txs:@$transaction):i64{
+  let rows=cg.referencecells(txs);
+  let found=mut.0;
+  lp(let i=0;i<rows.len;i=i+1){
+    let cells:@str=rows.get(i);
+    lp(let j=2;j<cells.len;j=j+1){
+      let v=cells.get(j);
+      if(str.len(v)>=4 && occurrences(s;v)>0){ found=found+1 }el{}
+    }
+  };
+  <found
+};
+
+f=merchantsin(s:str;txs:@$transaction):i64{
+  let found=mut.0;
+  lp(let i=0;i<txs.len;i=i+1){
+    let tx:$transaction=txs.get(i);
+    if(occurrences(s;tx.merchant)>0 || occurrences(s;tx.description)>0){ found=found+1 }el{}
+  };
+  <found
+};
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+
+  let txs=transactions();
+  let si=sentinelindex(txs);
+  if(t.assert(txs.len==131 && si==130;"the statement and its sentinel row structure into 131 transactions, the sentinel last")){pass=pass+1}el{fail=fail+1};
+  let stx:$transaction=txs.get(si);
+  if(t.assert(stx.amountcents==(0-6137) && str.eq(stx.date;"2026-06-30");"the sentinel transaction is a 61.37 debit on 30 June")){pass=pass+1}el{fail=fail+1};
+
+  (* ── (a) the local rule set ─────────────────────────────────────────────────────── *)
+  let rs0=cg.newruleset();
+  if(t.assert(rs0.categories.len==10 && rs0.rules.len==0;"a new rule set has the ten default categories and no rule")){pass=pass+1}el{fail=fail+1};
+  let none:@$categoryassignment=@();
+  let a0=cg.assign(rs0;none;txs);
+  let s0:$categoryassignment=a0.get(si);
+  if(t.assert(a0.len==txs.len && str.eq(s0.how;"none") && s0.txindex==si;"with no rule every transaction is uncategorised")){pass=pass+1}el{fail=fail+1};
+
+  let rs1=cg.addrule(cg.addrule(rs0;"uber";"prefix";"transport");"bramblewick";"contains";"other");
+  if(t.assert(rs1.rules.len==2 && rs1.error.len==0;"the user adds two rules")){pass=pass+1}el{fail=fail+1};
+  let r2:$categoryrule=rs1.rules.get(1);
+  if(t.assert(str.eq(r2.id;"r2") && str.eq(r2.origin;"user") && r2.enabled;"a user rule is the user's, enabled, numbered in order")){pass=pass+1}el{fail=fail+1};
+  let bad=cg.addrule(rs1;"x";"regex";"other");
+  if(t.assert(bad.rules.len==2 && bad.error.len>0;"a rule with an unknown match kind is refused")){pass=pass+1}el{fail=fail+1};
+  let badcat=cg.addrule(rs1;"x";"contains";"pets");
+  if(t.assert(badcat.rules.len==2 && badcat.error.len>0;"a rule for a category not in the list is refused")){pass=pass+1}el{fail=fail+1};
+  let a1=cg.assign(rs1;none;txs);
+  let s1:$categoryassignment=a1.get(si);
+  if(t.assert(str.eq(s1.how;"rule") && str.eq(s1.ruleid;"r2") && str.eq(s1.category;"other");"the user's rule categorises the sentinel on the cleaned merchant")){pass=pass+1}el{fail=fail+1};
+  if(t.assert((cg.preview(rs1;"r1";txs))==7;"the uber rule would catch the seven UBER *EATS transactions")){pass=pass+1}el{fail=fail+1};
+
+  let rs2=cg.addrule(rs1;"QZX7";"prefix";"health");
+  let a2=cg.assign(rs2;none;txs);
+  let s2:$categoryassignment=a2.get(si);
+  if(t.assert(str.eq(s2.ruleid;"r2");"the first matching rule in list order wins")){pass=pass+1}el{fail=fail+1};
+  let rs3=cg.moverule(rs2;"r3";0);
+  let first:$categoryrule=rs3.rules.get(0);
+  let a3=cg.assign(rs3;none;txs);
+  let s3:$categoryassignment=a3.get(si);
+  if(t.assert(str.eq(first.id;"r3") && rs3.rules.len==3 && str.eq(s3.ruleid;"r3") && str.eq(s3.category;"health");"moving a rule first makes it win")){pass=pass+1}el{fail=fail+1};
+  let rs4=cg.setenabled(rs3;"r3";false);
+  let a4=cg.assign(rs4;none;txs);
+  let s4:$categoryassignment=a4.get(si);
+  if(t.assert(str.eq(s4.ruleid;"r2");"a disabled rule is skipped")){pass=pass+1}el{fail=fail+1};
+  let rs5=cg.editrule(rs4;"r2";"brambleWICK";"exact";"other");
+  let a5=cg.assign(rs5;none;txs);
+  let s5:$categoryassignment=a5.get(si);
+  if(t.assert(str.eq(s5.how;"none");"an edit to exact match no longer matches the longer merchant")){pass=pass+1}el{fail=fail+1};
+  let ov=cg.setoverride(none;si;"health");
+  let a6=cg.assign(rs1;ov;txs);
+  let s6:$categoryassignment=a6.get(si);
+  if(t.assert(str.eq(s6.how;"user") && str.eq(s6.category;"health") && s6.ruleid.len==0;"a user override beats every rule")){pass=pass+1}el{fail=fail+1};
+  let a7=cg.assign(rs1;cg.clearoverride(ov;si);txs);
+  let s7:$categoryassignment=a7.get(si);
+  if(t.assert(str.eq(s7.how;"rule");"clearing the override returns the transaction to the rules")){pass=pass+1}el{fail=fail+1};
+
+  (* ── (b) a whole session against a recorder standing in for the local model ───────── *)
+  let dir=testdir();
+  file.mkdir(dir);
+  let logp="\(dir)/rec.log";
+  let portp="\(dir)/rec.port";
+  file.delete(logp);
+  file.delete(portp);
+  let rec=mt process.spawn(@("python3";"scripts/lib/http_recorder.py";logp;portp;"financecat")) { $ok:h h; $err:e 0 };
+  let port=waitport(portp);
+  let url="http://127.0.0.1:\(port)";
+  if(t.assert(str.len(port)>0;"the recorder standing in for the local model came up")){pass=pass+1}el{fail=fail+1};
+
+  let session=cg.addrule(rs0;"uber";"prefix";"transport");
+  let before=cg.assign(session;none;txs);
+  let asked=cg.ask(url;"";session;before;txs);
+  if(t.assert(asked.ok && str.len(asked.sent)>0;"the question is checked, sent and answered")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(asked.sent;"transport: 7 transactions") && str.contains(asked.sent;"uncategorised: 124 transactions");"the question carries the category names and their counts")){pass=pass+1}el{fail=fail+1};
+  let headp="\(logp).headers";
+  let seen="\(readfile(logp))\(readfile(headp))";
+  if(t.assert(str.contains(seen;"/api/generate") && str.contains(seen;"uncategorised: 124 transactions");"the recorder received the question")){pass=pass+1}el{fail=fail+1};
+  if(t.assert((occurrences(seen;sentinel()))==0;"ACCEPTANCE: the sentinel merchant appears zero times in everything sent")){pass=pass+1}el{fail=fail+1};
+  let word="bramblewick";
+  if(t.assert((occurrences(seen;word)+occurrences(asked.sent;word))==0;"nor does any part of it")){pass=pass+1}el{fail=fail+1};
+  if(t.assert((valuesin(seen;txs))==0;"no date or amount of any transaction appears in what was sent")){pass=pass+1}el{fail=fail+1};
+  if(t.assert((merchantsin(seen;txs))==0;"no merchant or description of any transaction appears in what was sent")){pass=pass+1}el{fail=fail+1};
+
+  if(t.assert(asked.suggestions.len==3 && asked.categories.len==2;"three well-formed rules and two categories come back; malformed lines are dropped")){pass=pass+1}el{fail=fail+1};
+  let merged=cg.mergesuggestions(session;asked);
+  let sug:$categoryrule=merged.rules.get(1);
+  if(t.assert(merged.rules.len==4 && str.eq(sug.id;"r2") && str.eq(sug.origin;"suggested") && !sug.enabled && str.eq(sug.pattern;"chemist");"suggested rules are listed after the user's, suggested and disabled")){pass=pass+1}el{fail=fail+1};
+  let mid=cg.assign(merged;none;txs);
+  let sm:$categoryassignment=mid.get(si);
+  if(t.assert(str.eq(sm.how;"none");"a suggested rule is not applied until it is enabled")){pass=pass+1}el{fail=fail+1};
+  if(t.assert((cg.preview(merged;"r2";txs))==1;"the preview shows the chemist rule would catch one transaction")){pass=pass+1}el{fail=fail+1};
+  let pets=cg.setenabled(merged;"r4";true);
+  if(t.assert(pets.error.len>0;"a suggestion for a category not in the list cannot be enabled")){pass=pass+1}el{fail=fail+1};
+  let accepted=cg.setenabled(merged;"r2";true);
+  let after=cg.assign(accepted;none;txs);
+  let sa:$categoryassignment=after.get(si);
+  if(t.assert(str.eq(sa.how;"rule") && str.eq(sa.ruleid;"r2") && str.eq(sa.category;"health");"ACCEPTANCE: the model's suggested rule, enabled, categorises the sentinel merchant locally")){pass=pass+1}el{fail=fail+1};
+  let acc:$categoryrule=accepted.rules.get(1);
+  if(t.assert(str.eq(acc.origin;"suggested");"an accepted suggestion stays visibly suggested")){pass=pass+1}el{fail=fail+1};
+
+  (* A category that spells the sentinel merchant would carry it: refused, nothing sent. *)
+  let leaky=cg.addcategory(session;"qzx7 Bramblewick Chemist");
+  let lines0=str.split(readfile(logp);"\n").len;
+  let refused=cg.ask(url;"";leaky;cg.assign(leaky;none;txs);txs);
+  let seen2=readfile(logp);
+  if(t.assert(!refused.ok && str.eq(refused.refusal;"sentinel_fail") && refused.sent.len==0;"a question holding a merchant is refused as sentinel_fail")){pass=pass+1}el{fail=fail+1};
+  if(t.assert((occurrences(seen2;word))==0;"and the merchant did not reach the model")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.split(seen2;"\n").len<=lines0+1 && !str.contains(str.tolower(seen2);"qzx7");"nothing but the model listing arrived for it")){pass=pass+1}el{fail=fail+1};
+
+  let cloud=cg.ask("https://api.example.invalid";"";session;before;txs);
+  if(t.assert(!cloud.ok && str.eq(cloud.refusal;"not_local") && cloud.sent.len==0;"a model off this machine is refused before anything is built")){pass=pass+1}el{fail=fail+1};
+
+  if(rec!=0){ process.kill(rec); process.wait(rec); }el{};
+  file.delete(logp);
+  file.delete(headp);
+  file.delete("\(logp).bodies");
+  file.delete(portp);
+  <fail
+}
