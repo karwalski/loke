@@ -1,0 +1,186 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=moke.finance.dedup;
+i=str:std.str;
+i=ft:moke.finance.types;
+i=fs:moke.finance.structure;
+
+(* MK21.6 - deduplication across overlapping statement periods, with what was merged, why,
+   and an undo.
+
+   Two statements downloaded for periods that share a boundary both carry the boundary's
+   transactions. Importing both must not count them twice. A row is a duplicate of an earlier
+   row when ALL of these hold:
+   - they come from DIFFERENT statement files: two identical rows in one statement are two
+     real transactions (the XLSX fixture's two identical coffees), never a duplicate;
+   - the same ISO date, the same signed cents and the same cleaned merchant
+     (moke.finance.structure.merchantkey), so processor noise on one side does not hide it;
+   - their running balances do not disagree: when both rows state a balance and the balances
+     differ, they are on different accounts (or the statements disagree), and are left alone;
+   - the earlier row has not already absorbed a row from the later row's file, so a merchant
+     charged twice the same day in both statements merges pairwise, never three into one.
+
+   Nothing is deleted. The session keeps every transaction; a merged one is marked inactive and
+   the kept one names it in mergedfrom and mergenote, so the user sees what was merged and why,
+   and unmerge restores it. Session-only: nothing is written or sent anywhere, and a reason
+   names files and line numbers, never a date, amount or merchant. *)
+
+(* One merge: all[kept] absorbed all[removed]. undone is set when the user reverses it; the
+   record stays, so the session's history of what was merged is complete. *)
+t=$merge{kept:i64;removed:i64;reason:str;undone:bool};
+
+(* The structured transactions of every imported statement, in import order (all), whether
+   each is shown (active, same length), and the merges made. *)
+t=$session{all:@$transaction;active:@bool;merges:@$merge};
+
+f=where(loc:$sourceloc):str{
+  if(loc.page>0){<"\(loc.file) page \(loc.page) line \(loc.line)"}el{};
+  if(str.len(loc.sheet)>0){<"\(loc.file) sheet \(loc.sheet) row \(loc.line)"}el{};
+  <"\(loc.file) line \(loc.line)"
+};
+
+f=sameloc(a:$sourceloc;b:$sourceloc):bool{
+  <str.eq(a.file;b.file) && str.eq(a.sheet;b.sheet) && a.page==b.page && a.line==b.line
+};
+
+(* The kept transaction's note, rebuilt from its mergedfrom list: "" when nothing is folded in. *)
+f=notefor(from:@$sourceloc):str{
+  if(from.len==0){<""}el{};
+  let parts=mut.@();
+  lp(let i=0;i<from.len;i=i+1){
+    parts=parts.push(where(from.get(i)))
+  };
+  let joined=str.join("; ";parts);
+  <"absorbed the same transaction from an overlapping statement: \(joined)"
+};
+
+f=withmerge(tx:$transaction;from:@$sourceloc;note:str):$transaction{
+  <$transaction{date:tx.date;amountcents:tx.amountcents;merchant:tx.merchant;description:tx.description;balancecents:tx.balancecents;hasbalance:tx.hasbalance;currency:tx.currency;rowindex:tx.rowindex;source:tx.source;path:tx.path;confidence:tx.confidence;mergenote:note;mergedfrom:from}
+};
+
+f=settx(arr:@$transaction;k:i64;v:$transaction):@$transaction{
+  let out=mut.@();
+  lp(let i=0;i<arr.len;i=i+1){
+    if(i==k){out=out.push(v)}el{out=out.push(arr.get(i))}
+  };
+  <out
+};
+
+f=setbool(arr:@bool;k:i64;v:bool):@bool{
+  let out=mut.@();
+  lp(let i=0;i<arr.len;i=i+1){
+    if(i==k){out=out.push(v)}el{out=out.push(arr.get(i))}
+  };
+  <out
+};
+
+f=setmerge(arr:@$merge;k:i64;v:$merge):@$merge{
+  let out=mut.@();
+  lp(let i=0;i<arr.len;i=i+1){
+    if(i==k){out=out.push(v)}el{out=out.push(arr.get(i))}
+  };
+  <out
+};
+
+(* Whether kept has already absorbed a row from file. *)
+f=absorbedfrom(kept:$transaction;file:str):bool{
+  let hit=mut.false;
+  lp(let i=0;i<kept.mergedfrom.len;i=i+1){
+    let l:$sourceloc=kept.mergedfrom.get(i);
+    if(str.eq(l.file;file)){hit=true}el{}
+  };
+  <hit
+};
+
+(* Whether b duplicates a (the rules at the top of this file, less the absorbed check). *)
+f=isduplicate(a:$transaction;b:$transaction):bool{
+  let sa:$sourceloc=a.source;
+  let sb:$sourceloc=b.source;
+  if(str.eq(sa.file;sb.file)){<false}el{};
+  if(!str.eq(a.date;b.date) || a.amountcents!=b.amountcents){<false}el{};
+  if(a.hasbalance && b.hasbalance && a.balancecents!=b.balancecents){<false}el{};
+  <str.eq(fs.merchantkey(a.description);fs.merchantkey(b.description))
+};
+
+(* A session with no merges: every transaction active. *)
+f=newsession(txs:@$transaction):$session{
+  let act=mut.@();
+  lp(let i=0;i<txs.len;i=i+1){act=act.push(true)};
+  let none:@$merge=@();
+  <$session{all:txs;active:act;merges:none}
+};
+
+(* Deduplicates txs, which are several statements' transactions in import order. Each row is
+   compared with the active rows before it; the first that it duplicates keeps it. *)
+f=dedupe(txs:@$transaction):$session{
+  let all=mut.txs;
+  let act=mut.newsession(txs).active;
+  let merges=mut.@();
+  lp(let j=0;j<all.len;j=j+1){
+    let b:$transaction=all.get(j);
+    let found=mut.0-1;
+    lp(let i=0;i<j;i=i+1){
+      if(found<0 && act.get(i)){
+        let a:$transaction=all.get(i);
+        let bs:$sourceloc=b.source;
+        if(isduplicate(a;b) && !absorbedfrom(a;bs.file)){found=i}el{}
+      }el{}
+    };
+    if(found>=0){
+      let a:$transaction=all.get(found);
+      let from=a.mergedfrom.push(b.source);
+      let kepttx=withmerge(a;from;notefor(from));
+      let wa=where(a.source);
+      let wb=where(b.source);
+      let gone=withmerge(b;b.mergedfrom;"merged into \(wa) as a duplicate");
+      all=settx(settx(all;found;kepttx);j;gone);
+      act=setbool(act;j;false);
+      let why="\(wb) has the same date, amount and merchant as \(wa), from a different statement file whose period overlaps";
+      merges=merges.push($merge{kept:found;removed:j;reason:why;undone:false})
+    }el{}
+  };
+  <$session{all:all;active:act;merges:merges}
+};
+
+(* The transactions the user sees: the active ones, in import order. *)
+f=visible(s:$session):@$transaction{
+  let out=mut.@();
+  lp(let i=0;i<s.all.len;i=i+1){
+    if(s.active.get(i)){out=out.push(s.all.get(i))}el{}
+  };
+  <out
+};
+
+(* How many merges are in force (made and not undone). *)
+f=activemerges(s:$session):i64{
+  let n=mut.0;
+  lp(let i=0;i<s.merges.len;i=i+1){
+    let mg:$merge=s.merges.get(i);
+    if(!mg.undone){n=n+1}el{}
+  };
+  <n
+};
+
+(* Reverses merge k: the removed transaction is shown again with no note, the kept one loses it
+   from mergedfrom (and its note is rebuilt), and the record is marked undone. A k out of range
+   or already undone returns the session unchanged. *)
+f=unmerge(s:$session;k:i64):$session{
+  if(k<0 || k>=s.merges.len){<s}el{};
+  let mg:$merge=s.merges.get(k);
+  if(mg.undone){<s}el{};
+  let kept:$transaction=s.all.get(mg.kept);
+  let back:$transaction=s.all.get(mg.removed);
+  let from=mut.@();
+  let dropped=mut.false;
+  lp(let i=0;i<kept.mergedfrom.len;i=i+1){
+    let l:$sourceloc=kept.mergedfrom.get(i);
+    if(!dropped && sameloc(l;back.source)){dropped=true}el{from=from.push(l)}
+  };
+  let kepttx=withmerge(kept;from;notefor(from));
+  let backtx=withmerge(back;back.mergedfrom;"");
+  let all=settx(settx(s.all;mg.kept;kepttx);mg.removed;backtx);
+  let act=setbool(s.active;mg.removed;true);
+  let done=$merge{kept:mg.kept;removed:mg.removed;reason:mg.reason;undone:true};
+  <$session{all:all;active:act;merges:setmerge(s.merges;k;done)}
+};

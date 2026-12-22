@@ -1,0 +1,280 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=packages.moke.tests.testfinancestructure;
+
+i=t:std.test;
+i=str:std.str;
+i=csv:std.csv;
+i=file:std.file;
+i=ft:moke.finance.types;
+i=fs:moke.finance.structure;
+i=fd:moke.finance.dedup;
+
+(* MK21.6 - local transaction structuring, against the real moke.finance.structure and
+   moke.finance.dedup.
+
+   The raw rows are built here from the MK21.12 CSV fixtures with std.csv, the way an importer
+   fills moke.finance.types, so this test does not depend on the MK21.3 importer. What it holds
+   the modules to is the fixtures' own ground truth (tests/fixtures/bank-statements/
+   ground-truth.json): the westpac-shaped statement runs from 4,210.55 to 4,651.06 over 130
+   rows, the anz-shaped one from 6,200.14 to 6,400.80 over 134, and the second opens with the
+   first's last 47 transactions. So the structured amounts must sum to each statement's
+   movement to the cent, and deduplicating the pair must fold exactly 47 rows and leave a
+   movement from the first opening to the second closing.
+
+   Synthetic data only, and nothing here is printed: every assertion message is fixed text. *)
+
+f=readrows(path:str):@(@str){
+  let bytes=mt file.readbytes(path){$ok:b b;$err:e @()};
+  let rd=csv.reader(bytes;44 as u8);
+  let rows=mut.@();
+  lp(let it=0;it<1000;it=it+1){
+    if(csv.atend(rd)){}el{
+      rows=mt csv.next(rd){
+        $ok:row rows.push(row.fields);
+        $csverr:e rows
+      }
+    }
+  };
+  <rows
+};
+
+f=cellat(cells:@$rawfield;k:i64):$rawfield{
+  if(k<0 || k>=cells.len){<ft.absentfield()}el{};
+  <cells.get(k)
+};
+
+(* One CSV fixture as an $importresult under a confirmed mapping: header on line 1, one record
+   per physical line (true of these fixtures), cells trimmed of the CRLF's carriage return. A
+   record whose field count is not the header's is left out, as MK21.3 rejects it. *)
+f=importcsv(path:str;name:str;mp:$columnmapping):$importresult{
+  let rows=readrows(path);
+  let out=mut.@();
+  let header:@str=rows.get(0);
+  lp(let r=1;r<rows.len;r=r+1){
+    let fields:@str=rows.get(r);
+    if(fields.len==header.len){
+      let cells=mut.@();
+      lp(let c=0;c<fields.len;c=c+1){
+        let txt=str.trim(fields.get(c));
+        cells=cells.push(ft.exactfield(txt;"csv";ft.lineloc(name;"csv";r+1;c+1)))
+      };
+      let cs:@$rawfield=cells;
+      let row:$rawrow=$rawrow{loc:ft.lineloc(name;"csv";r+1;0);cells:cs;date:cellat(cs;mp.date);description:cellat(cs;mp.description);amount:cellat(cs;mp.amount);debit:cellat(cs;mp.debit);credit:cellat(cs;mp.credit);balance:cellat(cs;mp.balance);currency:cellat(cs;mp.currency)};
+      out=out.push(row)
+    }el{}
+  };
+  let none:@$rejectedrow=@();
+  <$importresult{file:name;filekind:"csv";ok:true;error:"";mapping:mp;rows:out;rejected:none;opening:ft.nobalance();closing:ft.nobalance()}
+};
+
+f=westpacmap():$columnmapping{
+  <$columnmapping{date:0;description:1;amount:-1;debit:2;credit:3;balance:4;currency:-1;amountstyle:"split";dateformat:"DD/MM/YYYY";headerline:1;confirmed:true}
+};
+
+f=anzmap():$columnmapping{
+  <$columnmapping{date:0;description:1;amount:2;debit:-1;credit:-1;balance:-1;currency:-1;amountstyle:"signed";dateformat:"D/M/YY";headerline:1;confirmed:true}
+};
+
+f=westpac():$importresult{
+  <importcsv("tests/fixtures/bank-statements/westpac-shaped.csv";"westpac-shaped.csv";westpacmap())
+};
+
+f=anz():$importresult{
+  <importcsv("tests/fixtures/bank-statements/anz-shaped.csv";"anz-shaped.csv";anzmap())
+};
+
+f=sumcents(txs:@$transaction):i64{
+  let s=mut.0;
+  lp(let i=0;i<txs.len;i=i+1){
+    let tx:$transaction=txs.get(i);
+    s=s+tx.amountcents
+  };
+  <s
+};
+
+f=cents(text:str):i64{
+  let c:$cents=fs.parsecents(text);
+  if(c.ok){<c.cents}el{<999999999}
+};
+
+f=refused(text:str):bool{
+  let c:$cents=fs.parsecents(text);
+  <!c.ok
+};
+
+(* A synthetic transaction for the dedup rules, on its own file and line. *)
+f=tx(file:str;line:i64;date:str;amt:i64;desc:str;bal:i64;hasbal:bool):$transaction{
+  let none:@$sourceloc=@();
+  <$transaction{date:date;amountcents:amt;merchant:fs.cleanmerchant(desc);description:desc;balancecents:bal;hasbalance:hasbal;currency:"";rowindex:line-2;source:ft.lineloc(file;"csv";line;0);path:"csv";confidence:1.0;mergenote:"";mergedfrom:none}
+};
+
+f=splitrow(debit:str;credit:str):$rawrow{
+  let loc=ft.lineloc("split.csv";"csv";2;0);
+  let none:@$rawfield=@();
+  <$rawrow{loc:loc;cells:none;date:ft.absentfield();description:ft.absentfield();amount:ft.absentfield();debit:ft.exactfield(debit;"csv";loc);credit:ft.exactfield(credit;"csv";loc);balance:ft.absentfield();currency:ft.absentfield()}
+};
+
+f=pickcents(debit:str;credit:str):i64{
+  let p:$amountpick=fs.pickamount(splitrow(debit;credit);"split");
+  if(p.ok){<p.cents}el{<999999999}
+};
+
+f=pickrefused(debit:str;credit:str):bool{
+  let p:$amountpick=fs.pickamount(splitrow(debit;credit);"split");
+  <!p.ok && str.len(p.why)>0
+};
+
+f=probat(ps:@$rejectedrow;k:i64):$rejectedrow{
+  if(k<0 || k>=ps.len){<$rejectedrow{loc:ft.noloc();reason:"";fieldcount:0;expected:0}}el{};
+  <ps.get(k)
+};
+
+f=mergeat(ms:@$merge;k:i64):$merge{
+  if(k<0 || k>=ms.len){<$merge{kept:-1;removed:-1;reason:"";undone:false}}el{};
+  <ms.get(k)
+};
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+
+  (* ── Dates ── *)
+  if(t.assert(str.eq(fs.normdate("1/6/26";"D/M/YY");"2026-06-01");"D/M/YY without padding and with a two-digit year reads as ISO")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(fs.normdate("01/04/2026";"DD/MM/YYYY");"2026-04-01") && str.eq(fs.normdate("30/04/2026";"DD/MM/YYYY");"2026-04-30");"DD/MM/YYYY reads day first")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(fs.normdate("06/01/2026";"MM/DD/YYYY");"2026-06-01");"MM/DD/YYYY reads month first, so the same digits give a different day")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(fs.normdate("2026-04-30";"YYYY-MM-DD");"2026-04-30") && str.eq(fs.normdate("3.6.2026";"D.M.YYYY");"2026-06-03");"year-first and dotted dates read too")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.len(fs.normdate("31/02/2026";"DD/MM/YYYY"))==0 && str.len(fs.normdate("29/02/2026";"DD/MM/YYYY"))==0 && str.len(fs.normdate("1/13/26";"D/M/YY"))==0;"an impossible date is refused, not rolled over")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(fs.normdate("29/02/2024";"DD/MM/YYYY");"2024-02-29");"29 February is accepted in a leap year")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.len(fs.normdate("3 Jun 2026";"D/M/YYYY"))==0 && str.len(fs.normdate("1/6";"D/M/YY"))==0 && str.len(fs.normdate("1/6/2026";"D/M/YY"))==0;"a month name, a missing year and a year of the wrong width are refused")){pass=pass+1}el{fail=fail+1};
+
+  if(t.assert(str.eq(fs.guessdateformat(@("01/04/2026";"30/04/2026"));"DD/MM/YYYY");"a day above 12 in the first place decides day-first")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(fs.guessdateformat(@("1/6/26";"13/6/26"));"D/M/YY");"unpadded text gives an unpadded pattern")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(fs.guessdateformat(@("06/13/2026";"06/01/2026"));"MM/DD/YYYY");"a day above 12 in the second place decides month-first")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.len(fs.guessdateformat(@("01/02/2026";"03/04/2026")))==0;"when every day is 1-12 the order is ambiguous and no format is guessed")){pass=pass+1}el{fail=fail+1};
+
+  (* ── Amounts ── *)
+  if(t.assert(cents("-2175.17")==(0-217517) && cents("3077.38")==307738;"a signed amount is integer cents with its sign")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(cents("2,163.35")==216335 && cents("12,345,678.90")==1234567890;"thousands separators are read")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(cents("(12.30)")==(0-1230) && cents("12.30-")==(0-1230) && cents("$12.3")==1230 && cents("12")==1200;"parentheses, a trailing minus, a dollar sign and short decimals")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(cents("1,000.00 CR")==100000 && cents("45.00 DR")==(0-4500);"CR and DR markers give the sign")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(refused("12.345") && refused("") && refused("abc") && refused("--5") && refused("1,23.00") && refused("12.") && refused("-(5.00)");"a third decimal, no digits, a double sign and a misplaced comma are refused")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(pickcents("2163.35";"")==(0-216335) && pickcents("";"3024.16")==302416;"split columns: a debit is negative and a credit positive")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(pickcents("-12.00";"")==(0-1200);"a debit printed with its own minus is still one debit")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(pickrefused("10.00";"10.00") && pickrefused("";"") && pickrefused("x";"");"both set, neither set, or not money is refused with a reason")){pass=pass+1}el{fail=fail+1};
+
+  (* ── Merchant names ── *)
+  if(t.assert(str.eq(fs.cleanmerchant("VISA PURCHASE ORIGIN ENERGY BPAY CARD 4111");"ORIGIN ENERGY BPAY");"a processor prefix and a card suffix are stripped")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(fs.cleanmerchant("  EFTPOS PURCHASE   KMART 1188  CARD XX1234 ");"KMART 1188");"stacked prefixes, a masked card and runs of space")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(fs.cleanmerchant("SALARY EXAMPLE PTY LTD, REF 8891");"SALARY EXAMPLE PTY LTD");"a trailing reference is stripped")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(fs.cleanmerchant("SQ *THE LOCAL CAFE");"SQ *THE LOCAL CAFE") && str.eq(fs.cleanmerchant("KMART 1188");"KMART 1188");"a payment intermediary and a store number are kept")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(fs.cleanmerchant("CARD 4111");"CARD 4111") && str.eq(fs.cleanmerchant("PURCHASE");"PURCHASE");"cleaning never blanks a merchant")){pass=pass+1}el{fail=fail+1};
+
+  (* ── The westpac-shaped statement ── *)
+  let wr:$importresult=westpac();
+  let ws:$structured=fs.structure(wr);
+  if(t.assert(wr.rows.len==130 && ws.transactions.len==130 && ws.problems.len==0;"all 130 westpac-shaped rows structure, none rejected")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(sumcents(ws.transactions)==44051;"their signed amounts sum to the statement's movement, 4,210.55 to 4,651.06, to the cent")){pass=pass+1}el{fail=fail+1};
+  let w0:$transaction=ws.transactions.get(0);
+  if(t.assert(str.eq(w0.date;"2026-04-01") && w0.amountcents==(0-216335) && w0.hasbalance && w0.balancecents==204720;"the first row is an ISO date, a negative debit in cents and its balance")){pass=pass+1}el{fail=fail+1};
+  let w3:$transaction=ws.transactions.get(3);
+  if(t.assert(str.eq(w3.merchant;"SALARY EXAMPLE PTY LTD") && str.contains(w3.description;"8891") && w3.amountcents==302416;"row 4's merchant loses its reference, its description keeps it, its credit is positive")){pass=pass+1}el{fail=fail+1};
+  let wl:$transaction=ws.transactions.get(129);
+  let wls:$sourceloc=wl.source;
+  if(t.assert(wl.balancecents==465106 && wl.rowindex==129 && wls.line==131 && str.eq(wl.path;"csv") && wl.confidence==1.0;"the last row closes at the statement's balance, with its row index, line and exact path")){pass=pass+1}el{fail=fail+1};
+  let wguess:$columnmapping=$columnmapping{date:0;description:1;amount:-1;debit:2;credit:3;balance:4;currency:-1;amountstyle:"";dateformat:"";headerline:1;confirmed:false};
+  let wr2:$importresult=$importresult{file:wr.file;filekind:"csv";ok:true;error:"";mapping:wguess;rows:wr.rows;rejected:wr.rejected;opening:wr.opening;closing:wr.closing};
+  let ws2:$structured=fs.structure(wr2);
+  if(t.assert(ws2.transactions.len==130 && sumcents(ws2.transactions)==44051;"with no date format and no amount style, both are decided from the rows")){pass=pass+1}el{fail=fail+1};
+
+  (* ── The anz-shaped statement ── *)
+  let ar:$importresult=anz();
+  let az:$structured=fs.structure(ar);
+  if(t.assert(ar.rows.len==134 && az.transactions.len==134 && az.problems.len==0;"all 134 anz-shaped rows structure, none rejected")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(sumcents(az.transactions)==20066;"their signed amounts sum to the statement's movement, 6,200.14 to 6,400.80")){pass=pass+1}el{fail=fail+1};
+  let a0:$transaction=az.transactions.get(0);
+  if(t.assert(str.eq(a0.date;"2026-06-01") && str.eq(a0.merchant;"RENT PAYMENT AGENT") && str.contains(a0.description;"CARD 4111");"row 1's prefix, card suffix and en-dash tag are stripped from the merchant, not the description")){pass=pass+1}el{fail=fail+1};
+  let noisy=mut.0;
+  lp(let i=0;i<az.transactions.len;i=i+1){
+    let a:$transaction=az.transactions.get(i);
+    if(str.contains(a.merchant;"VISA") || str.contains(a.merchant;"CARD") || str.contains(a.merchant;"CAFE") && !str.contains(a.merchant;"LOCAL CAFE")){noisy=noisy+1}el{}
+  };
+  if(t.assert(noisy==0;"no anz-shaped merchant keeps a processor prefix, a card suffix or an en-dash tag")){pass=pass+1}el{fail=fail+1};
+
+  (* ── Rows that cannot be structured ── *)
+  let bad:$rawrow=wr.rows.get(0);
+  let baddate:$rawrow=$rawrow{loc:bad.loc;cells:bad.cells;date:ft.exactfield("31/02/2026";"csv";bad.loc);description:bad.description;amount:bad.amount;debit:bad.debit;credit:bad.credit;balance:bad.balance;currency:bad.currency};
+  let badamt:$rawrow=$rawrow{loc:bad.loc;cells:bad.cells;date:bad.date;description:bad.description;amount:bad.amount;debit:ft.exactfield("12.345";"csv";bad.loc);credit:bad.credit;balance:bad.balance;currency:bad.currency};
+  let bimp:$importresult=$importresult{file:"w.csv";filekind:"csv";ok:true;error:"";mapping:westpacmap();rows:@(baddate;badamt;wr.rows.get(1));rejected:wr.rejected;opening:wr.opening;closing:wr.closing};
+  let bs:$structured=fs.structure(bimp);
+  let p0:$rejectedrow=probat(bs.problems;0);
+  let p1:$rejectedrow=probat(bs.problems;1);
+  if(t.assert(bs.transactions.len==1 && bs.problems.len==2;"a bad date and a bad amount are reported, not guessed, and the good row stays")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(p0.reason;"date") && !str.contains(p0.reason;"31") && str.contains(p1.reason;"debit") && !str.contains(p1.reason;"345");"the reasons name the field and carry no statement value")){pass=pass+1}el{fail=fail+1};
+  let amb:$importresult=$importresult{file:"a.csv";filekind:"csv";ok:true;error:"";mapping:wguess;rows:@(wr.rows.get(0));rejected:wr.rejected;opening:wr.opening;closing:wr.closing};
+  let ab:$structured=fs.structure(amb);
+  if(t.assert(ab.transactions.len==0 && ab.problems.len==1;"a statement whose date order the rows cannot decide is held back, not defaulted")){pass=pass+1}el{fail=fail+1};
+
+  (* The weakest field decides path and confidence (MK21.5): an OCR date at 0.62. *)
+  let ocrdate:$rawfield=$rawfield{text:"01/04/2026";path:"ocr";confidence:0.62;loc:bad.loc};
+  let oc:$rawrow=$rawrow{loc:bad.loc;cells:bad.cells;date:ocrdate;description:bad.description;amount:bad.amount;debit:bad.debit;credit:bad.credit;balance:bad.balance;currency:bad.currency};
+  let ores:$importresult=$importresult{file:"o";filekind:"image";ok:true;error:"";mapping:westpacmap();rows:@(oc);rejected:wr.rejected;opening:wr.opening;closing:wr.closing};
+  let os:$structured=fs.structure(ores);
+  let o0:$transaction=os.transactions.get(0);
+  if(t.assert(str.eq(o0.path;"ocr") && o0.confidence<0.63 && o0.confidence>0.61;"a transaction carries the path and confidence of its weakest field")){pass=pass+1}el{fail=fail+1};
+
+  (* ── Deduplicating the overlapping pair ── *)
+  let both:$structured=fs.structureall(@(wr;ar));
+  let s:$session=fd.dedupe(both.transactions);
+  let vis=fd.visible(s);
+  if(t.assert(both.transactions.len==264 && s.merges.len==47 && fd.activemerges(s)==47;"the 47 shared June transactions are merged, and nothing else")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(vis.len==217;"217 transactions remain visible, 264 less 47")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(sumcents(vis)==219025;"the merged ledger runs from the first opening, 4,210.55, to the second closing, 6,400.80, to the cent")){pass=pass+1}el{fail=fail+1};
+  let wrongway=mut.0;
+  lp(let i=0;i<s.merges.len;i=i+1){
+    let mg:$merge=s.merges.get(i);
+    let k:$transaction=s.all.get(mg.kept);
+    let r:$transaction=s.all.get(mg.removed);
+    let ks:$sourceloc=k.source;
+    let rs:$sourceloc=r.source;
+    if(!str.eq(ks.file;"westpac-shaped.csv") || !str.eq(rs.file;"anz-shaped.csv") || s.active.get(mg.removed) || !str.eq(k.date;r.date) || k.amountcents!=r.amountcents){wrongway=wrongway+1}el{}
+  };
+  if(t.assert(wrongway==0;"every merge keeps the earlier statement's row and hides the later one, on the same date and amount")){pass=pass+1}el{fail=fail+1};
+  let m0:$merge=mergeat(s.merges;0);
+  let k0:$transaction=s.all.get(m0.kept);
+  let r0:$transaction=s.all.get(m0.removed);
+  let r0s:$sourceloc=r0.source;
+  if(t.assert(r0s.line==2 && k0.mergedfrom.len==1 && str.contains(k0.mergenote;"anz-shaped.csv line 2") && str.contains(r0.mergenote;"westpac-shaped.csv");"the kept row names what it absorbed, and the hidden row names where it went")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(m0.reason;"same date, amount and merchant") && str.contains(m0.reason;"anz-shaped.csv line 2") && !str.contains(m0.reason;"RENT") && !str.contains(m0.reason;"2175") && !str.contains(m0.reason;"2026");"the reason says why in words and line numbers, with no merchant, amount or date in it")){pass=pass+1}el{fail=fail+1};
+
+  (* ── Undo ── *)
+  let u:$session=fd.unmerge(s;0);
+  let uk:$transaction=u.all.get(m0.kept);
+  let ur:$transaction=u.all.get(m0.removed);
+  let um:$merge=u.merges.get(0);
+  if(t.assert(fd.visible(u).len==218 && u.active.get(m0.removed) && fd.activemerges(u)==46;"unmerge shows the hidden row again")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(uk.mergedfrom.len==0 && str.len(uk.mergenote)==0 && str.len(ur.mergenote)==0 && um.undone && u.merges.len==47;"and clears both notes, keeping the record marked undone")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(sumcents(fd.visible(u))==219025-217517;"the restored row counts again")){pass=pass+1}el{fail=fail+1};
+  let u2:$session=fd.unmerge(u;0);
+  let u3:$session=fd.unmerge(u;47);
+  if(t.assert(fd.visible(u2).len==218 && fd.visible(u3).len==218 && fd.activemerges(u2)==46;"undoing twice, or a merge that does not exist, changes nothing")){pass=pass+1}el{fail=fail+1};
+  let s1:$session=fd.unmerge(s;46);
+  let k46:$transaction=s1.all.get(s.merges.get(46).kept);
+  if(t.assert(fd.visible(s1).len==218 && k46.mergedfrom.len==0 && fd.visible(fd.unmerge(s1;0)).len==219;"merges undo independently")){pass=pass+1}el{fail=fail+1};
+
+  (* ── What is not a duplicate ── *)
+  let twins:$session=fd.dedupe(@(tx("x.xlsx";9;"2026-01-14";-450;"SQ *THE LOCAL CAFE";0;false);tx("x.xlsx";10;"2026-01-14";-450;"SQ *THE LOCAL CAFE";0;false)));
+  if(t.assert(twins.merges.len==0 && fd.visible(twins).len==2;"two identical rows in ONE statement are two real transactions")){pass=pass+1}el{fail=fail+1};
+  let pair:$session=fd.dedupe(@(tx("a.csv";2;"2026-06-01";-450;"KMART 1188";0;false);tx("a.csv";3;"2026-06-01";-450;"KMART 1188";0;false);tx("b.csv";2;"2026-06-01";-450;"VISA PURCHASE KMART 1188 CARD 4111";0;false)));
+  let pm:$merge=mergeat(pair.merges;0);
+  if(t.assert(pair.merges.len==1 && fd.visible(pair).len==2 && pm.kept==0 && pm.removed==2;"two charges in one statement and one in the next merge one pair, despite the noise")){pass=pass+1}el{fail=fail+1};
+  let three:$session=fd.dedupe(@(tx("a.csv";2;"2026-06-01";-450;"KMART 1188";0;false);tx("b.csv";2;"2026-06-01";-450;"KMART 1188";0;false);tx("b.csv";3;"2026-06-01";-450;"KMART 1188";0;false)));
+  if(t.assert(three.merges.len==1 && fd.visible(three).len==2;"one row never absorbs two rows of the same statement")){pass=pass+1}el{fail=fail+1};
+  let accts:$session=fd.dedupe(@(tx("a.csv";2;"2026-06-01";-450;"KMART 1188";10000;true);tx("b.csv";2;"2026-06-01";-450;"KMART 1188";55000;true)));
+  if(t.assert(accts.merges.len==0;"rows whose stated balances disagree are on different accounts and are not merged")){pass=pass+1}el{fail=fail+1};
+  let near:$session=fd.dedupe(@(tx("a.csv";2;"2026-06-01";-450;"KMART 1188";0;false);tx("b.csv";2;"2026-06-02";-450;"KMART 1188";0;false);tx("b.csv";3;"2026-06-01";-451;"KMART 1188";0;false);tx("b.csv";4;"2026-06-01";-450;"BUNNINGS 3099";0;false)));
+  if(t.assert(near.merges.len==0;"a different day, a cent's difference or a different merchant is not a duplicate")){pass=pass+1}el{fail=fail+1};
+
+  <fail
+};

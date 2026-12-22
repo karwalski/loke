@@ -1,0 +1,1 @@
+MK21.6 - structuring and deduplication against the real moke.finance.structure and moke.finance.dedup, on raw rows built from the MK21.12 CSV fixtures with std.csv: dates, amounts, merchant cleaning, the 47-row overlap merged to the cent, value-free reasons, undo.
