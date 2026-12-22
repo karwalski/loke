@@ -1,0 +1,211 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=packages.moke.tests.testfinanceocr;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=json:std.json;
+i=jx:shared.jsonobj;
+i=math:std.math;
+i=ocr:std.ocr;
+i=image:std.image;
+i=ft:moke.finance.types;
+i=ex:moke.finance.extract;
+i=ly:moke.finance.layout;
+
+(* MK21.4a - on-device recognition of a scanned statement, against the production modules
+   moke.finance.extract and moke.finance.layout, which call std.ocr (macOS Vision, in process).
+
+   Three parts:
+   1. The shape-graded confidence rule, which does not need a recogniser.
+   2. Deskewing, on synthetic positioned runs: four rows on a page rotated so far that, read
+      level, each amount lines up with the row below. Needs no recogniser either.
+   3. The fixture scan, tests/fixtures/bank-statements/statement-scan.png (MK21.12: rotated
+      1.75 degrees, speckled, streaked, no text layer), scored against ground-truth.json. The
+      property asserted is the one MK21.5 depends on: NO CONFIDENTLY WRONG date or amount.
+      Every date, signed amount and balance read at confidence 0.5 or above equals the
+      ground truth; a misread must carry a confidence under 0.5. The counts of confident
+      fields have floors a little under what was measured on 2026-12-22, because they belong
+      to the platform recogniser and can move with an OS update; the no-confident-error
+      property may not move at all.
+   On a host with no recogniser the scan must FAIL with a reason, never return empty rows, and
+   an image in which nothing is recognised is refused the same way (refusal, not quarantine:
+   quarantine would need storage, and MK21.2 is undecided).
+   Assertion messages carry no statement value. Nothing is written to disk. *)
+
+f=gtpath():str{
+  <"tests/fixtures/bank-statements/ground-truth.json"
+};
+
+f=truthrows(name:str):@$jsonval{
+  let text=mt file.read(gtpath()) {
+    $ok:s s;
+    $fileerr:e "{}"
+  };
+  (* jx.nested matches "key": with no space, and the fixture is written with one. *)
+  let doc=mt json.dec(str.replace(text;"\": ";"\":")) {
+    $ok:o o;
+    $jsonerr:e $jsonval{raw:"{}"}
+  };
+  let gt=jx.nested(doc;"ground_truth");
+  <mt json.arr(gt;name) {
+    $ok:a a;
+    $jsonerr:e @()
+  }
+};
+
+f=isofromdmy(text:str):str{
+  let p=str.split(text;"/");
+  if(p.len!=3){
+    <""
+  };
+  <"20\(p.get(2))-\(p.get(1))-\(p.get(0))"
+};
+
+f=centsof(f1:$rawfield):i64{
+  if(f1.text.len==0){
+    <0
+  };
+  <ly.parsecents(f1.text).v
+};
+
+f=confident(f1:$rawfield):bool{
+  <f1.text.len>0 && f1.confidence>=0.5
+};
+
+f=ocrfieldok(f1:$rawfield):bool{
+  <f1.text.len==0 || (str.eq(f1.path;"ocr") && f1.confidence>0.0 && f1.confidence<1.0 && f1.loc.w>0.0 && f1.loc.page==1)
+};
+
+(* ── Synthetic skewed page ── *)
+
+f=skew():f64{
+  <0.04
+};
+
+(* A run whose squared position is (sx, sy), the centre height, on a page rotated by skew():
+   its column drifts with height and its row falls to the right. *)
+f=mk(text:str;sx:f64;sy:f64;w:f64):$posrun{
+  let yc=sy-skew()*sx;
+  <$posrun{text:text;page:1;x:sx+skew()*(sy-1000.0);y:yc-10.0;w:w;h:20.0;conf:1.0}
+};
+
+f=rowdate(k:i64):str{
+  <"0\(str.fromint(k+1))/02/26"
+};
+
+f=rowdebit(k:i64):str{
+  <"1\(str.fromint(k)).00"
+};
+
+f=rowbalance(k:i64):str{
+  <"20\(str.fromint(k)).00"
+};
+
+f=skewedpage():@$posrun{
+  let runs=mut.@(mk("DATE";50.0;1000.0;40.0);mk("DESCRIPTION";150.0;1000.0;100.0);mk("DEBIT";500.0;1000.0;50.0);mk("BALANCE";700.0;1000.0;70.0));
+  lp(let k=0;k<4;k=k+1){
+    let sy=970.0-22.0*(k as f64);
+    runs=runs.push(mk(rowdate(k);50.0;sy;40.0));
+    runs=runs.push(mk("SHOP";150.0;sy;40.0));
+    runs=runs.push(mk(rowdebit(k);505.0;sy;45.0));
+    runs=runs.push(mk(rowbalance(k);700.0;sy;70.0))
+  };
+  <runs
+};
+
+(* A 200 x 100 uniform grey PNG: an image with nothing to recognise. *)
+f=blankpng():@(byte){
+  let raw=image.fromraw(str.bytes(str.repeat("~";20000));200;100;1);
+  <mt image.encode(raw;$imgfmt{$png:true};90) {
+    $ok:b b;
+    $err:e @()
+  }
+};
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+
+  (* 1. The confidence rule. *)
+  if(t.assert(ly.fieldconfidence("pdftext";"amount";"138,64";1.0)==1.0;"an exact path is 1.0 whatever the text")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(ly.fieldconfidence("ocr";"amount";"2,187.08";1.0)>=0.5 && ly.fieldconfidence("ocr";"amount";"2,187.08";1.0)<1.0;"a well-formed OCR amount is confident but never 1.0")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(ly.fieldconfidence("ocr";"amount";"138,64";1.0)<0.5 && ly.fieldconfidence("ocr";"amount";"2.461.00";1.0)<0.5 && ly.fieldconfidence("ocr";"amount";"1-519:83";1.0)<0.5;"a malformed OCR amount is not confident")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(ly.fieldconfidence("ocr";"date";"05/02/26";1.0)>=0.5 && ly.fieldconfidence("ocr";"date";"35/02/26";1.0)<0.5 && ly.fieldconfidence("ocr";"date";"05/O2/26";1.0)<0.5;"an OCR date is confident only when it is a valid date")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(ly.fieldconfidence("ocr";"amount";"2,187.08";0.5)<ly.fieldconfidence("ocr";"amount";"2,187.08";1.0);"a recogniser's own lower confidence still lowers the field")){pass=pass+1}el{fail=fail+1};
+
+  (* 2. Deskewing. *)
+  let sk=ly.layout(skewedpage();1;"ocr";"synthetic.png";"image");
+  let skbad=mut.0;
+  lp(let k=0;k<sk.rows.len;k=k+1){
+    let r=sk.rows.get(k);
+    if(!str.eq(r.date.text;rowdate(k)) || !str.eq(r.debit.text;rowdebit(k)) || !str.eq(r.balance.text;rowbalance(k))){skbad=skbad+1}
+  };
+  if(t.assert(sk.ok && sk.rows.len==4;"a skewed page gives one row per dated line")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(sk.rows.len==4 && skbad==0;"each amount and balance lands on its own row once the page is deskewed")){pass=pass+1}el{fail=fail+1};
+
+  (* 3. The fixture scan. *)
+  let res=ex.extractfile("tests/fixtures/bank-statements/statement-scan.png");
+  if(!ocr.isavailable()){
+    if(t.assert(!res.ok && res.rows.len==0 && str.contains(res.error;"recogniser");"with no recogniser the scan fails with a reason, never empty rows")){pass=pass+1}el{fail=fail+1};
+    <fail
+  };
+  if(t.assert(res.ok && str.eq(res.filekind;"image") && str.eq(res.file;"statement-scan.png");"the scan is recognised")){pass=pass+1}el{fail=fail+1};
+  let blank=ex.extractbytes("blank.png";blankpng());
+  if(t.assert(!blank.ok && blank.rows.len==0 && str.contains(blank.error;"found no text");"an image with nothing recognisable is refused, not returned as an empty statement")){pass=pass+1}el{fail=fail+1};
+  let truth=truthrows("statement-scan.png");
+  if(t.assert(truth.len==24;"the ground truth has the scan's 24 transactions")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(res.rows.len==truth.len;"one row per transaction on the scanned page")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(res.rejected.len==1;"the carried forward line is rejected, not a transaction")){pass=pass+1}el{fail=fail+1};
+
+  let wrongdate=mut.0;
+  let wrongamount=mut.0;
+  let wrongbalance=mut.0;
+  let gooddate=mut.0;
+  let goodamount=mut.0;
+  let goodbalance=mut.0;
+  let gooddesc=mut.0;
+  let fieldbad=mut.0;
+  let opening=289015;
+  let running=mut.opening;
+  let n=if(res.rows.len<truth.len){res.rows.len}el{truth.len};
+  lp(let k=0;k<n;k=k+1){
+    let row=res.rows.get(k);
+    let tr=truth.get(k);
+    let tdate=mt json.str(tr;"date") {$ok:s s; $jsonerr:e "?"};
+    let tmerchant=mt json.str(tr;"merchant") {$ok:s s; $jsonerr:e "?"};
+    let tamount=mt json.f64(tr;"amount") {$ok:v v; $jsonerr:e 0.0};
+    let tcents=math.round(tamount*100.0) as i64;
+    running=running+tcents;
+    if(confident(row.date)){
+      if(str.eq(isofromdmy(row.date.text);tdate)){gooddate=gooddate+1}el{wrongdate=wrongdate+1}
+    };
+    let amountsconfident=(row.debit.text.len>0 || row.credit.text.len>0) && (row.debit.text.len==0 || confident(row.debit)) && (row.credit.text.len==0 || confident(row.credit));
+    if(amountsconfident){
+      if(centsof(row.credit)-centsof(row.debit)==tcents){goodamount=goodamount+1}el{wrongamount=wrongamount+1}
+    };
+    if(confident(row.balance)){
+      if(centsof(row.balance)==running){goodbalance=goodbalance+1}el{wrongbalance=wrongbalance+1}
+    };
+    if(str.startswith(row.description.text;tmerchant)){gooddesc=gooddesc+1};
+    if(!ocrfieldok(row.date) || !ocrfieldok(row.description) || !ocrfieldok(row.debit) || !ocrfieldok(row.credit) || !ocrfieldok(row.balance)){fieldbad=fieldbad+1}
+  };
+  if(t.assert(fieldbad==0;"every field is path ocr, confidence strictly between 0 and 1, with a box on page 1")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(wrongdate==0;"no date is confidently wrong")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(wrongamount==0;"no signed amount is confidently wrong")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(wrongbalance==0;"no balance is confidently wrong: each lands on its own row")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(gooddate>=22;"at least 22 of 24 dates are read confidently (23 measured)")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(goodamount>=20;"at least 20 of 24 amounts are read confidently (22 measured)")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(goodbalance>=14;"at least 14 of 24 balances are read confidently (16 measured)")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(gooddesc>=21;"at least 21 of 24 descriptions begin with the merchant (23 measured)")){pass=pass+1}el{fail=fail+1};
+
+  (* A stated balance is only "found" when it parsed; a misread one keeps its text, at low
+     confidence, for MK21.5 to show. *)
+  if(t.assert(res.opening.raw.text.len>0 && str.eq(res.opening.raw.path;"ocr");"the opening balance's text is kept with its path")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!res.opening.found || res.opening.cents==opening;"a stated opening balance is never confidently wrong")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(res.opening.found || res.opening.raw.confidence<0.5;"an unparsed opening balance is not confident")){pass=pass+1}el{fail=fail+1};
+
+  <fail
+}
