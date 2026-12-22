@@ -364,6 +364,10 @@ def fetch_one(recipe: dict, *, check_only: bool) -> dict:
         "prompts": recipe.get("prompts", {}),
         "relationships": recipe.get("relationships", []),
     }
+    # A snapshot can be fetched before moke's UI is ready to list it (a flow, a pinned PII
+    # lock). The recipe says so, and the manifest carries it, so a re-fetch keeps it unlisted.
+    if recipe.get("listed") is False:
+        entry["listed"] = False
     return {"id": recipe["id"], "changed": changed, "written": True, "entry": entry}
 
 
