@@ -12,6 +12,8 @@ Columns:
 
 T3 holds `companion/{mdns,remoteexec,sidecar}` and `core/discovery/mdns` pending the `std.mdns` re-survey. Two of those exist under `src/` and are marked T3: `companion/remote_exec.tk` and `core/discovery/mdns.tk`. There is no `src/companion/mdns.tk` or `src/companion/sidecar.tk`; the nearest file, `src/core/inference/sidecar.tk`, is listed unmarked because the row does not name it.
 
+**T3 re-survey, 2026-12-23 (toke v3.2.0, `ea7ddf22`).** `std.mdns` is still a stub to a toke program. `src/stdlib/mdns.c` (790 lines) implements advertise, browse and resolve over Bonjour's `dns_sd` on macOS and is linked into any program importing `std.mdns`, but the wrappers a toke call reaches, `src/stdlib/mdns_glue.c` (60 lines), call none of it: `advertise`, `stopadvertise`, `browse`, `stopbrowse`, `isavailable` and `servicerecord` ignore their arguments and return 0, and `mdns.resolve`, published in `stdlib/mdns.tki`, has no wrapper. Measured with a probe compiled by the pinned `toke` that calls only `mdns.isavailable()`: it printed `false` on macOS. Neither T3 file calls `std.mdns`, so neither is ported on the strength of this survey; each needs a port-or-withdraw decision (F10.12 row, 2026-12-23).
+
 | File | Module | Lines | src importers | Outside importers | Same leaf in packages/ | src-legacy errors |
 |---|---|---:|---:|---:|---|---:|
 | `src/browser/shell.tk` | `loke.browser.shell` | 105 | 0 | 0 | browser.shell | 4 |
