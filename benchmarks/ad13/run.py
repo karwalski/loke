@@ -110,8 +110,12 @@ def model_digest(ollama: str, name: str) -> str | None:
 
 
 def parse(out: str) -> dict:
-    """AD13 lines -> {'layers': {name: {...}}, 'marginal': {name: {...}}, 'meta': {...}}."""
-    res: dict = {"layers": {}, "marginal": {}, "meta": {}}
+    """AD13 lines -> {'layers': {name: {...}}, 'marginal': {name: {...}}, 'nerfp': {...}, 'meta': {...}}.
+
+    'nerfp' is NER's false positives by the type NER gave them, per detection before merging:
+    {'detections': n, '<TYPE>': n, ...}. Empty when NER did not run.
+    """
+    res: dict = {"layers": {}, "marginal": {}, "nerfp": {}, "meta": {}}
     for line in out.splitlines():
         if not line.startswith("AD13 "):
             continue
@@ -120,6 +124,8 @@ def parse(out: str) -> dict:
             res["layers"][kv["layer"]] = kv
         elif "marginal" in kv:
             res["marginal"][kv["marginal"]] = kv
+        elif "nerfp" in kv:
+            res["nerfp"] = {k: int(v) for k, v in kv.items() if k != "nerfp"}
         else:
             res["meta"] = kv
     return res
@@ -207,6 +213,19 @@ def record(runs: list[dict], *, workload: str, caveat: str,
                                   arm=("all vs regex" if name == "all" else f"regex+{name} vs regex"),
                                   model=mname, model_version=mver, caveat=caveat),
                        written, refused)
+    nerfp_kinds = sorted({k for r in runs for k in r.get("nerfp", {})} - {"detections"})
+    if any(r.get("nerfp") for r in runs):
+        mname, mver = layer_model["ner"]
+        for kind in ["detections"] + nerfp_kinds:
+            # A type NER did not report in a run contributed no false positive in that run.
+            vals = [float(r.get("nerfp", {}).get(kind, 0)) for r in runs]
+            arm = "ner:all-types" if kind == "detections" else f"ner:type={kind}"
+            _write_one(vals, dict(metric="pii_ner_false_positive_detections", units="detections",
+                                  workload=workload, n=int(kept["layers"]["ner"]["labelled"]),
+                                  arm=arm, model=mname, model_version=mver, caveat=caveat,
+                                  notes=("NER detections overlapping no real PII, per detection before "
+                                         "merging, by the type NER gave them; n is the labelled entities")),
+                       written, refused)
     return written, refused
 
 
@@ -279,6 +298,8 @@ def main(argv: list[str] | None = None) -> int:
                       f"precision {kv['precision']:>7}  fp {kv['false_positives']}")
             for name, kv in r["marginal"].items():
                 print(f"  +{name:<9} recall_gain {kv['recall_gain']}  direct_gain {kv['direct_gain']}  fp_added {kv['fp_added']}")
+            if r["nerfp"]:
+                print("  ner false positives by type: " + "  ".join(f"{k} {v}" for k, v in r["nerfp"].items()))
             if not ok:
                 print(out, file=sys.stderr)
                 print("the test failed; nothing is recorded from an invalid run", file=sys.stderr)
@@ -289,9 +310,10 @@ def main(argv: list[str] | None = None) -> int:
         stop(pf)
 
     if args.record:
-        caveat = ("Synthetic 74-case corpus; entity-level, type-agnostic overlap. NER model is the one "
-                  "named, which may not be loke's default (qwen2.5:7b). The privacy-filter sidecar is "
-                  "an opt-in layer of pipeline.run (F3b.3), off by default. Presidio not measured.")
+        pf_note = ("The privacy-filter sidecar was not run (--no-pf)." if args.no_pf else
+                   "The privacy-filter sidecar is an opt-in layer of pipeline.run (F3b.3), off by default.")
+        caveat = (f"Synthetic {ncases}-case corpus; entity-level, type-agnostic overlap. NER model is the one "
+                  f"named, which may not be loke's default (qwen2.5:7b). {pf_note} Presidio not measured.")
         layer_model = {"ner": (f"ollama:{args.ner_model}", digest), "pf": ("openai/privacy-filter", pf_rev)}
         written, refused = record(runs, workload=workload, caveat=caveat, layer_model=layer_model)
         print(f"recorded {len(written)} row(s) to {result.RESULTS_DIR}")
