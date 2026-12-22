@@ -441,6 +441,15 @@ step_checks() {
                 "from it would be wrong" >&2; failed=1; }
   fi
 
+  # RG1.7 (4), RG1.7a (6): score_patterns.py mirrors regex.tk's post-match steps in Python, so
+  # it is held to the compiled detector: its predicates answer the toke tests' vectors, and on
+  # this corpus its figures equal test_detection_recall.tk's.
+  if [[ -f tests/fixtures/pii-corpus/test_score_patterns.py ]]; then
+    echo "  the Python corpus scorer agrees with the compiled regex layer"
+    python3 tests/fixtures/pii-corpus/test_score_patterns.py 2>&1 | tail -3 >&2
+    [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "  tests/fixtures/pii-corpus/test_score_patterns.py failed" >&2; failed=1; }
+  fi
+
   # T15.8: the browser test runner for the nine MK9 JS utilities, run in headless Chrome.
   # 106 assertions. It existed and nothing ran it.
   if [[ -f packages/moke/static/js/tests/test-runner.html ]] && command -v node >/dev/null \
