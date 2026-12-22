@@ -1,0 +1,195 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=test.integration.loopbackonly;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=std:std;
+i=process:std.process;
+i=reach:shared.reachability;
+i=sh:shared.types;
+i=cfg:shared.config;
+i=pipe:core.privacy.pipeline;
+i=sp:core.privacy.systemprompt;
+i=sdb:core.storage.db;
+i=ol:core.models.ollama;
+i=rl:core.router.routellm;
+i=upd:core.installer.updater;
+i=disc:core.mcp.discovery;
+i=dr:core.feedback.draft;
+i=disp:core.providers.dispatcher;
+i=pt:core.providers.types;
+i=rtr:core.router.router;
+i=fb:core.router.fallback;
+i=hr:core.audit.hoprecord;
+i=settings:page.api.settings;
+
+(* MK6.21 — a non-loopback Ollama is not a supported configuration (decided 2026-12-22), so
+   shared.reachability's LOCAL calls send nothing to a host that is not exactly 127.0.0.1,
+   localhost or [::1], and config.toml and the settings endpoint refuse such an address.
+
+   Judged by what ARRIVES at scripts/lib/http_recorder.py. The "remote" address is
+   http://0.0.0.0:<port>: isloopbackurl says it is not loopback, and yet a connection to it
+   reaches the recorder listening on 127.0.0.1 (measured with curl, 2026-12-22, as was
+   http://[::ffff:127.0.0.1]:<port>). So a request the code under test sends there is seen,
+   and "refused without any send" is a fact about the recorder's log, not about a return
+   value. Before this story localserviceup answered true for it (it is not islocalurl's
+   substring), and localpost, localget and localdelete sent. *)
+
+f=readfile(p:str):str{
+  <mt file.read(p) { $ok:v v; $err:e "" }
+};
+
+f=pause():i64{
+  let hd=mt process.spawn(@("sleep";"0.1")) { $ok:h h; $err:e 0 };
+  if(hd==0){}el{ process.wait(hd); };
+  <0
+};
+
+f=waitport(portfile:str):str{
+  let p=mut."";
+  lp(let k=0;k<100 && str.len(p)==0;k=k+1){
+    p=readfile(portfile);
+    if(str.len(p)==0){ pause() }el{}
+  };
+  <p
+};
+
+f=openfreshstore():i64{
+  let dir=str.concat(std.homedir();"/.loke/test-loopback-only");
+  file.mkdir(dir);
+  file.delete(str.concat(dir;"/loke.db"));
+  file.delete(str.concat(dir;"/loke.db-wal"));
+  file.delete(str.concat(dir;"/loke.db-shm"));
+  <mt sdb.openstore(dir) {
+    $ok:s 1;
+    $err:e 0
+  }
+};
+
+f=nokeys():$apikeys{
+  <$apikeys{anthropic:"";openai:""}
+};
+
+f=ollamahop(id:str):$routingdecision{
+  <$routingdecision{
+    model:$modelspec{
+      id:id;
+      provider:$provider{$ollama:0};
+      contextwindow:8000 as u32;
+      costper1kinput:0.0;
+      costper1koutput:0.0;
+      tier:$modeltier{$interactive:0}
+    };
+    reason:"hand-built hop";
+    tier:$modeltier{$interactive:0};
+    estimatedcost:0.0;
+    estimatedlatencyms:0 as u32
+  }
+};
+
+f=requestof(text:str):$completionrequest{
+  <$completionrequest{
+    modelid:"";
+    messages:@(pt.usermsg(text));
+    systemprompt:"";
+    maxtokens:64 as u32;
+    temperature:0.0;
+    stream:false
+  }
+};
+
+f=unreachable(s:$ollamastatus):bool{
+  <mt s {
+    $running:v false;
+    $stopped:v false;
+    $unreachable:v true
+  }
+};
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+  let hex:str=str.randhex(8);
+  let base="/tmp/loke_loopback_\(hex)";
+  let logp="\(base).log";
+  let rec=mt process.spawn(@("python3";"scripts/lib/http_recorder.py";logp;"\(base).port")) { $ok:h h; $err:e 0 };
+  let port=waitport("\(base).port");
+  if(t.assert(rec!=0 && str.len(port)>0;"the recorder came up")){pass=pass+1}el{fail=fail+1};
+  let local="http://127.0.0.1:\(port)";
+  let portnum=mt str.toint(port){$ok:v v;$err:e 0};
+  let remote="http://0.0.0.0:\(port)";
+
+  (* ── Control: the loopback address is sent to ─────────────────────────── *)
+  if(t.assert(str.contains(reach.localget(local;"/api/version");"0.0.0-recorder");"control: localget to 127.0.0.1 answers")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(readfile(logp);"GET /api/version");"control: and it arrived")){pass=pass+1}el{fail=fail+1};
+
+  (* ── shared.reachability refuses the remote address, sending nothing ─────── *)
+  let before=str.len(readfile(logp));
+  if(t.assert(!reach.isloopbackurl(remote);"0.0.0.0 is not a loopback host")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!reach.localserviceup(remote);"localserviceup is false for a host that is not loopback")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(reach.localpost(remote;"/api/chat";"{\"probe\":\"post\"}");"";"localpost to it answers nothing")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(reach.localget(remote;"/api/tags");"";"localget to it answers nothing")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!reach.localdelete(remote;"/api/delete";"{\"name\":\"probe\"}");"localdelete to it is false")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!reach.localanswers(remote;"/health");"localanswers is false")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.len(readfile(logp))==before;"and NOTHING arrived at the recorder from any of them")){pass=pass+1}el{fail=fail+1};
+
+  (* ── The callers MK6.21 names, each now fail-closed on the remote address ── *)
+  let rc=ol.new(remote);
+  if(t.assert(unreachable(ol.healthcheck(rc));"core.models.ollama: a remote Ollama reads as unreachable")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(ol.generateplain(rc;$generateopts{model:"m";prompt:"Jane Citizen";system:"";numgpu:0 as i32});"";"generate sends nothing")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(ol.sendchatplain(rc;$chatopts{model:"m";messages:@(pt.usermsg("Jane Citizen"));system:"";numgpu:-1 as i32});"";"chat sends nothing")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!ol.pullmodelplain(rc;"m");"pull sends nothing")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!ol.deletemodelplain(rc;"m");"delete sends nothing")){pass=pass+1}el{fail=fail+1};
+  let rr=rl.queryat(remote;"Jane Citizen";0.5);
+  if(t.assert(!rr.available && !rl.isavailableat(remote);"core.router.routellm: a remote router sidecar is not available")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(upd.getlatestdigestat(remote;"m");"";"core.installer.updater sends nothing")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!disc.isserver(disc.probeport("0.0.0.0";portnum as i32));"core.mcp.discovery: a host that is not loopback is not probed as a server")){pass=pass+1}el{fail=fail+1};
+  let d=dr.draftat($draftcontext{requestid:"r1";userdescription:"Jane Citizen";pipelinelogs:@();modelused:"m";provider:"p";latencyms:0;errorcode:""};remote);
+  if(t.asserteq(d.title;dr.draftrespfail("r1";"Jane Citizen").title;"core.feedback.draft sends nothing and reports the draft failed")){pass=pass+1}el{fail=fail+1};
+  let ld=disp.new(nokeys();remote);
+  if(t.asserteq(disp.sendbody(ld;$provider{$ollama:0};"{\"model\":\"m\",\"messages\":[]}");"";"core.providers.dispatcher: the local provider sends nothing to a remote ollama_url")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.len(readfile(logp))==before;"and NOTHING arrived at the recorder from any caller")){pass=pass+1}el{fail=fail+1};
+
+  (* ── loke ask's chain: the local hop is refused before a disclosure row is reserved ── *)
+  let store=openfreshstore();
+  if(t.assert(store!=0;"a fresh store opened")){pass=pass+1}el{fail=fail+1};
+  let run=sp.runforward("Summarise the weather report for today.";"";pipe.newconfig(reach.deadurl();reach.deadurl()));
+  let facts=hr.factsof(run;"cli-ask";"user_choice";"user");
+  let open=rtr.namedconfig(reach.deadurl();"best-quality";false;true);
+  let out=fb.dispatchchain(store;"cli-ask";ld;$fallbackchain{chainhops:@(ollamahop("fake:latest"));chainsens:$sensitivitylevel{$public:0};chainnote:""};open;requestof("Summarise the weather report for today.");"";facts);
+  if(t.assert(!fb.answered(out);"a chain whose only hop is a remote Ollama is not answered")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(out.chainfailures;"ollama_url is not on this machine");"and says why (got: \(out.chainfailures))")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(sdb.scalari64("SELECT COUNT() AS n FROM disclosure_log";@();"n";0-1)==0;"no disclosure row was reserved for a send that cannot happen")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(sdb.scalari64("SELECT COUNT() AS n FROM audit_log WHERE event_type=? AND correlation_id=?";@("llm_request_refused";run.requestid);"n";0-1)==1;"the refused hop is audited as llm_request_refused")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.len(readfile(logp))==before;"and nothing arrived")){pass=pass+1}el{fail=fail+1};
+
+  (* ── config.toml: a remote address refuses every run ─────────────────────── *)
+  let remoteollama="[providers]\nollama_url = \"\(remote)\"\n";
+  let remotepresidio="[privacy]\npresidio_url = \"http://presidio.example.net:5002\"\n";
+  let localboth="[providers]\nollama_url = \"http://localhost:11434\"\n\n[privacy]\npresidio_url = \"http://127.0.0.1:5002\"\n";
+  if(t.assert(str.contains(cfg.urlerror(remoteollama);"providers.ollama_url");"a non-loopback providers.ollama_url is a config error")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(cfg.urlerror(remotepresidio);"privacy.presidio_url");"so is a non-loopback privacy.presidio_url")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(cfg.urlerror(localboth);"";"loopback addresses are not")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(cfg.urlerror("");"";"nor is a config with no addresses (the defaults)")){pass=pass+1}el{fail=fail+1};
+  let refused=pipe.runforward("Summarise the weather report for today.";"";pipe.withlokeconfig(pipe.newconfig(reach.deadurl();reach.deadurl());cfg.fromtext(remoteollama)));
+  if(t.assert(!pipe.issafetoforward(refused);"a run made with that config is refused")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(pipe.refusalreason(refused);"providers.ollama_url");"naming the setting (got: \(pipe.refusalreason(refused)))")){pass=pass+1}el{fail=fail+1};
+  let allowed=pipe.runforward("Summarise the weather report for today.";"";pipe.withlokeconfig(pipe.newconfig(reach.deadurl();reach.deadurl());cfg.fromtext(localboth)));
+  if(t.assert(pipe.issafetoforward(allowed);"control: a run with loopback addresses is not refused")){pass=pass+1}el{fail=fail+1};
+
+  (* ── The settings endpoint ────────────────────────────────────────────── *)
+  let sr=settings.respond("{\"key\":\"ollama_url\",\"value\":\"http://10.1.2.3:11434\"}");
+  if(t.assert(sr.status==400;"POST /api/settings refuses a non-loopback ollama_url")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(sr.body;"must be an address on this machine");"saying why")){pass=pass+1}el{fail=fail+1};
+  let sp2=settings.respond("{\"key\":\"presidio_url\",\"value\":\"https://presidio.example.net\"}");
+  if(t.assert(sp2.status==400;"and a non-loopback presidio_url")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!file.exists(settings.settingspath()) || !str.contains(readfile(settings.settingspath());"example.net");"neither was written to the settings file")){pass=pass+1}el{fail=fail+1};
+
+  if(rec!=0){ process.kill(rec); process.wait(rec); }el{};
+  file.delete(logp);
+  file.delete("\(base).port");
+  <fail
+};
