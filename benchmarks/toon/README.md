@@ -6,7 +6,7 @@
 **First run:** 2026-09-20
 
 ```
-python3 benchmarks/toon/run.py --self-test   # 7 guard groups on the instrument
+python3 benchmarks/toon/run.py --self-test   # 8 guard groups on the instrument
 python3 benchmarks/toon/run.py               # measure and print
 python3 benchmarks/toon/run.py --record      # write through benchmarks/lib/result.py
 ```
@@ -68,13 +68,26 @@ is unstarted rather than half-started.
 
 | Format | Why |
 |---|---|
-| **F4 TOON** | No faithful encoder is available. The methodology specifies the `toon-format/toon` implementation; no Python or JS package is installed here, and loke's own encoder is `packages/core/src/optimiser/toon.tk` and needs the compiler. **An encoder written from the format's description would measure a format of this harness's invention under TOON's name**, which is worse than reporting no number |
+| **F4 TOON (reference)** | The methodology specifies the `toon-format/toon` implementation; no Python or JS package is installed. **An encoder written from the format's description would measure a format of this harness's invention under TOON's name**, which is worse than reporting no number. TOON is counted instead from encodings toke produces — see below |
 | F5 LLMLingua | Needs the sidecar and its XLM-RoBERTa weights, which this repository does not bundle (`claims.md` C2) |
 | F6 TOON + LLMLingua | Composition of two unavailable formats |
 | F7 toke | Needs the compiler |
 
-So this harness currently establishes the **baseline** that TOON will have to beat,
-and cannot yet say whether it does.
+## F4: TOON from toke (VM1.7, 2026-12-22)
+
+```
+benchmarks/toon/encode.sh "$BUILDDIR/toonenc-out"      # needs TOKE_DIR and the run_tests archives
+python3 benchmarks/toon/run.py --encoded "$BUILDDIR/toonenc-out"
+```
+
+`encode.sh` builds `driver/toonenc.tk` with the pinned compiler and runs two encoders that already
+ship over every payload: `f4_toon_loke`, loke's codec (`core.optimiser.toon.jsontotoon`), and
+`f4_toon_std`, toke's `std.toon`. Neither is the reference implementation, and every row says so.
+`lib/encoded.py` counts an encoding only if it was not a refusal, its own decoder gives back the
+payload, and its SHA-256 matches `datasets/encoded.sha256`; a pinned encoding that moves or stops
+round-tripping fails the run. Figures: `docs/metrics-baseline.md`, "TOON input tokens". loke's codec
+refuses the nested and mixed shapes; `std.toon` does not round-trip three payloads and is excluded
+on them.
 
 ## Tokenisers
 

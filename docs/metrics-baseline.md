@@ -390,6 +390,58 @@ geometric mean over two tokenisers. Token counts are deterministic, so one run i
 **Corrected 2026-09-28:** the YAML ratio for 1000 uniform rows was published one hundredth too
 high, rounded up from a recorded 1.4946. The check found the rounding error the first time it ran.
 
+### TOON input tokens, from loke's own codec and std.toon — 2026-12-22
+
+**Evidence: verified.** Every figure cites the recorded row it was read from: eighteen rows that
+`benchmarks/toon/run.py --encoded … --record` wrote on 2026-12-22 (UTC) at toke `ea7ddf22` (3.2.0),
+ooke `7ac2472`, loke `475b580c`, promoted verbatim. N is 2: each ratio is a geometric mean over
+`cl100k_base` and `o200k_base`. Token counts are deterministic, so one run is the measurement.
+
+**Which TOON this is.** Not the `toon-format/toon` reference implementation the methodology names.
+The text is produced by `core.optimiser.toon.jsontotoon` (loke's codec, MK6.7) and by toke's
+`std.toon` `toon.fromjson`, both at the pin, run by `benchmarks/toon/encode.sh`. Each encoding was
+decoded by its own decoder and compared with the generated payload before it was counted, and its
+SHA-256 is pinned in `benchmarks/toon/datasets/encoded.sha256`.
+
+| Payload | loke codec vs indented JSON | loke codec vs **minified** JSON | std.toon vs indented | std.toon vs **minified** |
+|---|---|---|---|---|
+| Uniform tabular, 100 rows | 3.03x <sub>[ev:420d905f567d n=2]</sub> | **1.68x** <sub>[ev:b2f4f937aff5 n=2]</sub> | 3.22x <sub>[ev:336710b182b7 n=2]</sub> | **1.79x** <sub>[ev:6358c474f6f5 n=2]</sub> |
+| Uniform tabular, 1000 rows | 3.05x <sub>[ev:4ac59a4f328a n=2]</sub> | **1.69x** <sub>[ev:ef0c4c4ef60c n=2]</sub> | 3.25x <sub>[ev:efc67825fd65 n=2]</sub> | **1.80x** <sub>[ev:e450e7f5eb70 n=2]</sub> |
+| Wide, 40 columns | 2.42x <sub>[ev:a2a0f47bd615 n=2]</sub> | **1.79x** <sub>[ev:39d9ded2d784 n=2]</sub> | 2.45x <sub>[ev:cce085b4d542 n=2]</sub> | **1.81x** <sub>[ev:7b722243e006 n=2]</sub> |
+| Sparse, 70% null | 4.97x <sub>[ev:498cfb175d15 n=2]</sub> | **3.23x** <sub>[ev:dec9dc7bf865 n=2]</sub> | 5.33x <sub>[ev:91e96b91493d n=2]</sub> | **3.46x** <sub>[ev:ce6224098faf n=2]</sub> |
+| BITRE road fatalities, 500 rows — real data, CC BY | 2.97x <sub>[ev:b9fd45b17adb n=2]</sub> | **1.87x** <sub>[ev:84ddb22d090e n=2]</sub> | not counted | not counted |
+| Nested, 100 | refused | refused | not counted | not counted |
+| Mixed types, 100 | refused | refused | not counted | not counted |
+
+Ratios are `tokens(baseline) / tokens(TOON)`; above 1.0 is a saving. The minified-JSON columns are
+the ones that matter (see the 2026-09-20 section): they are what TOON saves beyond deleting whitespace.
+
+**The gaps are results.** loke's codec **refuses** the nested and mixed payloads (an array of objects
+holding nested objects or arrays), by design, rather than approximating them; those shapes have no
+figure. `std.toon` **does not round-trip** three payloads and is excluded on them: it gives back a
+numeric-looking string as a number (BITRE's `crash_id` `"20203158"` returns as `20203158`) and nested
+objects as JSON-in-a-string. A token count for text that decodes to different data is not a saving.
+
+**Caveats, which travel with the numbers:**
+
+- **Input tokens only.** No model was called, so this says nothing about accuracy: a format that saves
+  tokens and loses accuracy is worse. The accuracy half of the methodology needs model spend that has
+  not been authorised.
+- **Not the reference implementation**, and not TOON's published figures: a different encoder may
+  write different text.
+- **Anthropic and Google token counts are absent**, not approximated, for the reasons in the 2026-09-20
+  section.
+- Four of the five counted payloads are synthetic shapes. The real dataset lands inside their range.
+- This does **not** reinstate the withdrawn TOON savings figure (see "Withdrawn figures"), which was a character
+  ratio with no workload.
+
+Reproduce (needs the pinned toolchain and the test archives `scripts/run_tests.sh` builds):
+
+```sh
+benchmarks/toon/encode.sh "$BUILDDIR/toonenc-out"
+python3 benchmarks/toon/run.py --encoded "$BUILDDIR/toonenc-out"
+```
+
 ### Regex detector throughput, against F3.1's 10MB/s target — 2026-09-24
 
 **Evidence: legacy, unverified.** No row for it is in the ledger, and the table prints the median
@@ -631,7 +683,7 @@ The apparatus needed to change this is specified and tracked:
 | No pinned model versions, seeds, repetition or confidence intervals | VM1.2, VM1.3 |
 | No container, so no reproducible environment | VM1.4 |
 | CI uploads pass/fail counts only, never numbers | VM1.5 |
-| ~~The token-optimisation methodology is written but not implemented~~ — **baselines done**, see above; the accuracy half needs model spend | VM1.7 |
+| ~~The token-optimisation methodology is written but not implemented~~ — **baselines done**, and TOON input tokens from loke's codec (2026-12-22), see above; the accuracy half needs model spend | VM1.7 |
 | No disclosure accounting on any request | DA1 |
 | ~~No labelled PII corpus and no ground truth~~ — **done**, see the measurement above | AD1.1 |
 
