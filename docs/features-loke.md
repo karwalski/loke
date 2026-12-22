@@ -68,7 +68,7 @@ Multi-layer detection system ensuring all outbound data passes through privacy f
 | Semantic cache | `core/optimiser/cache.tk` | Up to 73% on hits | Vector-store backed prompt cache — embedding similarity (0.92 threshold), 24h TTL, auto-eviction |
 | Token budget | `core/optimiser/budget.tk` | — | Daily/weekly/monthly limits with pre-flight cost estimates |
 
-**Combined target:** 60–80% token reduction on typical prompts.
+**Combined design target (not measured):** 60–80% token reduction on typical prompts. No benchmark has been run; no tokeniser, baseline or sample size is fixed.
 
 ---
 

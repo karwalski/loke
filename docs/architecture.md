@@ -109,7 +109,7 @@ User Input
             ▼
 ┌───────────────────────┐
 │ Token Optimiser (F4)  │  TOON serialisation + LLMLingua compression
-│  60–80% token savings │
+│  60–80% target (n.m.) │  Design target, not measured: no benchmark run
 └───────────┬───────────┘
             │ compressed prompt
             ▼

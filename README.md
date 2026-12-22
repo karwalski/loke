@@ -60,7 +60,7 @@ Multi-layer PII detection with 4 consensus strategies, reversible placeholder ma
 
 ### Token Optimisation
 
-Combined target: **60–80% token reduction**.
+Combined design target: 60–80% token reduction. **Not measured:** no benchmark has been run, and no tokeniser, baseline or sample size is fixed.
 
 - **TOON format** — 30–60% savings on structured data
 - **LLMLingua compression** — up to 20x on natural language prompts
