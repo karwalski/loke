@@ -1,0 +1,258 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=moke.finance.confidence;
+i=str:std.str;
+i=ft:moke.finance.types;
+
+(* MK21.5 - surface extraction confidence and reconcile against the statement's own balances.
+
+   A misread amount produces a wrong budget presented with total confidence: the failure NC1.6
+   removed from the dashboard. So every field keeps the confidence its extractor gave it, a field
+   that falls short is FLAGGED for review rather than silently accepted, the running totals say
+   how many fields and transactions are still unreviewed, and the statement's stated opening and
+   closing balances are checked against the sum of the transactions. A mismatch blocks: the
+   caller reports it and does not go on to build anything from those transactions.
+
+   Session-only, like the rest of moke.finance (MK21.2 is undecided). Nothing here writes to
+   disk or the database, logs, or sends anything. The reasons and messages it produces carry
+   counts and field names only, never a statement value: the cents are returned as numbers for
+   the caller to show the user, and are never put into a string here.
+
+   There is deliberately no "accept all": each flagged field is marked reviewed one at a time,
+   by index, because a bulk accept is exactly the silent acceptance this story removes. *)
+
+(* One field that needs the user's review. rowindex indexes $importresult.rows, or is -1 for a
+   stated balance. field names which mapped field it is ("date", "amount", ..., "opening",
+   "closing"). reason says why, without any statement value. *)
+t=$reviewitem{
+  rowindex:i64;
+  field:str;
+  path:str;
+  confidence:f64;
+  loc:$sourceloc;
+  reason:str;
+  reviewed:bool
+};
+
+(* The review state of one import. fieldschecked counts every present field that was judged,
+   flagged or not, so the UI can say "3 of 212 fields need review". *)
+t=$review{
+  items:@$reviewitem;
+  fieldschecked:i64
+};
+
+t=$reviewtally{
+  fieldschecked:i64;
+  flagged:i64;
+  reviewed:i64;
+  unreviewed:i64
+};
+
+(* Running totals over structured transactions, with how much of them rests on unreviewed
+   fields. provisional is true while anything is unreviewed. *)
+t=$runningtotal{
+  transactions:i64;
+  netcents:i64;
+  creditcents:i64;
+  debitcents:i64;
+  flaggedfields:i64;
+  unreviewedfields:i64;
+  unreviewedtransactions:i64;
+  unreviewednetcents:i64;
+  provisional:bool
+};
+
+(* The reconciliation of one statement. status is "reconciled", "mismatch" or "unverifiable"
+   (the statement does not state both balances). blocking is true for a mismatch: the caller
+   must report it prominently and not proceed. differencecents is expected minus summed, so a
+   positive difference means the transactions are short by that much. firstbreak is the
+   rowindex of the first transaction whose running balance does not follow from the one before
+   it, or -1, so the user is pointed at where to look. balanceflagged is true when a stated
+   balance was itself read with a confidence that needs review. *)
+t=$reconciliation{
+  status:str;
+  reconciled:bool;
+  blocking:bool;
+  openingcents:i64;
+  closingcents:i64;
+  expectedchangecents:i64;
+  summedchangecents:i64;
+  differencecents:i64;
+  transactions:i64;
+  firstbreak:i64;
+  balanceflagged:bool;
+  message:str
+};
+
+(* The review threshold. A field below it is flagged.
+
+   0.95, provisionally. Exact extraction (csv, xlsx, pdftext) is 1.0 by contract and so never
+   flagged on confidence; the threshold therefore only ever bites on OCR fields. For those the
+   cost is asymmetric: an unnecessary flag costs the user one glance, while a misread digit in an
+   amount silently corrupts every total built on it, so the threshold sits high. It is a named
+   constant because the right value is a calibration and product decision that cannot be made
+   until MK21.4a's OCR engine is measured against statement-scan.png (what confidence do its
+   misreads actually carry?). Change it here and nowhere else. *)
+f=reviewthreshold():f64{
+  <0.95
+};
+
+(* Why a field with this path and confidence needs review, or "" when it does not. present is
+   false for a field that is absent (no text and no path), which is never flagged.
+
+   The range test is written as !(in range) so that a NaN confidence, which compares false with
+   everything, is flagged rather than slipping past a "c < threshold" test. A non-exact path
+   claiming 1.0 contradicts the contract (1.0 only for exact extraction): it is the signature of
+   an extractor that defaulted its confidence, so it is flagged too. *)
+f=reasonfor(path:str;confidence:f64;present:bool):str{
+  if(!present){ <"" }el{};
+  if(path.len==0){ <"no extraction path" }el{};
+  if(!(ft.isexactpath(path) || str.eq(path;"ocr"))){ <"unknown extraction path" }el{};
+  if(!(confidence>=0.0 && confidence<=1.0)){ <"confidence out of range" }el{};
+  if(!ft.isexactpath(path) && confidence>=1.0){ <"an inexact path claims exact confidence" }el{};
+  if(confidence<reviewthreshold()){ <"confidence below the review threshold" }el{};
+  <""
+};
+
+f=fieldreason(fd:$rawfield):str{
+  <reasonfor(fd.path;fd.confidence;fd.text.len>0 || fd.path.len>0)
+};
+
+f=needsreview(fd:$rawfield):bool{
+  <fieldreason(fd).len>0
+};
+
+f=ispresent(fd:$rawfield):bool{
+  <fd.text.len>0 || fd.path.len>0
+};
+
+f=judge(rv:$review;rowindex:i64;name:str;fd:$rawfield):$review{
+  if(!ispresent(fd)){ <rv }el{};
+  let why:str=fieldreason(fd);
+  if(why.len==0){ <$review{items:rv.items;fieldschecked:rv.fieldschecked+1} }el{};
+  <$review{items:rv.items.push($reviewitem{rowindex:rowindex;field:name;path:fd.path;confidence:fd.confidence;loc:fd.loc;reason:why;reviewed:false});fieldschecked:rv.fieldschecked+1}
+};
+
+(* Judge every mapped field of every row, and the stated balances. The cells are not judged
+   separately: they are the same text the mapped fields were taken from. *)
+f=fromrows(rows:@$rawrow;opening:$statedbalance;closing:$statedbalance):$review{
+  let rv=mut.$review{items:@();fieldschecked:0};
+  lp(let i=0;i<rows.len;i=i+1){
+    let r:$rawrow=rows.get(i);
+    rv=judge(rv;i;"date";r.date);
+    rv=judge(rv;i;"description";r.description);
+    rv=judge(rv;i;"amount";r.amount);
+    rv=judge(rv;i;"debit";r.debit);
+    rv=judge(rv;i;"credit";r.credit);
+    rv=judge(rv;i;"balance";r.balance);
+    rv=judge(rv;i;"currency";r.currency)
+  };
+  if(opening.found){ rv=judge(rv;0-1;"opening";opening.raw) }el{};
+  if(closing.found){ rv=judge(rv;0-1;"closing";closing.raw) }el{};
+  <rv
+};
+
+f=fromimport(res:$importresult):$review{
+  <fromrows(res.rows;res.opening;res.closing)
+};
+
+(* The user has looked at item idx and accepted it. One item at a time, by design. An index
+   out of range changes nothing. *)
+f=markreviewed(rv:$review;idx:i64):$review{
+  let out=mut.@();
+  lp(let i=0;i<rv.items.len;i=i+1){
+    let it:$reviewitem=rv.items.get(i);
+    if(i==idx){
+      out=out.push($reviewitem{rowindex:it.rowindex;field:it.field;path:it.path;confidence:it.confidence;loc:it.loc;reason:it.reason;reviewed:true})
+    }el{
+      out=out.push(it)
+    }
+  };
+  <$review{items:out;fieldschecked:rv.fieldschecked}
+};
+
+f=tally(rv:$review):$reviewtally{
+  let done=mut.0;
+  lp(let i=0;i<rv.items.len;i=i+1){
+    if(rv.items.get(i).reviewed){ done=done+1 }el{}
+  };
+  <$reviewtally{fieldschecked:rv.fieldschecked;flagged:rv.items.len;reviewed:done;unreviewed:rv.items.len-done}
+};
+
+(* Whether a transaction rests on anything unreviewed: an unreviewed flagged field of its row,
+   or, when no field of its row was flagged at all, its own weakest path and confidence failing
+   the same test. The second case is what stops a transaction built from fields this review
+   never saw from being silently accepted. *)
+f=txunreviewed(tx:$transaction;rv:$review):bool{
+  let seen=mut.false;
+  let open=mut.false;
+  lp(let i=0;i<rv.items.len;i=i+1){
+    let it:$reviewitem=rv.items.get(i);
+    if(it.rowindex==tx.rowindex){
+      seen=true;
+      if(!it.reviewed){ open=true }el{}
+    }el{}
+  };
+  if(seen){ <open }el{};
+  <reasonfor(tx.path;tx.confidence;true).len>0
+};
+
+f=totals(txs:@$transaction;rv:$review):$runningtotal{
+  let net=mut.0;
+  let credit=mut.0;
+  let debit=mut.0;
+  let opentx=mut.0;
+  let opennet=mut.0;
+  lp(let i=0;i<txs.len;i=i+1){
+    let tx:$transaction=txs.get(i);
+    net=net+tx.amountcents;
+    if(tx.amountcents>0){ credit=credit+tx.amountcents }el{ debit=debit+tx.amountcents };
+    if(txunreviewed(tx;rv)){
+      opentx=opentx+1;
+      opennet=opennet+tx.amountcents
+    }el{}
+  };
+  let tl:$reviewtally=tally(rv);
+  <$runningtotal{transactions:txs.len;netcents:net;creditcents:credit;debitcents:debit;flaggedfields:tl.flagged;unreviewedfields:tl.unreviewed;unreviewedtransactions:opentx;unreviewednetcents:opennet;provisional:tl.unreviewed>0 || opentx>0}
+};
+
+(* What the totals line says about review, in counts only. *)
+f=totalsnote(tot:$runningtotal):str{
+  if(!tot.provisional){ <"Every field behind these totals was read exactly or has been reviewed." }el{};
+  <"\(str.fromint(tot.unreviewedfields)) flagged fields are unreviewed, affecting \(str.fromint(tot.unreviewedtransactions)) transactions. These totals are provisional until they are reviewed."
+};
+
+(* The rowindex of the first transaction, in statement order, whose stated running balance is
+   not the previous one plus its amount; -1 when the chain holds or there is no balance column. *)
+f=firstbreak(txs:@$transaction):i64{
+  lp(let i=1;i<txs.len;i=i+1){
+    let prev:$transaction=txs.get(i-1);
+    let cur:$transaction=txs.get(i);
+    if(prev.hasbalance && cur.hasbalance && prev.balancecents+cur.amountcents!=cur.balancecents){ <cur.rowindex }el{}
+  };
+  <0-1
+};
+
+(* Check the transactions against the balance change the statement itself states. *)
+f=reconcile(txs:@$transaction;opening:$statedbalance;closing:$statedbalance):$reconciliation{
+  let sum=mut.0;
+  lp(let i=0;i<txs.len;i=i+1){ sum=sum+txs.get(i).amountcents };
+  let flagged:bool=(opening.found && needsreview(opening.raw)) || (closing.found && needsreview(closing.raw));
+  let brk:i64=firstbreak(txs);
+  if(!opening.found || !closing.found){
+    <$reconciliation{status:"unverifiable";reconciled:false;blocking:false;openingcents:opening.cents;closingcents:closing.cents;expectedchangecents:0;summedchangecents:sum;differencecents:0;transactions:txs.len;firstbreak:brk;balanceflagged:flagged;message:"The statement does not state both an opening and a closing balance, so these transactions cannot be checked against it. Treat them as unverified."}
+  }el{};
+  let expected:i64=closing.cents-opening.cents;
+  if(expected==sum){
+    <$reconciliation{status:"reconciled";reconciled:true;blocking:false;openingcents:opening.cents;closingcents:closing.cents;expectedchangecents:expected;summedchangecents:sum;differencecents:0;transactions:txs.len;firstbreak:brk;balanceflagged:flagged;message:"The transactions account exactly for the change between the statement's opening and closing balances."}
+  }el{};
+  let base:str="THIS STATEMENT DOES NOT RECONCILE. The transactions do not add up to the change between the statement's own opening and closing balances, so a transaction was dropped or misread. Nothing should be built from these transactions until the difference is found.";
+  let hint:str=if(flagged){" A stated balance was itself read with low confidence: check it first."}el{""};
+  <$reconciliation{status:"mismatch";reconciled:false;blocking:true;openingcents:opening.cents;closingcents:closing.cents;expectedchangecents:expected;summedchangecents:sum;differencecents:expected-sum;transactions:txs.len;firstbreak:brk;balanceflagged:flagged;message:"\(base)\(hint)"}
+};
+
+(* Whether a caller may go on to build budgets or totals from these transactions. *)
+f=mayproceed(rc:$reconciliation):bool{
+  <!rc.blocking
+};
