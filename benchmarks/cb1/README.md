@@ -14,6 +14,7 @@ items in `fixtures/` (not DABench items) with a scripted fake model and a fake e
 | `gold.py` | CB1.2 | Gold-executability check before any arm runs (X1–X4), with the harness sandbox for gold programs |
 | `harness.py` | CB1.2 | Runs the arms through one model callable; sentinel check on every B/C dispatch; re-ask/retry budget; void conditions Z1, Z4, Z5, Z6; coverage (K4, K5); the paired comparisons table |
 | `reformat.py` | CB1.2a | The output contract: stage 1 (deterministic, model-free; identity for A and B, one fixed plain-text template for C), stage 2 (one reformat model, SHA-256 digest of model, prompt and decoding, applied to every output with no bypass, arm-blind, recorded verbatim), both conditions scored, reformat delta and format compliance per arm, the 5 pp symmetry gate, result-sink rows |
+| `audit.py` | CB1.4 | Stratified ~100-item audit sample from a recorded seed, drawn and digested before results (F3); per-item verdicts; paired comparisons on the raw set and the audited subset, each with N; absolute figures only with the cancellation argument |
 | `stats.py` | CB1.2 | Exact McNemar, Newcombe paired interval, Wilson, minimum detectable difference at 80% power, Benjamini–Hochberg |
 
 ```sh
