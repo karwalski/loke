@@ -111,6 +111,52 @@ python3 tests/fixtures/pii-corpus/generate.py
 ./scripts/run_tests.sh tests/integration/test_detection_recall.tk
 ```
 
+### PII detection, marginal value of the NER layer, re-measured at toke 3.2.0 — 2026-12-22
+
+**Evidence: verified.** Every figure cites the row it was read from. Recorded by `benchmarks/ad13/run.py --ner-model qwen2.5:3b --no-pf --runs 4 --record` at loke `1522971d` (the AD1.3 per-type change, committed before the rows were written), toke `ea7ddf22` (v3.2.0), ooke `7ac2472` (v3.0.0). Four runs; the first is a warm-up and is discarded, and each figure is the mean of the other three with its BCa interval (VM1.3). Recorded 2026-12-22 UTC (2026-12-23 local).
+
+**This replaces nothing in the 2026-09-28 block below, and is not comparable with it.** The corpus has grown from 74 to 156 cases (169 labelled entities loke claims to detect, 115 of them direct identifiers), and the privacy-filter sidecar was **not** re-measured: its model is no longer in the local Hugging Face cache and fetching it needs the network. So this block is regex and NER only.
+
+| Layers | Recall | Recall, direct identifiers | Precision (cost) |
+|---|---|---|---|
+| regex alone | 0.893 <sub>[ev:ef9c3caa263a n=169]</sub> (0.893–0.893 <sub>[ev:ef9c3caa263a /ci n=169]</sub>) | 0.843 <sub>[ev:410851f273f2 n=115]</sub> (0.843–0.843 <sub>[ev:410851f273f2 /ci n=115]</sub>) | 0.938 <sub>[ev:6ce07e30d9a5 n=161]</sub> (0.938–0.938 <sub>[ev:6ce07e30d9a5 /ci n=161]</sub>) |
+| NER alone | 0.781 <sub>[ev:4152b8183cb7 n=169]</sub> (0.759–0.818 <sub>[ev:4152b8183cb7 /ci n=169]</sub>) | 0.800 <sub>[ev:ec46b60e4e2f n=115]</sub> (0.770–0.820 <sub>[ev:ec46b60e4e2f /ci n=115]</sub>) | 0.586 <sub>[ev:7b4fbc5ef69d n=248]</sub> (0.572–0.609 <sub>[ev:7b4fbc5ef69d /ci n=248]</sub>) |
+| regex + NER | 0.982 <sub>[ev:332de5fdc0aa n=169]</sub> (0.978–0.987 <sub>[ev:332de5fdc0aa /ci n=169]</sub>) | 0.974 <sub>[ev:917a0a444189 n=115]</sub> (0.967–0.981 <sub>[ev:917a0a444189 /ci n=115]</sub>) | 0.612 <sub>[ev:371520aa1a16 n=279]</sub> (0.607–0.621 <sub>[ev:371520aa1a16 /ci n=279]</sub>) |
+
+Ratios, mean of three kept runs with the BCa interval in brackets. The regex rows are deterministic, so their interval is the value.
+
+| Added to regex | Entities gained | of which direct identifiers | False-positive regions added |
+|---|---|---|---|
+| + NER | 15.0 <sub>[ev:2199519a1e78 n=169]</sub> (14.2–15.8 <sub>[ev:2199519a1e78 /ci n=169]</sub>) | 15.0 <sub>[ev:577c53d33ea7 n=169]</sub> (14.2–15.8 <sub>[ev:577c53d33ea7 /ci n=169]</sub>) | 96.3 <sub>[ev:20f99be1070a n=169]</sub> (93.5–98.3 <sub>[ev:20f99be1070a /ci n=169]</sub>) |
+
+**NER's false positives by the type NER gave them** (new in this block). Each is a detection, before merging into regions, that overlaps no labelled PII; a region made of two spurious detections counts twice here, so the total is above the regions in the table above it.
+
+| NER type | False-positive detections |
+|---|---|
+| every type | 105.0 <sub>[ev:48e794eae37a n=169]</sub> (104.2–105.8 <sub>[ev:48e794eae37a /ci n=169]</sub>) |
+| `FINANCIAL` | 31.7 <sub>[ev:53ee371f315d n=169]</sub> (31.1–32.0 <sub>[ev:53ee371f315d /ci n=169]</sub>) |
+| `LOCATION` | 29.3 <sub>[ev:44a9d1d981a0 n=169]</sub> (27.6–31.6 <sub>[ev:44a9d1d981a0 /ci n=169]</sub>) |
+| `DATE` | 24.3 <sub>[ev:aa5c84ec1c8e n=169]</sub> (22.3–25.7 <sub>[ev:aa5c84ec1c8e /ci n=169]</sub>) |
+| `ORGANIZATION` | 11.0 <sub>[ev:72108d5a4bef n=169]</sub> (10.2–11.8 <sub>[ev:72108d5a4bef /ci n=169]</sub>) |
+| `MEDICAL` | 3.7 <sub>[ev:a7f57e8169eb n=169]</sub> (3.1–4.0 <sub>[ev:a7f57e8169eb /ci n=169]</sub>) |
+| `PERSON` | 2.0 <sub>[ev:5dcc60b35bda n=169]</sub> (1.2–2.8 <sub>[ev:5dcc60b35bda /ci n=169]</sub>) |
+| `ORGINATION` | 1.7 <sub>[ev:dc608d5985ec n=169]</sub> (1.0–2.8 <sub>[ev:dc608d5985ec /ci n=169]</sub>) |
+| `ORDINAL` | 0.7 <sub>[ev:b0dbf7ea2ff5 n=169]</sub> (0.1–1.0 <sub>[ev:b0dbf7ea2ff5 /ci n=169]</sub>) |
+| `OTHER` | 0.3 <sub>[ev:39ace4d01dda n=169]</sub> (0.0–0.9 <sub>[ev:39ace4d01dda /ci n=169]</sub>) |
+| `VERSION` | 0.3 <sub>[ev:a4c11bbdc8e3 n=169]</sub> (0.0–0.9 <sub>[ev:a4c11bbdc8e3 /ci n=169]</sub>) |
+
+**What it says.** NER still buys most of the direct identifiers regex misses, at a large false-positive cost, and almost none of that cost is from names: it comes from amounts, places and dates the model labels `FINANCIAL`, `LOCATION` and `DATE`, which loke's NER prompt asks for and the corpus does not label as PII. `ORGINATION` is the model's own misspelling of a type and is reported as it came back. A type that appeared in only some runs is counted as zero in the others.
+
+**Not measured, and why:** the privacy-filter sidecar (no cached model, network needed to fetch it); Presidio (no analyser installed, network needed to install it); NER with loke's default `qwen2.5:7b` (not installed; `qwen2.5:3b`, digest `357c53fb659c`, is what ran); latency; research-proposal §5.2's statistical tests.
+
+**Provenance.** Corpus `tests/fixtures/pii-corpus`, seed 20260919, 156 cases, `corpus.jsonl` sha256 `e2805dc78b66…`. NER: `core.privacy.ner.scan` against Ollama 0.22.0 started by the harness on 127.0.0.1:11764, model already installed, never pulled; no temperature pinned because loke pins none. Scored by `core.privacy.evaluation` in `tests/integration/test_layer_marginal.tk` (entity level, type-agnostic overlap, false positives as merged regions; the per-type rows by `evaluation.spuriouskinds`). macOS arm64. Nothing was sent off the machine. The test ran under `run_tests.sh` with the keychain guard on (X8.10) and passed every run.
+
+Reproduce (after `scripts/build_loke.sh` and the moke and loke-cli trees are built):
+
+```sh
+TOKE_DIR=<toke v3.2.0> BUILDDIR=<dir> python3 benchmarks/ad13/run.py --ner-model qwen2.5:3b --no-pf --runs 4 --ollama-port 11764 --record
+```
+
 ### PII detection, marginal value per layer — 2026-09-28
 
 **Evidence: legacy, unverified.** `benchmarks/ad13/run.py --record` wrote its rows to the ignored
@@ -118,7 +164,7 @@ python3 tests/fixtures/pii-corpus/generate.py
 nothing to cite. The figures are three-run ranges, not the BCa interval VM1.3 now requires of
 anything a model produced, and `--record` no longer runs (VM1.3b). They were measured at toke
 `0b0bc4e`, not toke 3.1.0 (`86c432da`, current until F10.53) nor 3.2.0. A re-measurement on 3.1.0 was attempted on
-2026-10-01 and recorded nothing: the test runner's keychain guard fails a run this long (X8.10).
+2026-10-01 and recorded nothing: the test runner's keychain guard fails a run this long (X8.10). Regex and NER were re-measured at toke 3.2.0 on 2026-12-22, on a larger corpus, in the block above; the privacy-filter figures here have not been re-measured.
 
 **The first measurement of any detection layer other than regex.** Every earlier per-layer figure
 is void: until VM1.6e (2026-09-27) the NER and Presidio layers had never been reached at all.
