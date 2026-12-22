@@ -387,7 +387,7 @@ This yields four conditions: Opaque-Automatic, Opaque-Interactive, Transparent-A
 - Table: Interaction effects — ANOVA results for TOON x LLMLingua interaction.
 - Figure: Latency breakdown by pipeline stage.
 
-**Expected findings:** Based on the component literature, we anticipate combined savings of 60-80% on structured data tasks (TOON provides the largest contribution) and 40-60% on unstructured text tasks (LLMLingua dominates). Semantic caching is highly variable — near-100% savings on cache hits, zero on cache misses — with overall savings dependent on workload repetitiveness. The interaction between TOON and LLMLingua may be sub-additive on structured data (TOON already removes redundancy that LLMLingua would have targeted) but complementary on mixed-content prompts.
+**Expected findings (a hypothesis from the component literature, not a measurement: no benchmark has been run, and no tokeniser, baseline or sample size is fixed yet):** we anticipate combined savings of 60-80% on structured data tasks (TOON provides the largest contribution) and 40-60% on unstructured text tasks (LLMLingua dominates). Semantic caching is highly variable — near-100% savings on cache hits, zero on cache misses — with overall savings dependent on workload repetitiveness. The interaction between TOON and LLMLingua may be sub-additive on structured data (TOON already removes redundancy that LLMLingua would have targeted) but complementary on mixed-content prompts.
 
 ### 6.2 PII Detection Results
 
