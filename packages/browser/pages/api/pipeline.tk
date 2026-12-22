@@ -40,6 +40,7 @@ i=fm:core.privacy.filtermetrics;
 i=lmx:core.audit.layermetrics;
 i=dg:core.router.degraded;
 i=hr:core.audit.hoprecord;
+i=cost:core.providers.cost;
 
 (* NC1.9 — this handler is why that story existed, and this is the fix.
 
@@ -227,18 +228,42 @@ f=policymessage(d:$policydecision):str{
   }
 };
 
-(* GA1.8. classifyrisk takes its cost as an f64 PARAMETER. 0.0 is passed. It was passed because
-   the real estimate needed core.providers.*.calccost, whose f64 return was corrupted across a
-   module boundary (T-20). toke 3.1.0 fixed that (LS1.1h), so the remaining work is wiring an
-   estimate in before the request is routed, which is LS1.1y. Recorded rather than guessed at. *)
+(* LS1.1y. The risk tier's cost is a PRE-ROUTING estimate. It used to be 0.0, so every
+   decision was taken as though the request were free (T-20 was the reason, and toke 3.1.0
+   fixed it). decide runs before the request is routed, so the destination is not known
+   yet. The estimate is therefore the most the request could cost on a hosted model: its
+   input tokens (shared.types.esttokens over the anonymised text and the system prompt that
+   would be sent) plus the max_tokens every hosted send asks for, priced at the $modelspec
+   costs of the dearest hosted model in the router's registry
+   (core.router.router.dearesthostedspec). Those costs come from core.providers.cost, the one
+   table. A request routed to a local model costs nothing, but a tier decided before routing
+   cannot know that, and an estimate that might be low is the wrong direction for a risk
+   control. risktierof uses the same estimate, so the tier written to the audit row and the
+   trace is the tier that was decided. *)
+f=maxoutputtokens():i64{
+  <4096
+};
+
+f=preroutingtokensin(run:$pipelinerun):i64{
+  <(t.esttokens(anonymisedof(run.result)) as i64)+(t.esttokens(run.finalsystemprompt) as i64)
+};
+
+f=preroutingestimate(run:$pipelinerun):f64{
+  let tin=preroutingtokensin(run);
+  <requestcost(rtr.dearesthostedspec(rtr.defaultregistry();tin;maxoutputtokens());tin;maxoutputtokens())
+};
+
 f=decide(run:$pipelinerun):$policydecision{
-  let res:$piidetectionresult=run.result;
-  <policy.evaluate(policy.classifyrisk(res.sensitivity;$risktier{$low:0};0.0);res.sensitivity;"";"browser-chat")
+  <decidefor(run.result;risktierof(run))
+};
+
+f=decidefor(res:$piidetectionresult;tier:$risktier):$policydecision{
+  <policy.evaluate(tier;res.sensitivity;"";"browser-chat")
 };
 
 f=risktierof(run:$pipelinerun):$risktier{
   let res:$piidetectionresult=run.result;
-  <policy.classifyrisk(res.sensitivity;$risktier{$low:0};0.0)
+  <policy.classifyrisk(res.sensitivity;$risktier{$low:0};preroutingestimate(run))
 };
 
 (* GA1.4. insertevent, not logevent: logevent wraps a correctly-discriminated stdlib
@@ -270,10 +295,19 @@ f=auditeventfor(run:$pipelinerun;eventtype:str;provider:str;modelid:str;tokensin
     risktier:hr.risklabel(risktierof(run));
     tokensin:tokensin as u32;
     tokensout:tokensout as u32;
-    costusd:0.0;
+    costusd:auditcost(provider;modelid;tokensin;tokensout);
     durationms:durationms as u32;
     correlationid:run.requestid
   }
+};
+
+(* LS1.1y. An audit row's cost is the provider-rate cost of the tokens the provider REPORTED,
+   from core.providers.cost, the one table. It used to be 0.0 on every row. A row that sent
+   nothing (provider "none" or "cache") or went to a local model costs 0. The column keeps
+   whole cents (core.storage.audit, GA5.15), so a request costing less than half a cent is
+   stored as 0 cents. *)
+f=auditcost(provider:str;modelid:str;tokensin:i64;tokensout:i64):f64{
+  <cost.calccostlabel(provider;modelid;tokensin as u32;tokensout as u32)
 };
 
 f=recordeventwith(store:i64;run:$pipelinerun;eventtype:str;provider:str;modelid:str;tokensin:i64;tokensout:i64;durationms:i64;decision:$policydecision;approval:str):bool{
@@ -735,9 +769,9 @@ f=usagetokens(raw:str;field:str):i64{
   }
 };
 
-(* The cost of THIS request, from the cost table core.router.router attached to the decision.
-   costper1kinput and costper1koutput are f64 FIELDS of the returned $modelspec, so these are
-   the router's own figures rather than a second copy of them. A local model's fields are 0.0, so
+(* The cost of THIS request, from the $modelspec core.router.router attached to the decision.
+   costper1kinput and costper1koutput are f64 FIELDS of the returned $modelspec, and the
+   router reads them from core.providers.cost, the one cost table (LS1.1y). A local model's fields are 0.0, so
    a local request costs nothing, which is the point of routing to one. *)
 f=requestcost(spec:$modelspec;tokensin:i64;tokensout:i64):f64{
   <(((tokensin as f64)/1000.0)*spec.costper1kinput)+(((tokensout as f64)/1000.0)*spec.costper1koutput)
@@ -867,7 +901,7 @@ f=sessionrefused(code:str):i64{
    the GA1.5 recorder test: a TOON-encoded prompt is always multi-line, and the recorder's
    Content-Length disagreed with the body it logged. The Ollama body below is the same. *)
 f=anthropicbody(modelid:str;sysprompt:str;anonymised:str):str{
-  <"{\"model\":\(json.enc(modelid)),\"max_tokens\":4096,\"system\":\(popt.jsonquoted(sysprompt)),\"messages\":[{\"role\":\"user\",\"content\":\(popt.jsonquoted(anonymised))}]}"
+  <"{\"model\":\(json.enc(modelid)),\"max_tokens\":\(maxoutputtokens()),\"system\":\(popt.jsonquoted(sysprompt)),\"messages\":[{\"role\":\"user\",\"content\":\(popt.jsonquoted(anonymised))}]}"
 };
 
 (* F5.11. The one send. This was
@@ -1155,7 +1189,17 @@ f=replytokens(p:$provider;raw:str;input:bool):i64{
   if(pisolocal(p)){
     if(input){ <usagetokens(raw;"prompt_eval_count") }el{ <usagetokens(raw;"eval_count") }
   }el{};
-  if(input){ <usagetokens(raw;"input_tokens") }el{ <usagetokens(raw;"output_tokens") }
+  if(input){ <hostedusage(raw;"input_tokens") }el{ <hostedusage(raw;"output_tokens") }
+};
+
+(* LS1.1y. Anthropic reports its counts NESTED, {"usage":{"input_tokens":..,"output_tokens":..}},
+   and this used to read them at the top level with usagetokens, where they are not, so every
+   hosted request through this endpoint was audited with 0 tokens in and 0 out. Found when the
+   audit row's cost was asserted against calccostnano of the reported tokens. Read with
+   jx.nestedi64, as core.providers.anthropic reads the same object (std.json cannot read a
+   nested value, T-32). Ollama's counts are top-level and stay on usagetokens. *)
+f=hostedusage(raw:str;field:str):i64{
+  <jx.nestedi64(mt json.dec(raw){$ok:okv okv;$jsonerr:errv jx.emptyobj()};"usage";field;0)
 };
 
 f=jsonstrs(xs:@str):str{

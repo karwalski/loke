@@ -106,9 +106,12 @@ handler calls `core.optimiser.prompt`, which TOON-encodes JSON the codec accepts
 LLMLingua only when a loopback sidecar is configured (it is off by default and not bundled, C2). A
 refused or failed optimisation sends the anonymised text unchanged and says why; a result that loses a
 placeholder is refused. What it reports is measured bytes and characters per request. **No token
-reduction is measured or claimed** (C5). A tenth thing is claimed nowhere and worth stating: the **pre-flight cost estimate** is
-still `0.0` on every request (C4, GA1.5a), so governance decisions are taken as though requests were
-free.
+reduction is measured or claimed** (C5). A tenth thing is claimed nowhere and worth stating: the **budget check's pre-flight cost estimate** is
+still `0.0` on every request (C4, GA1.5a). Since LS1.1y (2026-12-22) the policy risk tier no longer
+takes a request as free: it takes an upper-bound estimate made before routing (the prompt plus
+`max_tokens`, priced at the dearest hosted model's list rates). A request's audit row now carries the
+list-rate cost of the tokens the provider reported. That is a list price, not measured or billed spend,
+and no spend figure is published from it.
 
 **The audit trail is now written (E4).** This paragraph said "never written" and that is no longer
 true. `core.storage.audit.insertevent` is called from the browser route — at the route, not the

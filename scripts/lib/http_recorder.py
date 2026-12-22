@@ -181,6 +181,11 @@ def token_answer(body):
 ANTHROPIC = {"id": "msg_recorder", "type": "message", "role": "assistant", "model": "claude-recorder",
              "content": [{"type": "text", "text": "answered-by-recorder"}],
              "usage": {"input_tokens": 11, "output_tokens": 7}}
+# LS1.1y: RECORDER_ANTHROPIC_USAGE="<input>,<output>" replaces the reported usage, so a test
+# can make a request cost whole cents (the audit column's precision). Unset: 11 and 7.
+if os.environ.get("RECORDER_ANTHROPIC_USAGE"):
+    _ain, _aout = os.environ["RECORDER_ANTHROPIC_USAGE"].split(",")
+    ANTHROPIC["usage"] = {"input_tokens": int(_ain), "output_tokens": int(_aout)}
 OPENAI = {"id": "chatcmpl-recorder", "object": "chat.completion", "model": "gpt-recorder",
           "choices": [{"index": 0, "message": {"role": "assistant", "content": "answered-by-recorder"}}],
           "usage": {"prompt_tokens": 13, "completion_tokens": 5}}

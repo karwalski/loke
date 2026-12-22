@@ -1,0 +1,126 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=core.providers.cost;
+
+i=str:std.str;
+i=t:shared.types;
+
+(* LS1.1y — THE cost table. Every price loke puts on a request comes from here: the
+   providers' calccostnano (core.providers.anthropic, core.providers.openai), the router's
+   $modelspec costs (core.router.router.specfromresult), the selector's estimate
+   (core.router.selector.estimatecost) and the strategy's ranking
+   (core.router.strategy.costin1k). There used to be four tables, kept apart only because an
+   f64 returned across a module boundary was corrupted (T-20, fixed by toke 3.1.0), and they
+   disagreed: the router priced gpt-4o at $5 / $15 per million tokens and the OpenAI
+   provider at $2.50 / $10, and the router priced an unknown model at 0.0, so it sorted and
+   was costed as free.
+
+   The owner's decision (2026-12-22) was this table, the providers' own: calccostnano, per
+   provider, in integer NANODOLLARS (1e-9 USD). Rates are whole nanodollars per token, so a
+   total is an exact integer and a sum of many requests carries no rounding. The f64 forms
+   below divide that exact total once.
+
+   Rates, and where they come from:
+   - Anthropic: published list prices (pricing page, read 2026-09-27, F5.11b), per million
+     tokens in / out: Haiku 4.5 $1 / $5, Sonnet 5 $2 / $10, Opus 5.5 $4 / $20. An id the
+     table does not recognise is priced at $3 / $15, what the provider's fallback always
+     charged: above Sonnet 5 and Haiku 4.5, so an unknown model is not costed as the cheap
+     one.
+   - OpenAI: gpt-4o-mini $0.15 / $0.60, anything else $2.50 / $10 (the gpt-4o rate). Not
+     re-checked since they were written.
+   - Ollama and local: 0, free at the point of use, which is the point of routing to one.
+   - Google, Mistral, OpenRouter: loke has no client and no published rate for them, so a
+     model there is priced at the Anthropic unknown-model rate, $3 / $15. That is not a claim
+     about anyone's price; it keeps a hosted model from ever being costed as free.
+
+   These are list prices, not measured spend: no request was sent to find them, and cache,
+   batch and data-residency multipliers are not applied. docs/metrics-baseline.md is the
+   only place that publishes a figure derived from them. *)
+f=anthropicnanoin(modelid:str):i64{
+  if(str.contains(modelid;"claude-haiku-4-5")){ <1000 }el{};
+  if(str.contains(modelid;"claude-sonnet-5")){ <2000 }el{};
+  if(str.contains(modelid;"claude-opus-5-5")){ <4000 }el{};
+  <3000
+};
+
+f=anthropicnanoout(modelid:str):i64{
+  if(str.contains(modelid;"claude-haiku-4-5")){ <5000 }el{};
+  if(str.contains(modelid;"claude-sonnet-5")){ <10000 }el{};
+  if(str.contains(modelid;"claude-opus-5-5")){ <20000 }el{};
+  <15000
+};
+
+f=openainanoin(modelid:str):i64{
+  if(str.contains(modelid;"gpt-4o-mini")){ <150 }el{};
+  <2500
+};
+
+f=openainanoout(modelid:str):i64{
+  if(str.contains(modelid;"gpt-4o-mini")){ <600 }el{};
+  <10000
+};
+
+f=nanoin(p:$provider;modelid:str):i64{
+  <mt p {
+    $anthropic:v anthropicnanoin(modelid);
+    $openai:v openainanoin(modelid);
+    $google:v anthropicnanoin("");
+    $mistral:v anthropicnanoin("");
+    $openrouter:v anthropicnanoin("");
+    $ollama:v 0;
+    $local:v 0
+  }
+};
+
+f=nanoout(p:$provider;modelid:str):i64{
+  <mt p {
+    $anthropic:v anthropicnanoout(modelid);
+    $openai:v openainanoout(modelid);
+    $google:v anthropicnanoout("");
+    $mistral:v anthropicnanoout("");
+    $openrouter:v anthropicnanoout("");
+    $ollama:v 0;
+    $local:v 0
+  }
+};
+
+f=calccostnano(p:$provider;modelid:str;inputtokens:u32;outputtokens:u32):i64{
+  <((inputtokens as i64)*nanoin(p;modelid))+((outputtokens as i64)*nanoout(p;modelid))
+};
+
+(* USD, from the exact nanodollar total; the division is the only floating-point step. *)
+f=calccost(p:$provider;modelid:str;inputtokens:u32;outputtokens:u32):f64{
+  <(calccostnano(p;modelid;inputtokens;outputtokens) as f64)/1000000000.0
+};
+
+(* USD per 1,000 tokens, the unit $modelspec carries: nanodollars per token times 1,000,
+   divided by 1e9. *)
+f=per1kin(p:$provider;modelid:str):f64{
+  <(nanoin(p;modelid) as f64)/1000000.0
+};
+
+f=per1kout(p:$provider;modelid:str):f64{
+  <(nanoout(p;modelid) as f64)/1000000.0
+};
+
+(* The provider a LABEL names, as page.api.pipeline writes it into an audit row
+   ("anthropic", "openai", "ollama", and "none" or "cache" when nothing was sent). Anything
+   that is not a hosted provider's name is local, so a row that sent nothing costs nothing. *)
+f=providerof(label:str):$provider{
+  if(str.eq(label;"anthropic")){ <$provider{$anthropic:0} }el{};
+  if(str.eq(label;"openai")){ <$provider{$openai:0} }el{};
+  if(str.eq(label;"google")){ <$provider{$google:0} }el{};
+  if(str.eq(label;"mistral")){ <$provider{$mistral:0} }el{};
+  if(str.eq(label;"openrouter")){ <$provider{$openrouter:0} }el{};
+  if(str.eq(label;"ollama")){ <$provider{$ollama:0} }el{};
+  <$provider{$local:0}
+};
+
+f=calccostnanolabel(label:str;modelid:str;inputtokens:u32;outputtokens:u32):i64{
+  <calccostnano(providerof(label);modelid;inputtokens;outputtokens)
+};
+
+f=calccostlabel(label:str;modelid:str;inputtokens:u32;outputtokens:u32):f64{
+  <calccost(providerof(label);modelid;inputtokens;outputtokens)
+};
