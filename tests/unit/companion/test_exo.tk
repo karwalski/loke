@@ -5,6 +5,9 @@ m=tests.unit.companion.testexo;
 
 i=t:std.test;
 i=str:std.str;
+i=file:std.file;
+i=env:std.env;
+i=process:std.process;
 i=exo:core.companion.exo;
 i=reach:shared.reachability;
 
@@ -17,6 +20,49 @@ i=reach:shared.reachability;
 
 f=clusterbody():str{
   <"{\"nodes\":[{\"id\":\"n1\",\"device\":\"Mac Studio\",\"memory_gb\":192,\"models\":[\"llama-3.1-70b\",\"qwen2.5:72b\"]},{\"id\":\"n2\",\"device\":\"MacBook Pro\",\"memory_gb\":64,\"models\":[\"llama-3.1-8b\"]}]}"
+};
+
+(* F8.4. The same client against scripts/lib/http_recorder.py posing as Exo's REST API on
+   loopback: once answering as Exo does, once up but answering an error object to everything
+   (garbage), once up but answering empty bodies (silent). The recorder logs each request
+   before it replies, so the log shows what Exo was sent. *)
+f=scratch():str{
+  let hex:str=str.randhex(8);
+  let home=env.getor("HOME";".");
+  <"\(home)/exo_rec_\(hex)"
+};
+
+f=readfile(p:str):str{
+  <mt file.read(p) { $ok:v v; $err:e "" }
+};
+
+f=pause():i64{
+  let h=mt process.spawn(@("sleep";"0.1")) { $ok:h h; $err:e 0 };
+  if(h!=0){ process.wait(h); }el{};
+  <0
+};
+
+f=waitport(portfile:str):str{
+  let p=mut."";
+  lp(let k=0;k<100 && str.len(p)==0;k=k+1){
+    p=readfile(portfile);
+    if(str.len(p)==0){ pause() }el{}
+  };
+  <p
+};
+
+f=recorder(base:str;mode:str):i64{
+  <mt process.spawn(@("python3";"scripts/lib/http_recorder.py";"\(base)-\(mode).log";"\(base)-\(mode).port";mode)) { $ok:h h; $err:e 0 }
+};
+
+f=cfgat(port:str):$exoconfig{
+  let n=mt str.toint(port) { $ok:v v; $err:e 0 };
+  <$exoconfig{ host:"127.0.0.1"; port:n as i32 }
+};
+
+f=stop(h:i64):i64{
+  if(h!=0){ process.kill(h); process.wait(h); }el{};
+  <0
 };
 
 f=main():i64{
@@ -47,6 +93,51 @@ f=main():i64{
   let f=exo.formatcluster(c);
   if(t.assert(str.contains(f;"2 nodes") && str.contains(f;"Mac Studio") && str.contains(f;"MacBook Pro");"the summary names the node count and each device")){pass=pass+1}el{fail=fail+1};
   if(t.assert(exo.parsecluster("{not json").nodes.len==0;"a malformed body yields no nodes")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(exo.parsecluster("{\"error\":\"cluster not ready\"}").nodes.len==0;"nor does an error body")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(exo.parsecluster("{\"nodes\":\"three\"}").nodes.len==0;"nor one whose nodes is not an array")){pass=pass+1}el{fail=fail+1};
+  let partial:$exocluster=exo.parsecluster("{\"nodes\":[{\"id\":\"n9\"}]}");
+  if(t.assert(partial.nodes.len==1 && (partial.totalmemorygb as f64)<0.5;"a node with no memory_gb counts 0 GB")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(exo.completioncontent("{\"error\":{\"message\":\"no such model\"}}");"";"an error completion has no content")){pass=pass+1}el{fail=fail+1};
+
+  (* ── F8.4: against a recorder on loopback ───────────────────────────── *)
+  let base=scratch();
+  let ans=recorder(base;"answer");
+  let garb=recorder(base;"garbage");
+  let sil=recorder(base;"silent");
+  let aport=waitport("\(base)-answer.port");
+  let gport=waitport("\(base)-garbage.port");
+  let sport=waitport("\(base)-silent.port");
+  if(t.assert(str.len(aport)>0 && str.len(gport)>0 && str.len(sport)>0;"the three recorders came up")){pass=pass+1}el{fail=fail+1};
+  let alog="\(base)-answer.log";
+
+  let up=cfgat(aport);
+  if(t.assert(exo.isavailable(up);"an Exo that answers /v1/health is available")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(readfile(alog);"GET /v1/health");"because the GET /v1/health ARRIVED")){pass=pass+1}el{fail=fail+1};
+  let rc:$exocluster=exo.clusterstatus(up);
+  if(t.assert(rc.nodes.len==1;"its cluster is read from GET /v1/nodes")){pass=pass+1}el{fail=fail+1};
+  if(rc.nodes.len==1){
+    let rn:$exonode=rc.nodes.get(0);
+    if(t.asserteq(rn.device;"recorder";"with the node's device")){pass=pass+1}el{fail=fail+1};
+    if(t.assert((rn.memorygb as f64)>15.5 && (rn.memorygb as f64)<16.5;"and memory")){pass=pass+1}el{fail=fail+1}
+  }el{ fail=fail+2 };
+  if(t.assert(str.contains(readfile(alog);"GET /v1/nodes");"and the GET /v1/nodes ARRIVED")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(exo.formatcluster(rc);"1 nodes, 16");"the summary of what it reported")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(exo.generate(up;"m";"hello";8 as i32);"exo-answer";"generate answers the completion's content")){pass=pass+1}el{fail=fail+1};
+
+  let g=cfgat(gport);
+  if(t.assert(exo.isavailable(g);"an Exo that is up but answers an error object is available")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(exo.clusterstatus(g).nodes.len==0;"but its cluster has no nodes, not a crash")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(exo.generate(g;"m";"hello";8 as i32);"";"and generate answers nothing")){pass=pass+1}el{fail=fail+1};
+
+  let q=cfgat(sport);
+  if(t.assert(!exo.isavailable(q);"an Exo that answers empty bodies is not available")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(exo.clusterstatus(q).nodes.len==0;"and has no nodes")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(exo.generate(q;"m";"hello";8 as i32);"";"and generate answers nothing")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(readfile("\(base)-silent.log");"GET /v1/nodes");"though its GET /v1/nodes did arrive")){pass=pass+1}el{fail=fail+1};
+
+  stop(ans);
+  stop(garb);
+  stop(sil);
 
   <fail
 }

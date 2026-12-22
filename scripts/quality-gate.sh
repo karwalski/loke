@@ -750,6 +750,12 @@ step_test() {
   if [[ -x ./scripts/smoke_doctor.sh ]]; then
     ./scripts/smoke_doctor.sh || return 1
   fi
+  # F8.4: the built `loke companion exo status` against a recording stand-in for Exo, judged
+  # on its report, its exit status and the requests that arrived (GETs only). OS-assigned
+  # ports, no lock.
+  if [[ -x ./scripts/smoke_exo_status.sh ]]; then
+    ./scripts/smoke_exo_status.sh || return 1
+  fi
   # F3b.9: the built `loke privacy evaluate` against a recording stand-in for NER and
   # Presidio, judged on its report (per-layer spans, no value echoed, unavailable layers
   # named as such) and on the requests that arrived. OS-assigned port, no lock.
