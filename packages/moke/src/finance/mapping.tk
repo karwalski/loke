@@ -1,0 +1,795 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=moke.finance.mapping;
+i=str:std.str;
+i=ft:moke.finance.types;
+
+(* MK21.3 / MK21.3a - the column-mapping step both statement importers share.
+
+   A bank export says nothing about which column is which, how a date is written or whether
+   money arrives as one signed amount or as a debit and a credit column. So the importers read
+   the file into cells only, this module PROPOSES a $columnmapping from the header and the rows,
+   the caller corrects it (setcolumn, setamountstyle, setdateformat) and confirms it, and only a
+   confirmed mapping is applied. applymapping refuses an unconfirmed one.
+
+   Session-only, like every MK21 value: nothing here is written, logged or sent. A rejection
+   reason names a column or a pattern, never a statement value. *)
+
+(* A parsed amount. ok is false for text that is not a plain amount. *)
+t=$centsread{
+  ok:bool;
+  cents:i64
+};
+
+(* A date split on its separator: three runs of digits a, b and c. *)
+t=$dateshape{
+  ok:bool;
+  sep:str;
+  a:str;
+  b:str;
+  c:str
+};
+
+f=cut(s:str;from:i64;to:i64):str{
+  <mt str.slice(s;from;to) {
+    $ok:v v;
+    $sliceerr:e ""
+  }
+};
+
+f=lc(s:str):str{
+  <str.lower(str.trim(s))
+};
+
+f=isdigits(s:str):bool{
+  if(s.len==0){
+    <false
+  }el{};
+  let ok=mut.true;
+  lp(let i=0;i<s.len;i=i+1){
+    let c=str.charat(s;i);
+    if(c<48 || c>57){
+      ok=false
+    }el{}
+  };
+  <ok
+};
+
+(* The value of a run of digits. Only called on isdigits text of at most 15 digits. *)
+f=digitsval(s:str):i64{
+  let v=mut.0;
+  lp(let i=0;i<s.len;i=i+1){
+    v=v*10+(str.charat(s;i)-48)
+  };
+  <v
+};
+
+f=nocents():$centsread{
+  <$centsread{ok:false;cents:0}
+};
+
+(* "-2175.17", "2163.35", "1,234.50", "$12", "(12.00)", "+3.5" and "3034.5600000001" (a
+   spreadsheet's float noise, rounded to the cent). Anything else is not an amount. *)
+f=parsecents(text:str):$centsread{
+  let s=mut.str.trim(text);
+  let neg=mut.false;
+  if(str.startswith(s;"(") && str.endswith(s;")")){
+    neg=true;
+    s=str.trim(cut(s;1;s.len-1))
+  }el{};
+  if(str.startswith(s;"-")){
+    neg=!neg;
+    s=cut(s;1;s.len)
+  }el if(str.startswith(s;"+")){
+    s=cut(s;1;s.len)
+  }el{};
+  if(str.startswith(s;"$")){
+    s=cut(s;1;s.len)
+  }el{};
+  s=str.trim(str.replace(s;",";""));
+  let parts=str.split(s;".");
+  if(parts.len<1 || parts.len>2){
+    <nocents()
+  }el{};
+  let whole:str=parts.get(0);
+  let frac=mut."";
+  if(parts.len==2){
+    frac=parts.get(1)
+  }el{};
+  if(whole.len==0 && frac.len==0){
+    <nocents()
+  }el{};
+  if(whole.len>0 && (!isdigits(whole) || whole.len>15)){
+    <nocents()
+  }el{};
+  if(frac.len>0 && !isdigits(frac)){
+    <nocents()
+  }el{};
+  if(parts.len==2 && frac.len==0){
+    <nocents()
+  }el{};
+  let units=mut.0;
+  if(whole.len>0){
+    units=digitsval(whole)
+  }el{};
+  let fc=mut.0;
+  if(frac.len==1){
+    fc=digitsval(frac)*10
+  }el if(frac.len>=2){
+    fc=digitsval(cut(frac;0;2));
+    if(frac.len>2 && str.charat(frac;2)>=53){
+      fc=fc+1
+    }el{}
+  }el{};
+  let cents=units*100+fc;
+  if(neg){
+    <$centsread{ok:true;cents:0-cents}
+  }el{};
+  <$centsread{ok:true;cents:cents}
+};
+
+f=isamount(text:str):bool{
+  <parsecents(text).ok
+};
+
+f=noshape():$dateshape{
+  <$dateshape{ok:false;sep:"";a:"";b:"";c:""}
+};
+
+(* The separator a date or a date pattern uses: "/", "-" or ".". *)
+f=datesep(s:str):str{
+  if(str.contains(s;"/")){
+    <"/"
+  }el{};
+  if(str.contains(s;"-")){
+    <"-"
+  }el{};
+  if(str.contains(s;".")){
+    <"."
+  }el{};
+  <""
+};
+
+f=shapeof(text:str):$dateshape{
+  let s=str.trim(text);
+  let sep=datesep(s);
+  if(sep.len==0){
+    <noshape()
+  }el{};
+  let p=str.split(s;sep);
+  if(p.len!=3){
+    <noshape()
+  }el{};
+  let a:str=p.get(0);
+  let b:str=p.get(1);
+  let c:str=p.get(2);
+  if(!isdigits(a) || !isdigits(b) || !isdigits(c) || a.len>4 || b.len>2 || c.len>4){
+    <noshape()
+  }el{};
+  <$dateshape{ok:true;sep:sep;a:a;b:b;c:c}
+};
+
+f=yearfirst(d:$dateshape):bool{
+  <d.ok && d.a.len==4
+};
+
+f=pad2(n:i64):str{
+  if(n<10){
+    <"0\(str.fromint(n))"
+  }el{};
+  <str.fromint(n)
+};
+
+f=daysin(month:i64;year:i64):i64{
+  if(month==2){
+    if((year%4==0 && year%100!=0) || year%400==0){
+      <29
+    }el{};
+    <28
+  }el{};
+  if(month==4 || month==6 || month==9 || month==11){
+    <30
+  }el{};
+  <31
+};
+
+(* One pattern token against one run of digits: D/DD and M/MM take one or two digits, YYYY
+   four, YY two (read as 20YY below 70 and 19YY from 70). -1 when it does not fit. *)
+f=tokenval(tok:str;digits:str):i64{
+  if(str.eq(tok;"YYYY")){
+    if(digits.len==4){
+      <digitsval(digits)
+    }el{};
+    <0-1
+  }el{};
+  if(str.eq(tok;"YY")){
+    if(digits.len!=2){
+      <0-1
+    }el{};
+    let yy=digitsval(digits);
+    if(yy<70){
+      <2000+yy
+    }el{};
+    <1900+yy
+  }el{};
+  if(str.eq(tok;"D") || str.eq(tok;"DD") || str.eq(tok;"M") || str.eq(tok;"MM")){
+    if(digits.len>=1 && digits.len<=2){
+      <digitsval(digits)
+    }el{};
+    <0-1
+  }el{};
+  <0-1
+};
+
+(* True for a pattern of one day, one month and one year token joined by one separator. *)
+f=validformat(fmt:str):bool{
+  let sep=datesep(fmt);
+  if(sep.len==0){
+    <false
+  }el{};
+  let p=str.split(fmt;sep);
+  if(p.len!=3){
+    <false
+  }el{};
+  let nd=mut.0;
+  let nm=mut.0;
+  let ny=mut.0;
+  lp(let i=0;i<3;i=i+1){
+    let tok:str=p.get(i);
+    if(str.eq(tok;"D") || str.eq(tok;"DD")){
+      nd=nd+1
+    }el if(str.eq(tok;"M") || str.eq(tok;"MM")){
+      nm=nm+1
+    }el if(str.eq(tok;"YY") || str.eq(tok;"YYYY")){
+      ny=ny+1
+    }el{}
+  };
+  <nd==1 && nm==1 && ny==1
+};
+
+(* text read under a pattern such as "DD/MM/YYYY" or "D/M/YY", as ISO YYYY-MM-DD; "" when it
+   does not read as that pattern or is not a real date. *)
+f=parsedate(text:str;fmt:str):str{
+  if(!validformat(fmt)){
+    <""
+  }el{};
+  let d=shapeof(text);
+  let sep=datesep(fmt);
+  if(!d.ok || !str.eq(d.sep;sep)){
+    <""
+  }el{};
+  let toks=str.split(fmt;sep);
+  let vals=@(d.a;d.b;d.c);
+  let day=mut.0-1;
+  let month=mut.0-1;
+  let year=mut.0-1;
+  lp(let i=0;i<3;i=i+1){
+    let tok:str=toks.get(i);
+    let v=tokenval(tok;vals.get(i));
+    if(str.startswith(tok;"D")){
+      day=v
+    }el if(str.startswith(tok;"M")){
+      month=v
+    }el{
+      year=v
+    }
+  };
+  if(day<1 || month<1 || month>12 || year<1000){
+    <""
+  }el{};
+  if(day>daysin(month;year)){
+    <""
+  }el{};
+  <"\(str.fromint(year))-\(pad2(month))-\(pad2(day))"
+};
+
+f=isisodate(text:str):bool{
+  <parsedate(text;"YYYY-MM-DD").len>0
+};
+
+(* A mapped date field read under the confirmed pattern. A date that std.xlsx has already
+   resolved from a serial arrives as ISO text, so for the xlsx path ISO is accepted whatever
+   the pattern; a CSV date must match the pattern. *)
+f=fielddate(fd:$rawfield;fmt:str):str{
+  if(str.eq(fd.path;"xlsx") && isisodate(fd.text)){
+    <str.trim(fd.text)
+  }el{};
+  <parsedate(fd.text;fmt)
+};
+
+(* The non-empty samples that are not year-first. Year-first samples are unambiguous, and in a
+   workbook they are the dates std.xlsx resolved, so the pattern is decided by the others. *)
+f=dayfirstsamples(samples:@str):@str{
+  let out=mut.@();
+  lp(let i=0;i<samples.len;i=i+1){
+    let s:str=samples.get(i);
+    if(str.trim(s).len>0 && !yearfirst(shapeof(s))){
+      out=out.push(s)
+    }el{}
+  };
+  <out
+};
+
+(* The pattern a column's dates are written in, e.g. "DD/MM/YYYY" or "D/M/YY"; "" when the
+   samples are not all dates of one shape, or when one sample proves day-first and another
+   month-first. Day-first is proposed when nothing proves either (see dateorderambiguous). *)
+f=guessdateformat(samples:@str):str{
+  let rest=dayfirstsamples(samples);
+  if(rest.len==0){
+    let anyiso=mut.false;
+    lp(let i=0;i<samples.len;i=i+1){
+      if(isisodate(samples.get(i))){
+        anyiso=true
+      }el{}
+    };
+    if(anyiso){
+      <"YYYY-MM-DD"
+    }el{};
+    <""
+  }el{};
+  let sep=mut."";
+  let ylen=mut.0;
+  let dayproof=mut.false;
+  let monthproof=mut.false;
+  let short=mut.false;
+  lp(let i=0;i<rest.len;i=i+1){
+    let d=shapeof(rest.get(i));
+    if(!d.ok || d.a.len>2 || (d.c.len!=2 && d.c.len!=4)){
+      <""
+    }el{};
+    if(i==0){
+      sep=d.sep;
+      ylen=d.c.len
+    }el{};
+    if(!str.eq(d.sep;sep) || d.c.len!=ylen){
+      <""
+    }el{};
+    if(digitsval(d.a)>12){
+      dayproof=true
+    }el{};
+    if(digitsval(d.b)>12){
+      monthproof=true
+    }el{};
+    if(d.a.len==1 || d.b.len==1){
+      short=true
+    }el{}
+  };
+  if(dayproof && monthproof){
+    <""
+  }el{};
+  let dt=mut."DD";
+  let mt2=mut."MM";
+  if(short){
+    dt="D";
+    mt2="M"
+  }el{};
+  let yt=mut."YY";
+  if(ylen==4){
+    yt="YYYY"
+  }el{};
+  if(monthproof){
+    <"\(mt2)\(sep)\(dt)\(sep)\(yt)"
+  }el{};
+  <"\(dt)\(sep)\(mt2)\(sep)\(yt)"
+};
+
+(* True when the samples cannot tell DD/MM from MM/DD: every day-or-month part is 12 or less.
+   The proposal is then day-first, and a caller should ask rather than assume. *)
+f=dateorderambiguous(samples:@str):bool{
+  let rest=dayfirstsamples(samples);
+  if(rest.len==0){
+    <false
+  }el{};
+  let ambiguous=mut.true;
+  lp(let i=0;i<rest.len;i=i+1){
+    let d=shapeof(rest.get(i));
+    if(d.ok && (digitsval(d.a)>12 || digitsval(d.b)>12)){
+      ambiguous=false
+    }el{}
+  };
+  <ambiguous
+};
+
+f=used(cols:@i64;c:i64):bool{
+  let hit=mut.false;
+  lp(let i=0;i<cols.len;i=i+1){
+    if(cols.get(i)==c){
+      hit=true
+    }el{}
+  };
+  <hit
+};
+
+(* The first column, in key order, whose header contains a key and is not yet taken. *)
+f=findcol(names:@str;keys:@str;taken:@i64):i64{
+  lp(let k=0;k<keys.len;k=k+1){
+    lp(let c=0;c<names.len;c=c+1){
+      if(str.contains(names.get(c);keys.get(k)) && !used(taken;c)){
+        <c
+      }el{}
+    }
+  };
+  <0-1
+};
+
+f=lowered(header:@str):@str{
+  let out=mut.@();
+  lp(let i=0;i<header.len;i=i+1){
+    out=out.push(lc(header.get(i)))
+  };
+  <out
+};
+
+f=stylefor(amount:i64;debit:i64;credit:i64):str{
+  if(amount>=0){
+    <"signed"
+  }el{};
+  if(debit>=0 && credit>=0){
+    <"split"
+  }el{};
+  <""
+};
+
+(* The mapping a header row's names alone suggest. A "Value Date" loses to any other date. *)
+f=namemapping(header:@str):$columnmapping{
+  let names=lowered(header);
+  let taken=mut.@();
+  let date=mut.findcol(names;@("transaction date";"posted";"date");taken);
+  if(date>=0 && str.contains(names.get(date);"value")){
+    let other=findcol(names;@("date");@(date));
+    if(other>=0){
+      date=other
+    }el{}
+  }el{};
+  if(date>=0){
+    taken=taken.push(date)
+  }el{};
+  let debit=findcol(names;@("debit";"withdrawal";"money out";"paid out");taken);
+  if(debit>=0){
+    taken=taken.push(debit)
+  }el{};
+  let credit=findcol(names;@("credit";"deposit";"money in";"paid in");taken);
+  if(credit>=0){
+    taken=taken.push(credit)
+  }el{};
+  let balance=findcol(names;@("balance");taken);
+  if(balance>=0){
+    taken=taken.push(balance)
+  }el{};
+  let currency=findcol(names;@("currency";"ccy");taken);
+  if(currency>=0){
+    taken=taken.push(currency)
+  }el{};
+  let amount=findcol(names;@("amount");taken);
+  if(amount>=0){
+    taken=taken.push(amount)
+  }el{};
+  <$columnmapping{date:date;description:findcol(names;@("description";"narrative";"details";"particulars";"memo";"payee";"merchant";"transaction");taken);amount:amount;debit:debit;credit:credit;balance:balance;currency:currency;amountstyle:stylefor(amount;debit;credit);dateformat:"";headerline:0;confirmed:false}
+};
+
+(* Column c of every sample row, "" where a row is short. *)
+f=column(samples:@(@str);c:i64):@str{
+  let out=mut.@();
+  lp(let r=0;r<samples.len;r=r+1){
+    let row=samples.get(r);
+    if(c<row.len){
+      out=out.push(row.get(c))
+    }el{
+      out=out.push("")
+    }
+  };
+  <out
+};
+
+f=nonempty(col:@str):i64{
+  let n=mut.0;
+  lp(let i=0;i<col.len;i=i+1){
+    if(str.trim(col.get(i)).len>0){
+      n=n+1
+    }el{}
+  };
+  <n
+};
+
+f=allamounts(col:@str):bool{
+  let ok=mut.true;
+  lp(let i=0;i<col.len;i=i+1){
+    let s:str=col.get(i);
+    if(str.trim(s).len>0 && !isamount(s)){
+      ok=false
+    }el{}
+  };
+  <ok && nonempty(col)>0
+};
+
+f=alldates(col:@str):bool{
+  <nonempty(col)>0 && guessdateformat(col).len>0
+};
+
+f=textlength(col:@str):i64{
+  let n=mut.0;
+  lp(let i=0;i<col.len;i=i+1){
+    n=n+str.len(col.get(i)) as i64
+  };
+  <n
+};
+
+f=widest(header:@str;samples:@(@str)):i64{
+  let n=mut.header.len;
+  lp(let r=0;r<samples.len;r=r+1){
+    let row=samples.get(r);
+    if(row.len>n){
+      n=row.len
+    }el{}
+  };
+  <n
+};
+
+(* The proposal: the header's names first, then the sample rows for whatever the names did
+   not settle (a headerless file has no names at all), then the date pattern from the date
+   column. headerline is passed through. Never confirmed. *)
+f=proposemapping(header:@str;samples:@(@str);headerline:i64):$columnmapping{
+  let nm=namemapping(header);
+  let ncols=widest(header;samples);
+  let taken=mut.@();
+  let cols=@(nm.date;nm.description;nm.amount;nm.debit;nm.credit;nm.balance;nm.currency);
+  lp(let i=0;i<cols.len;i=i+1){
+    if(cols.get(i)>=0){
+      taken=taken.push(cols.get(i))
+    }el{}
+  };
+  let date=mut.nm.date;
+  if(date<0){
+    lp(let c=0;c<ncols && date<0;c=c+1){
+      if(!used(taken;c) && alldates(column(samples;c))){
+        date=c
+      }el{}
+    };
+    if(date>=0){
+      taken=taken.push(date)
+    }el{}
+  }el{};
+  let amount=mut.nm.amount;
+  let balance=mut.nm.balance;
+  let style=mut.nm.amountstyle;
+  if(style.len==0){
+    let numeric=mut.@();
+    lp(let c=0;c<ncols;c=c+1){
+      if(!used(taken;c) && allamounts(column(samples;c))){
+        numeric=numeric.push(c)
+      }el{}
+    };
+    if(numeric.len>0){
+      amount=numeric.get(0);
+      style="signed";
+      taken=taken.push(amount);
+      if(balance<0 && numeric.len>1){
+        balance=numeric.get(numeric.len-1);
+        taken=taken.push(balance)
+      }el{}
+    }el{}
+  }el{};
+  let description=mut.nm.description;
+  if(description<0){
+    let best=mut.0-1;
+    lp(let c=0;c<ncols;c=c+1){
+      let col=column(samples;c);
+      if(!used(taken;c) && !allamounts(col) && !alldates(col) && textlength(col)>best){
+        best=textlength(col);
+        description=c
+      }el{}
+    }
+  }el{};
+  let fmt=mut."";
+  if(date>=0){
+    fmt=guessdateformat(column(samples;date))
+  }el{};
+  <$columnmapping{date:date;description:description;amount:amount;debit:nm.debit;credit:nm.credit;balance:balance;currency:nm.currency;amountstyle:style;dateformat:fmt;headerline:headerline;confirmed:false}
+};
+
+(* ── Correction. Every change withdraws the confirmation: the user confirms what they see. *)
+
+f=setcolumn(mp:$columnmapping;field:str;col:i64):$columnmapping{
+  let date=if(str.eq(field;"date")){col}el{mp.date};
+  let description=if(str.eq(field;"description")){col}el{mp.description};
+  let amount=if(str.eq(field;"amount")){col}el{mp.amount};
+  let debit=if(str.eq(field;"debit")){col}el{mp.debit};
+  let credit=if(str.eq(field;"credit")){col}el{mp.credit};
+  let balance=if(str.eq(field;"balance")){col}el{mp.balance};
+  let currency=if(str.eq(field;"currency")){col}el{mp.currency};
+  <$columnmapping{date:date;description:description;amount:amount;debit:debit;credit:credit;balance:balance;currency:currency;amountstyle:mp.amountstyle;dateformat:mp.dateformat;headerline:mp.headerline;confirmed:false}
+};
+
+f=setamountstyle(mp:$columnmapping;style:str):$columnmapping{
+  <$columnmapping{date:mp.date;description:mp.description;amount:mp.amount;debit:mp.debit;credit:mp.credit;balance:mp.balance;currency:mp.currency;amountstyle:style;dateformat:mp.dateformat;headerline:mp.headerline;confirmed:false}
+};
+
+f=setdateformat(mp:$columnmapping;fmt:str):$columnmapping{
+  <$columnmapping{date:mp.date;description:mp.description;amount:mp.amount;debit:mp.debit;credit:mp.credit;balance:mp.balance;currency:mp.currency;amountstyle:mp.amountstyle;dateformat:fmt;headerline:mp.headerline;confirmed:false}
+};
+
+f=withconfirmed(mp:$columnmapping;yes:bool):$columnmapping{
+  <$columnmapping{date:mp.date;description:mp.description;amount:mp.amount;debit:mp.debit;credit:mp.credit;balance:mp.balance;currency:mp.currency;amountstyle:mp.amountstyle;dateformat:mp.dateformat;headerline:mp.headerline;confirmed:yes}
+};
+
+(* The columns this mapping reads, -1s left out: the amount column or the debit and credit
+   columns according to the style. *)
+f=readcols(mp:$columnmapping):@i64{
+  let cols=mut.@(mp.date;mp.description);
+  if(str.eq(mp.amountstyle;"split")){
+    cols=cols.push(mp.debit);
+    cols=cols.push(mp.credit)
+  }el{
+    cols=cols.push(mp.amount)
+  };
+  if(mp.balance>=0){
+    cols=cols.push(mp.balance)
+  }el{};
+  if(mp.currency>=0){
+    cols=cols.push(mp.currency)
+  }el{};
+  <cols
+};
+
+(* Why this mapping cannot be confirmed for a file ncols wide, or "" when it can. *)
+f=mappingproblem(mp:$columnmapping;ncols:i64):str{
+  if(mp.date<0){
+    <"no date column is mapped"
+  }el{};
+  if(mp.description<0){
+    <"no description column is mapped"
+  }el{};
+  if(str.eq(mp.amountstyle;"signed")){
+    if(mp.amount<0){
+      <"signed amounts need an amount column"
+    }el{}
+  }el if(str.eq(mp.amountstyle;"split")){
+    if(mp.debit<0 || mp.credit<0){
+      <"split amounts need a debit and a credit column"
+    }el{}
+  }el{
+    <"the amount style is not decided"
+  };
+  if(!validformat(mp.dateformat)){
+    <"the date format is not decided"
+  }el{};
+  let cols=readcols(mp);
+  lp(let i=0;i<cols.len;i=i+1){
+    let c=cols.get(i);
+    if(c<0 || c>=ncols){
+      <"a mapped column is outside the file"
+    }el{};
+    lp(let j=i+1;j<cols.len;j=j+1){
+      if(cols.get(j)==c){
+        <"two fields are mapped to one column"
+      }el{}
+    }
+  };
+  <""
+};
+
+(* The user's acceptance. It holds only when nothing is wrong with the mapping. *)
+f=confirm(mp:$columnmapping;ncols:i64):$columnmapping{
+  <withconfirmed(mp;mappingproblem(mp;ncols).len==0)
+};
+
+f=cellor(cells:@$rawfield;c:i64):$rawfield{
+  if(c<0 || c>=cells.len){
+    <ft.absentfield()
+  }el{};
+  <cells.get(c)
+};
+
+f=blank(fd:$rawfield):bool{
+  <str.trim(fd.text).len==0
+};
+
+(* A row's signed amount in cents under a style: the amount column, or credit less debit
+   (a debit column's figure is an outflow whichever sign the bank wrote it with). *)
+f=signedcents(row:$rawrow;style:str):$centsread{
+  if(str.eq(style;"signed")){
+    <parsecents(row.amount.text)
+  }el{};
+  if(!str.eq(style;"split") || (blank(row.debit) && blank(row.credit))){
+    <nocents()
+  }el{};
+  let total=mut.0;
+  if(!blank(row.debit)){
+    let d=parsecents(row.debit.text);
+    if(!d.ok){
+      <nocents()
+    }el{};
+    total=total-(if(d.cents<0){0-d.cents}el{d.cents})
+  }el{};
+  if(!blank(row.credit)){
+    let c=parsecents(row.credit.text);
+    if(!c.ok){
+      <nocents()
+    }el{};
+    total=total+c.cents
+  }el{};
+  <$centsread{ok:true;cents:total}
+};
+
+(* Why a mapped row cannot be taken, or "". Names the column, never the value. *)
+f=rowproblem(row:$rawrow;mp:$columnmapping):str{
+  if(blank(row.date)){
+    <"no date"
+  }el{};
+  if(fielddate(row.date;mp.dateformat).len==0){
+    <"date does not read as \(mp.dateformat)"
+  }el{};
+  if(str.eq(mp.amountstyle;"signed")){
+    if(blank(row.amount)){
+      <"no amount"
+    }el{};
+    if(!isamount(row.amount.text)){
+      <"amount is not a number"
+    }el{}
+  }el{
+    if(blank(row.debit) && blank(row.credit)){
+      <"no debit or credit"
+    }el{};
+    if(!blank(row.debit) && !isamount(row.debit.text)){
+      <"debit is not a number"
+    }el{};
+    if(!blank(row.credit) && !isamount(row.credit.text)){
+      <"credit is not a number"
+    }el{}
+  };
+  if(!blank(row.balance) && !isamount(row.balance.text)){
+    <"balance is not a number"
+  }el{};
+  <""
+};
+
+f=failedfrom(res:$importresult;why:str):$importresult{
+  <$importresult{file:res.file;filekind:res.filekind;ok:false;error:why;mapping:res.mapping;rows:@();rejected:@();opening:ft.nobalance();closing:ft.nobalance()}
+};
+
+f=widestrow(rows:@$rawrow):i64{
+  let n=mut.0;
+  lp(let i=0;i<rows.len;i=i+1){
+    let cells=rows.get(i).cells;
+    if(cells.len>n){
+      n=cells.len
+    }el{}
+  };
+  <n
+};
+
+(* Apply a CONFIRMED mapping to an importer's cells: each row's named fields are filled from
+   its cells, and a row whose date, amount or balance does not read under the mapping moves
+   to rejected with its location and the reason. An unconfirmed or unusable mapping fails the
+   whole result, so nothing is accepted that the user has not accepted. *)
+f=applymapping(res:$importresult;mp:$columnmapping):$importresult{
+  if(!res.ok){
+    <res
+  }el{};
+  if(!mp.confirmed){
+    <failedfrom(res;"the column mapping has not been confirmed")
+  }el{};
+  let problem=mappingproblem(mp;widestrow(res.rows));
+  if(problem.len>0){
+    <failedfrom(res;"the column mapping cannot be used: \(problem)")
+  }el{};
+  let split=str.eq(mp.amountstyle;"split");
+  let rows=mut.@();
+  let rejected=mut.res.rejected;
+  lp(let i=0;i<res.rows.len;i=i+1){
+    let src=res.rows.get(i);
+    let cells=src.cells;
+    let amount=if(split){ft.absentfield()}el{cellor(cells;mp.amount)};
+    let debit=if(split){cellor(cells;mp.debit)}el{ft.absentfield()};
+    let credit=if(split){cellor(cells;mp.credit)}el{ft.absentfield()};
+    let row=$rawrow{loc:src.loc;cells:cells;date:cellor(cells;mp.date);description:cellor(cells;mp.description);amount:amount;debit:debit;credit:credit;balance:cellor(cells;mp.balance);currency:cellor(cells;mp.currency)};
+    let why=rowproblem(row;mp);
+    if(why.len>0){
+      rejected=rejected.push($rejectedrow{loc:src.loc;reason:why;fieldcount:0;expected:0})
+    }el{
+      rows=rows.push(row)
+    }
+  };
+  <$importresult{file:res.file;filekind:res.filekind;ok:true;error:"";mapping:mp;rows:rows;rejected:rejected;opening:res.opening;closing:res.closing}
+};

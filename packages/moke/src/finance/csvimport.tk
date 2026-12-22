@@ -1,0 +1,200 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=moke.finance.csvimport;
+i=str:std.str;
+i=csv:std.csv;
+i=ft:moke.finance.types;
+i=mp:moke.finance.mapping;
+
+(* MK21.3 - read a bank CSV export into cells, with a PROPOSED column mapping.
+
+   readcsv is the first half of the import: every row becomes a $rawrow whose cells are the
+   fields exactly as found (path "csv", confidence 1.0, each with its physical line and
+   column), and the mapping proposed from the header and the rows rides along unconfirmed.
+   The caller shows it, the user corrects it, and moke.finance.mapping.applymapping fills the
+   named fields only once it is confirmed.
+
+   It reads through std.csv's STRICT reader (csv.readeropts), not the lax one: an unterminated
+   quote or an undecodable byte fails the file with the line it happened on rather than turning
+   into plausible rows. A file that is not UTF-8 is read as CP1252, which is what a legacy bank
+   export is (anz-shaped.csv's en dash). Ragged rows are read under the "report" policy: each
+   one is rejected with its own line, from csv.raggedreport, instead of being padded or failing
+   the whole file.
+
+   std.csv names the line of a refusal and of a ragged row but not of an ordinary row, so the
+   line is counted here: one per record, plus each line break inside a quoted field, and
+   re-anchored on every ragged report.
+
+   Session-only: the bytes come from the caller, and nothing is written, logged or sent. An
+   error or a rejection reason carries a kind, a line and a field count, never a value. *)
+
+(* One csv.next, flattened so the loop can act on either outcome. *)
+t=$csvstep{
+  ok:bool;
+  fields:@str;
+  kind:str;
+  line:i64
+};
+
+(* The most rows one statement may have. A bank export is hundreds; this bounds a file that
+   is not one. *)
+f=maxrows():i64{
+  <200000
+};
+
+f=failed(file:str;why:str):$importresult{
+  <$importresult{file:file;filekind:"csv";ok:false;error:why;mapping:ft.emptymapping();rows:@();rejected:@();opening:ft.nobalance();closing:ft.nobalance()}
+};
+
+(* utf-8 unless the sniffer saw bytes that are not, and then cp1252. *)
+f=encodingfor(data:@(byte)):str{
+  if(mt csv.sniff(data) {
+    $ok:d str.eq(d.encoding;"not-utf-8");
+    $csverr:e false
+  }){
+    <"cp1252"
+  }el{};
+  <"utf-8"
+};
+
+f=step(r:$csvreader):$csvstep{
+  <mt csv.next(r) {
+    $ok:row $csvstep{ok:true;fields:row.fields;kind:"";line:0};
+    $csverr:e $csvstep{ok:false;fields:@();kind:e.kind;line:e.line as i64}
+  }
+};
+
+(* "line 12: 5 fields, expected 4" -> 12; 0 when the report is not in that form. *)
+f=reportline(s:str):i64{
+  let colon=str.indexof(s;":");
+  if(!str.startswith(s;"line ") || colon<6){
+    <0
+  }el{};
+  let digits=mp.cut(s;5;colon);
+  if(!mp.isdigits(digits) || digits.len>12){
+    <0
+  }el{};
+  <mp.digitsval(digits)
+};
+
+f=breaks(fields:@str):i64{
+  let n=mut.0;
+  lp(let i=0;i<fields.len;i=i+1){
+    n=n+str.split(fields.get(i);"\n").len-1
+  };
+  <n
+};
+
+(* A header has no field that reads as an amount or a date, and at least one with text. *)
+f=looksheader(fields:@str):bool{
+  let text=mut.false;
+  lp(let i=0;i<fields.len;i=i+1){
+    let s:str=fields.get(i);
+    if(mp.isamount(s) || mp.guessdateformat(@(s)).len>0){
+      <false
+    }el{};
+    if(str.trim(s).len>0){
+      text=true
+    }el{}
+  };
+  <text
+};
+
+f=cellsof(file:str;line:i64;fields:@str):@$rawfield{
+  let out=mut.@();
+  lp(let c=0;c<fields.len;c=c+1){
+    out=out.push(ft.exactfield(fields.get(c);"csv";ft.lineloc(file;"csv";line;c+1)))
+  };
+  <out
+};
+
+(* A row as read: its cells, and every named field absent until a mapping is applied. *)
+f=cellrow(file:str;line:i64;fields:@str):$rawrow{
+  <$rawrow{loc:ft.lineloc(file;"csv";line;0);cells:cellsof(file;line;fields);date:ft.absentfield();description:ft.absentfield();amount:ft.absentfield();debit:ft.absentfield();credit:ft.absentfield();balance:ft.absentfield();currency:ft.absentfield()}
+};
+
+f=raggedreason(got:i64;want:i64;hasheader:bool):str{
+  let g=str.fromint(got);
+  let w=str.fromint(want);
+  if(hasheader){
+    <"\(g) fields, header has \(w)"
+  }el{};
+  <"\(g) fields, expected \(w)"
+};
+
+f=readrows(file:str;r:$csvreader):$importresult{
+  let rows=mut.@();
+  let samples=mut.@();
+  let rejected=mut.@();
+  let header=mut.@();
+  let headerline=mut.0;
+  let width=mut.0-1;
+  let line=mut.1;
+  let seen=mut.0;
+  let done=mut.false;
+  let why=mut."";
+  lp(let it=0;!done && it<=maxrows();it=it+1){
+    if(csv.atend(r)){
+      done=true
+    }el{
+      let st=step(r);
+      if(!st.ok){
+        done=true;
+        if(!str.eq(st.kind;"eof")){
+          why="the file could not be read as CSV (\(st.kind), line \(str.fromint(st.line)))"
+        }el{}
+      }el{
+        let report=csv.raggedreport(r);
+        let ragged=report.len>seen;
+        if(ragged){
+          let at=reportline(report.get(report.len-1));
+          if(at>0){
+            line=at
+          }el{};
+          seen=report.len
+        }el{};
+        let rowline=line;
+        line=line+1+breaks(st.fields);
+        if(width<0){
+          width=st.fields.len;
+          if(looksheader(st.fields)){
+            header=st.fields;
+            headerline=rowline
+          }el{
+            rows=rows.push(cellrow(file;rowline;st.fields));
+            samples=samples.push(st.fields)
+          }
+        }el if(ragged){
+          rejected=rejected.push($rejectedrow{loc:ft.lineloc(file;"csv";rowline;0);reason:raggedreason(st.fields.len;width;headerline>0);fieldcount:st.fields.len;expected:width})
+        }el{
+          rows=rows.push(cellrow(file;rowline;st.fields));
+          samples=samples.push(st.fields)
+        }
+      }
+    };
+    if(it==maxrows()){
+      why="the file has more rows than one statement can"
+    }el{}
+  };
+  csv.close(r);
+  if(why.len>0){
+    <failed(file;why)
+  }el{};
+  if(rows.len==0){
+    <failed(file;"the file has no rows to import")
+  }el{};
+  <$importresult{file:file;filekind:"csv";ok:true;error:"";mapping:mp.proposemapping(header;samples;headerline);rows:rows;rejected:rejected;opening:ft.nobalance();closing:ft.nobalance()}
+};
+
+(* Read one CSV statement held in memory. file is the name shown to the user and recorded in
+   every location; it is not opened. *)
+f=readcsv(file:str;data:@(byte)):$importresult{
+  if(data.len==0){
+    <failed(file;"the file is empty")
+  }el{};
+  <mt csv.readeropts(data;csv.opts("";"";encodingfor(data);"";"report";false)) {
+    $ok:r readrows(file;r);
+    $csverr:e failed(file;"the file could not be read as CSV (\(e.kind), line \(str.fromint(e.line as i64)))")
+  }
+};
