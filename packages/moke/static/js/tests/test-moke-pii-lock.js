@@ -46,11 +46,12 @@ const EXPECTED = {
   'au.medicare': { patient_id: 'declared', patient_name: 'declared', dob: 'declared',
                    medicare_number: 'declared', provider_name: 'declared', postcode: 'address' },
   'au.opal': {},
-  // property_address is not locked: it is not declared (MK20.3a item 3) and a
-  // property's address is not a person's. That is MK20.3a's decision, not this story's.
-  'au.property': { vendor_name: 'declared', purchaser_name: 'declared', postcode: 'address' },
-  'au.schools': { principal_name: 'declared', postcode: 'address' },
-  // au.water's declaration is MK20.3a's open decision and is left as it is.
+  // MK20.3a (2026-12-22): property_address is declared, and au.schools' free-text notes,
+  // which name people, are declared as a whole column. au.water keeps operator_name and is
+  // now INTERNAL, like compact.au.water.
+  'au.property': { vendor_name: 'declared', purchaser_name: 'declared', property_address: 'declared',
+                   postcode: 'address' },
+  'au.schools': { principal_name: 'declared', notes: 'declared', postcode: 'address' },
   'au.water': { operator_name: 'declared', postcode: 'address' },
   'bitre.road_fatalities': {},
   'customer_intel': { pii_name: 'declared', pii_email: 'declared', pii_phone: 'declared',
@@ -59,8 +60,9 @@ const EXPECTED = {
   'it_hardware.server_inventory': { contact_name: 'declared', contact_email: 'declared' },
   'it_ops.app_performance': {},
   'it_ops.asset_cost': {},
-  // Undeclared staff names (MK20.3a item 2): the heuristic adds a lock from the values.
-  'it_ops.change_management': { requested_by: 'person_name', approved_by: 'person_name' },
+  // Staff names, declared by MK20.3a (2026-12-22); before that the heuristic locked them
+  // from their values as person_name.
+  'it_ops.change_management': { requested_by: 'declared', approved_by: 'declared' },
   'it_ops.incidents': { assignee: 'declared' },
   'it_platform.wc_orders': { user_id: 'person_id' },
   'it_platform.wc_users': { email: 'declared', full_name: 'declared', user_id: 'person_id' }

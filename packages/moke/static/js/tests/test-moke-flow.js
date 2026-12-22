@@ -238,11 +238,11 @@ eq(new Set(FLOWS.flows.map(function (f) { return f.id; })).size, FLOWS.flows.len
 
 // A flow for every listed dataset. A gap is allowed only while the reason for it
 // is still true, so fixing the reason forces the flow to be written.
-const KNOWN_GAPS = {
-  // MK20.3a: labelled PUBLIC yet declares operator_name as PII. A flow must say a
-  // PUBLIC dataset has nothing redacted, and here that would be false.
-  'au.water': function (d) { return d.sensitivity === 'PUBLIC' && d.pii.length > 0; }
-};
+// None now. au.water was one until MK20.3a (2026-12-22) relabelled it INTERNAL: it was
+// PUBLIC yet declared operator_name as PII, so no true flow could pass the PUBLIC rule.
+// An entry is a predicate over the dataset's claims data that must stay true while the
+// gap is allowed.
+const KNOWN_GAPS = {};
 const covered = {};
 FLOWS.flows.forEach(function (f) {
   f.steps.forEach(function (s) { if (s.kind === 'load') covered[s.dataset] = true; });
@@ -284,8 +284,14 @@ fails(mutated('au-property', function (f) { f.steps[0].outcome.sensitivity = 'PU
       'claims sensitivity PUBLIC', 'a wrong sensitivity fails');
 fails(mutated('au-property', function (f) { f.steps[0].outcome.redacted = ['vendor_name']; }),
       'but au.property declares', 'claiming fewer redacted columns than declared fails');
-fails(mutated('au-property', function (f) { f.steps[1].narration = f.steps[1].narration.replace('vendor_name and purchaser_name', 'vendor_name, purchaser_name and property_address'); }),
-      'claims property_address of au.property is redacted', 'claiming redaction of an undeclared column fails');
+fails(mutated('au-property', function (f) { f.steps[1].narration = f.steps[1].narration.replace('purchaser_name and property_address', 'purchaser_name, property_address and lender_name'); }),
+      'claims lender_name of au.property is redacted', 'claiming redaction of an undeclared column fails');
+// MK20.3a: au.water is INTERNAL, so its flow may not claim it is PUBLIC, and must name
+// operator_name, its one declared column, among what is redacted.
+fails(mutated('au-water', function (f) { f.steps[0].outcome.sensitivity = 'PUBLIC'; }),
+      'claims sensitivity PUBLIC', 'au.water: claiming the old PUBLIC label fails');
+fails(mutated('au-water', function (f) { f.steps[0].outcome.redacted = []; }),
+      'but au.water declares', 'au.water: claiming nothing is redacted fails');
 fails(mutated('wc-orders', function (f) { f.steps[0].narration = f.steps[0].narration.replace('SYNTHETIC', 'real'); }),
       'must say SYNTHETIC', 'a synthetic dataset not badged synthetic fails');
 fails(mutated('cross-domain', function (f) { f.steps[0].narration = f.steps[0].narration.replace('CC BY', 'an open licence'); }),
