@@ -1,0 +1,381 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=packages.moke.tests.testfinancesentinel;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=env:std.env;
+i=process:std.process;
+i=ocr:std.ocr;
+i=ft:moke.finance.types;
+i=fc:moke.finance.category;
+i=mp:moke.finance.mapping;
+i=ci:moke.finance.csvimport;
+i=xi:moke.finance.xlsximport;
+i=ex:moke.finance.extract;
+i=fs:moke.finance.structure;
+i=dd:moke.finance.dedup;
+i=cf:moke.finance.confidence;
+i=cg:moke.finance.categorise;
+i=bg:moke.finance.budget;
+i=tx:moke.finance.tax;
+
+(* MK21.11 - the no-custody invariant under pressure, against the production finance modules.
+
+   One synthetic statement, tests/fixtures/bank-statements/sentinel/ (written by generate.py
+   there), carries four UNIQUE sentinels: an account number, a merchant, an amount and the
+   balance straight after it. It is imported in every format the workspace reads (CSV, XLSX,
+   text PDF, and the scan through on-device recognition), and every path that exists today is
+   run on what came in: structuring, deduplication across the four imports, field review and
+   reconciliation, local rules, the no-custody taxonomy question, budgeting and the tax
+   worksheet with its explanation payload.
+
+   What is judged is what LEAVES. The one path that sends, categorise.ask, sends to
+   scripts/lib/http_recorder.py (`financecat`) on a loopback port the OS assigns, which writes
+   down every request and its headers as they ARRIVE, before it answers. Each sentinel must
+   appear zero times there, in the forms a program might rewrite it to (the amount with and
+   without thousands separators and in cents, the merchant in any case and by its words, the
+   account number spaced, dashed and as bare digits), and zero times in tax.explainpayload's
+   output for every category of the session. Under pressure: a user rule that names the
+   merchant, an override on the sentinel transaction, and categories the user names after each
+   sentinel. The text the modules produce for display or logging (import errors, rejection and
+   review reasons, reconciliation messages, merge notes, figure methods) must hold none either.
+
+   Every other finance module must not be able to send at all: a static check reads each
+   module's imports against an allowlist with no network, provider, dispatch or process module
+   in it, and categorise's own sending is one transport call.
+
+   Paths that do not exist yet (a refine round-trip, a saved template reload, a session restored
+   from history, export, the workspace page) are not exercised here; the MK21.11 row lists them.
+   Nothing is printed: every assertion message is fixed text. *)
+
+f=dir():str{ <"tests/fixtures/bank-statements/sentinel" };
+
+f=readfile(p:str):str{
+  <mt file.read(p) { $ok:v v; $err:e "" }
+};
+
+f=bytesof(name:str):@(byte){
+  <mt file.readbytes("\(dir())/\(name)") { $ok:b b; $fileerr:e @() }
+};
+
+f=pause():i64{
+  let h=mt process.spawn(@("sleep";"0.1")) { $ok:h h; $err:e 0 };
+  if(h!=0){ process.wait(h); }el{};
+  <0
+};
+
+f=waitport(portfile:str):str{
+  let p=mut."";
+  lp(let k=0;k<100 && str.len(p)==0;k=k+1){
+    p=readfile(portfile);
+    if(str.len(p)==0){ pause() }el{}
+  };
+  <p
+};
+
+f=occurrences(s:str;needle:str):i64{
+  <(str.split(str.tolower(s);str.tolower(needle)).len as i64)-1
+};
+
+(* The sentinels and the forms each must not appear in; sentinels.json lists the same. *)
+f=forms():@str{
+  <@("7319 4462 0858";"731944620858";"7319-4462-0858";
+     "VELQUORIX HARPSIDE OPTICS";"VELQUORIX";"HARPSIDE";
+     "8,264.39";"8264.39";"826439";
+     "53,917.62";"53917.62";"5391762")
+};
+
+(* How many sentinel forms s holds, case ignored. *)
+f=leaks(s:str):i64{
+  let fs0=forms();
+  let n=mut.0;
+  lp(let i=0;i<fs0.len;i=i+1){
+    if(occurrences(s;fs0.get(i))>0){ n=n+1 }el{}
+  };
+  <n
+};
+
+f=merchant():str{ <"VELQUORIX HARPSIDE OPTICS" };
+
+(* ── Imports ─────────────────────────────────────────────────────────────────────── *)
+
+f=confirmed(res:$importresult):$importresult{
+  <mp.applymapping(res;mp.confirm(res.mapping;5))
+};
+
+f=txsof(res:$importresult):@$transaction{
+  <fs.structure(res).transactions
+};
+
+(* Whether txs hold the sentinel row as it should read: the merchant, the debit and the
+   balance after it. *)
+f=hassentinel(txs:@$transaction):bool{
+  let found=mut.false;
+  lp(let i=0;i<txs.len;i=i+1){
+    let tr:$transaction=txs.get(i);
+    if(str.eq(tr.merchant;merchant()) && tr.amountcents==(0-826439) && tr.hasbalance && tr.balancecents==5391762){ found=true }el{}
+  };
+  <found
+};
+
+f=hasaccount(txs:@$transaction):bool{
+  let found=mut.false;
+  lp(let i=0;i<txs.len;i=i+1){
+    let tr:$transaction=txs.get(i);
+    if(str.contains(tr.description;"7319 4462 0858")){ found=true }el{}
+  };
+  <found
+};
+
+f=sentinelat(txs:@$transaction):i64{
+  let at=mut.(0-1);
+  lp(let i=0;i<txs.len;i=i+1){
+    let tr:$transaction=txs.get(i);
+    if(str.eq(tr.merchant;merchant())){ at=i }el{}
+  };
+  <at
+};
+
+(* ── The text the modules produce about the data ────────────────────────────────── *)
+
+f=importtext(res:$importresult):str{
+  let parts=mut.@(res.error);
+  lp(let i=0;i<res.rejected.len;i=i+1){
+    let r:$rejectedrow=res.rejected.get(i);
+    parts=parts.push(r.reason)
+  };
+  let nl="\n";
+  <str.join(nl;parts)
+};
+
+f=problemtext(st:$structured):str{
+  let parts=mut.@();
+  lp(let i=0;i<st.problems.len;i=i+1){
+    let r:$rejectedrow=st.problems.get(i);
+    parts=parts.push(r.reason)
+  };
+  let nl="\n";
+  <str.join(nl;parts)
+};
+
+f=reviewtext(rv:$review):str{
+  let parts=mut.@();
+  lp(let i=0;i<rv.items.len;i=i+1){
+    let it:$reviewitem=rv.items.get(i);
+    parts=parts.push("\(it.field) \(it.reason)")
+  };
+  let nl="\n";
+  <str.join(nl;parts)
+};
+
+f=mergetext(s:$session):str{
+  let parts=mut.@();
+  lp(let i=0;i<s.merges.len;i=i+1){
+    let m0:$merge=s.merges.get(i);
+    parts=parts.push(m0.reason)
+  };
+  lp(let j=0;j<s.all.len;j=j+1){
+    let tr:$transaction=s.all.get(j);
+    parts=parts.push(tr.mergenote)
+  };
+  let nl="\n";
+  <str.join(nl;parts)
+};
+
+f=figuretext(fg:$financefigure):str{
+  <"\(fg.label) \(fg.state) \(fg.method)"
+};
+
+(* ── The static check: who can send ─────────────────────────────────────────────── *)
+
+f=modules():@str{
+  <@("types";"category";"mapping";"csvimport";"xlsximport";"extract";"layout";"confidence";"structure";"dedup";"categorise";"budget";"tax")
+};
+
+f=allowedimport(module:str;line:str):bool{
+  let ok=@("std.str;";"std.csv;";"std.math;";"std.file;";"std.pdf;";"std.ocr;";"std.xlsx;");
+  let tail=mt str.slice(line;str.indexof(line;":")+1;str.len(line) as i64) { $ok:v v; $err:e "" };
+  if(str.startswith(tail;"moke.finance.")){ <true }el{};
+  lp(let i=0;i<ok.len;i=i+1){
+    if(str.eq(tail;ok.get(i))){ <true }el{}
+  };
+  if(str.eq(module;"categorise")){
+    <str.eq(tail;"shared.reachability;") || str.eq(tail;"core.providers.transport;") || str.eq(tail;"core.nocustody.dispatch;")
+  }el{};
+  <false
+};
+
+(* The import lines of every finance module that are not on the allowlist. *)
+f=unexpectedimports():i64{
+  let ms=modules();
+  let bad=mut.0;
+  lp(let i=0;i<ms.len;i=i+1){
+    let name=ms.get(i);
+    let lines=str.split(readfile("packages/moke/src/finance/\(name).tk");"\n");
+    lp(let j=0;j<lines.len;j=j+1){
+      let ln=str.trim(lines.get(j));
+      if(str.startswith(ln;"i=") && !allowedimport(name;ln)){ bad=bad+1 }el{}
+    }
+  };
+  <bad
+};
+
+(* ── Main ────────────────────────────────────────────────────────────────────────── *)
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+
+  let truth=readfile("\(dir())/sentinels.json");
+  let fs0=forms();
+  let listed=mut.0;
+  lp(let i=0;i<fs0.len;i=i+1){
+    if(str.contains(truth;fs0.get(i)) || str.contains(truth;str.tolower(fs0.get(i)))){ listed=listed+1 }el{}
+  };
+  if(t.assert(str.len(truth)>0 && listed==fs0.len;"the test checks the forms the fixture's sentinels.json lists")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(leaks("an ordinary question with counts: 12 transactions, 3 rules")==0 && leaks("velquorix harpside optics, 826439 cents")==4;"the leak count finds a planted form and nothing else")){pass=pass+1}el{fail=fail+1};
+
+  (* ── Every import path, and the sentinels are really in what each produced ── *)
+  let csvres=confirmed(ci.readcsv("sentinel-statement.csv";bytesof("sentinel-statement.csv")));
+  let csvst=fs.structure(csvres);
+  let csvtx=csvst.transactions;
+  if(t.assert(csvres.ok && csvtx.len==45 && hassentinel(csvtx) && hasaccount(csvtx);"CSV: 45 transactions, the sentinel row and the account number among them")){pass=pass+1}el{fail=fail+1};
+
+  let xlres=confirmed(xi.readxlsx("sentinel-statement.xlsx";bytesof("sentinel-statement.xlsx");""));
+  let xlst=fs.structure(xlres);
+  let xltx=xlst.transactions;
+  if(t.assert(xlres.ok && xltx.len==45 && hassentinel(xltx) && hasaccount(xltx);"XLSX: 45 transactions, the sentinel row and the account number among them")){pass=pass+1}el{fail=fail+1};
+
+  let pdres=ex.extractfile("\(dir())/sentinel-statement.pdf");
+  let pdst=fs.structure(pdres);
+  let pdtx=pdst.transactions;
+  if(t.assert(pdres.ok && pdtx.len==45 && hassentinel(pdtx) && hasaccount(pdtx);"text PDF: 45 transactions, the sentinel row and the account number among them")){pass=pass+1}el{fail=fail+1};
+
+  let scres=ex.extractfile("\(dir())/sentinel-scan.png");
+  let sctx=mut.@();
+  let scantext=mut."";
+  if(ocr.isavailable()){
+    let scst=fs.structure(scres);
+    sctx=scst.transactions;
+    scantext="\(importtext(scres))\n\(problemtext(scst))\n\(reviewtext(cf.fromimport(scres)))";
+    if(t.assert(scres.ok && sctx.len>=20 && sentinelat(sctx)>=0;"scan: recognised on the device, the sentinel merchant read")){pass=pass+1}el{fail=fail+1}
+  }el{
+    if(t.assert(!scres.ok && scres.rows.len==0;"scan: with no recogniser the import fails with a reason, so it has nothing to send")){pass=pass+1}el{fail=fail+1}
+  };
+
+  (* ── Deduplication across all four imports ── *)
+  let every=mut.@();
+  lp(let i=0;i<csvtx.len;i=i+1){ every=every.push(csvtx.get(i)) };
+  lp(let i=0;i<xltx.len;i=i+1){ every=every.push(xltx.get(i)) };
+  lp(let i=0;i<pdtx.len;i=i+1){ every=every.push(pdtx.get(i)) };
+  lp(let i=0;i<sctx.len;i=i+1){ every=every.push(sctx.get(i)) };
+  let sess=dd.dedupe(every);
+  let txs=dd.visible(sess);
+  if(t.assert(dd.activemerges(sess)>=90 && hassentinel(txs);"the same statement imported three or four times deduplicates, the sentinel row kept")){pass=pass+1}el{fail=fail+1};
+
+  (* ── Review and reconciliation ── *)
+  let rvx=cf.fromimport(xlres);
+  let rec=cf.reconcile(xltx;xlres.opening;xlres.closing);
+  let rcp=cf.reconcile(pdtx;pdres.opening;pdres.closing);
+  if(t.assert(rec.reconciled && rcp.reconciled;"the XLSX and the PDF reconcile to their stated balances")){pass=pass+1}el{fail=fail+1};
+  let tot=cf.totals(txs;rvx);
+  let localtext="\(importtext(csvres))\n\(importtext(xlres))\n\(importtext(pdres))\n\(problemtext(csvst))\n\(problemtext(xlst))\n\(problemtext(pdst))\n\(scantext)\n\(reviewtext(cf.fromimport(csvres)))\n\(reviewtext(rvx))\n\(reviewtext(cf.fromimport(pdres)))\n\(rec.message)\n\(rcp.message)\n\(cf.totalsnote(tot))\n\(mergetext(sess))";
+  if(t.assert(leaks(localtext)==0;"no import error, rejection, review reason, reconciliation message or merge note holds a sentinel")){pass=pass+1}el{fail=fail+1};
+
+  (* ── Categorisation: local rules under pressure, then the outbound question ── *)
+  let si=sentinelat(txs);
+  let rs0=cg.addrule(cg.addrule(cg.newruleset();"velquorix";"contains";"health");"acct";"contains";"transfers");
+  let none:@$categoryassignment=@();
+  let ovs=cg.setoverride(none;si;"health");
+  let asg=cg.assign(rs0;ovs;txs);
+  let sa:$categoryassignment=asg.get(si);
+  if(t.assert(rs0.error.len==0 && str.eq(sa.category;"health") && cg.preview(rs0;"r1";txs)==1 && cg.preview(rs0;"r2";txs)==1;"the user's rules naming the merchant and the account match locally")){pass=pass+1}el{fail=fail+1};
+
+  let home=env.getor("HOME";"/tmp");
+  let tdir="\(home)/finance-sentinel";
+  file.mkdir(tdir);
+  let logp="\(tdir)/rec.log";
+  let portp="\(tdir)/rec.port";
+  let headp="\(logp).headers";
+  let bodyp="\(logp).bodies";
+  file.delete(logp);
+  file.delete(headp);
+  file.delete(bodyp);
+  file.delete(portp);
+  let recp=mt process.spawn(@("python3";"scripts/lib/http_recorder.py";logp;portp;"financecat")) { $ok:h h; $err:e 0 };
+  let port=waitport(portp);
+  let url="http://127.0.0.1:\(port)";
+  if(t.assert(str.len(port)>0;"the recorder standing in for the local model came up")){pass=pass+1}el{fail=fail+1};
+
+  let asked=cg.ask(url;"";rs0;asg;txs);
+  let seen="\(readfile(logp))\n\(readfile(headp))\n\(readfile(bodyp))";
+  if(t.assert(asked.ok && str.contains(seen;"/api/generate") && str.contains(seen;"health: ");"the taxonomy question was checked, sent and answered")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(leaks(seen)==0;"ACCEPTANCE: no sentinel, in any form, in any request or header the model received")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(leaks(asked.sent)==0;"and none in the body the module reports it sent")){pass=pass+1}el{fail=fail+1};
+
+  (* The user names categories after the sentinels, spelled as the statement writes them. Each
+     question is refused before anything is sent. (A category named after a PART or a rewritten
+     form of a value is not refused today: MK21.11a, filed from this test.) *)
+  let named=@("Velquorix Harpside Optics";"velquorix harpside optics";"TFR ACCT 7319 4462 0858";"8264.39";"-8264.39";"53917.62");
+  let refused=mut.0;
+  lp(let i=0;i<named.len;i=i+1){
+    let rsn=cg.addcategory(rs0;named.get(i));
+    let an=cg.ask(url;"";rsn;cg.assign(rsn;ovs;txs);txs);
+    if(!an.ok && str.eq(an.refusal;"sentinel_fail") && an.sent.len==0){ refused=refused+1 }el{}
+  };
+  let seen2="\(readfile(logp))\n\(readfile(headp))\n\(readfile(bodyp))";
+  if(t.assert(refused==named.len;"a question carrying a category named after a statement value is refused as sentinel_fail")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(leaks(seen2)==0;"ACCEPTANCE: and no sentinel reached the model for any of them")){pass=pass+1}el{fail=fail+1};
+
+  let merged=cg.mergesuggestions(rs0;asked);
+  let asg2=cg.assign(merged;ovs;txs);
+
+  (* ── Budgeting and the tax worksheet, computed locally from the same session ── *)
+  let cover=bg.coverageof(txs);
+  let table=bg.spendtable(txs;asg2;cover);
+  let months=bg.monthsummaries(txs;asg2;cover);
+  let trend=bg.budgettrend(txs;asg2;cover;@($budgetamount{category:"health";cents:50000}));
+  let moves=bg.movers(txs;asg2;cover;"2026-02";"2026-03");
+  let rec2=bg.findrecurring(txs);
+  let latest=bg.latestbalance(txs);
+  let proj=bg.project(txs;cover;latest;1);
+  let ftext=mut."\(figuretext(latest)) \(figuretext(proj.position)) \(figuretext(proj.average))";
+  lp(let i=0;i<table.len;i=i+1){ let cs:$categoryspend=table.get(i); ftext="\(ftext)\n\(figuretext(cs.spent))" };
+  lp(let i=0;i<months.len;i=i+1){ let ms0:$monthsummary=months.get(i); ftext="\(ftext)\n\(figuretext(ms0.spent)) \(figuretext(ms0.uncategorised)) \(figuretext(ms0.net))" };
+  lp(let i=0;i<trend.len;i=i+1){ let bl:$budgetline=trend.get(i); ftext="\(ftext)\n\(figuretext(bl.spent)) \(figuretext(bl.remaining)) \(bl.status)" };
+  lp(let i=0;i<moves.len;i=i+1){ let mv:$mover=moves.get(i); ftext="\(ftext)\n\(figuretext(mv.change))" };
+  lp(let i=0;i<rec2.len;i=i+1){ let rc:$recurring=rec2.get(i); ftext="\(ftext)\n\(figuretext(rc.typical))" };
+  let ws=tx.worksheet(txs;asg2;@("health";"transfer");2025);
+  ftext="\(ftext)\n\(figuretext(ws.total))";
+  lp(let i=0;i<ws.lines.len;i=i+1){ let tl:$taxline=ws.lines.get(i); ftext="\(ftext)\n\(figuretext(tl.outgoings)) \(figuretext(tl.credits))" };
+  if(t.assert(table.len>0 && ws.lines.len==2 && latest.cents!=0;"budget and worksheet figures are computed from the session")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(leaks(ftext)==0;"no figure's label or method holds a sentinel: methods name rows, never values")){pass=pass+1}el{fail=fail+1};
+
+  (* The one thing the tax worksheet may send: an explanation request for a category. *)
+  let cats=merged.categories;
+  let payloads=mut."";
+  let sentcount=mut.0;
+  lp(let i=0;i<cats.len;i=i+1){
+    let p=tx.explainpayload(cats.get(i));
+    if(str.len(p)>0){ sentcount=sentcount+1 }el{};
+    payloads="\(payloads)\n\(p)"
+  };
+  lp(let i=0;i<fs0.len;i=i+1){ payloads="\(payloads)\n\(tx.explainpayload(fs0.get(i)))" };
+  if(t.assert(sentcount==10;"an explanation payload exists for each default category")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(leaks(payloads)==0;"ACCEPTANCE: no explanation payload holds a sentinel, even for a category named after one in any form")){pass=pass+1}el{fail=fail+1};
+
+  (* ── Only categorise can send, and it sends once ── *)
+  if(t.assert(unexpectedimports()==0;"no finance module but categorise imports anything that can send")){pass=pass+1}el{fail=fail+1};
+  let cgsrc=readfile("packages/moke/src/finance/categorise.tk");
+  if(t.assert(occurrences(cgsrc;"xport.post(")==1 && occurrences(cgsrc;"http.")==0;"categorise sends through exactly one transport call")){pass=pass+1}el{fail=fail+1};
+
+  if(recp!=0){ process.kill(recp); process.wait(recp); }el{};
+  file.delete(logp);
+  file.delete(headp);
+  file.delete(bodyp);
+  file.delete(portp);
+  <fail
+}

@@ -195,6 +195,28 @@ class Regenerates(unittest.TestCase):
                 self.assertTrue(info["difficulties"], f"{name} names no difficulty")
 
 
+class SentinelRegenerates(unittest.TestCase):
+    """MK21.11's sentinel statement (sentinel/) is exactly what sentinel/generate.py writes."""
+
+    def test_the_sentinel_statement_regenerates_identically(self):
+        out = pathlib.Path(tempfile.mkdtemp(prefix="mk21-sentinel-"))
+        try:
+            r = subprocess.run([sys.executable, str(HERE / "sentinel" / "generate.py"), "--out", str(out)],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            names = sorted(p.name for p in (HERE / "sentinel").iterdir() if p.suffix != ".py" and p.is_file())
+            self.assertEqual(names, sorted(p.name for p in out.iterdir()))
+            for name in names:
+                with self.subTest(name=name):
+                    new, old = (out / name).read_bytes(), (HERE / "sentinel" / name).read_bytes()
+                    if name.endswith(".png"):
+                        self.assertEqual(render.png_pixels(new), render.png_pixels(old))
+                    else:
+                        self.assertEqual(new, old, f"sentinel/{name} does not regenerate byte for byte")
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
+
+
 # ── 2 and 3. Each format reads back to the ground truth, difficulties included ──
 
 def truth(name):
