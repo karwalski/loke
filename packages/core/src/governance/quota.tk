@@ -107,9 +107,35 @@ f=findrule(store:i64;scope:str):$quotarule{
 
 
 
-f=computequotastatusrow(row:$dbrow;rule:$quotarule):$quotastatus{
-  let usedtokens=db.rowi64(row;"used_tokens");
-  let usedcost=((s.rowf64hundredths(row;"used_cost_usd") as f64) / 100.0) as f32;
+(* GA5.23 — which way the quota fails, as the owner decided it (2026-12-22).
+
+   A rule whose limits are BOTH zero allows nothing: it is reported exceeded with 0%
+   remaining, and wouldexceed refuses every request against it. It used to mean
+   "unlimited", so a rule created by a form left blank allowed unbounded spend; the
+   project treats an unknown or empty control as closed everywhere else (the kill switch,
+   NC1.9's refusal when no detection layer ran). A rule with ONE limit set still limits
+   only that one: a token-only rule has limitcostusd 0 and is not a zero cost allowance.
+
+   A scope with NO rule stays unlimited (check, wouldexceed and findrule's empty-id
+   sentinel below). That is deliberate: a fresh installation has no rules at all, and
+   failing closed there would lock a user out of their own tool on first run. A caller that
+   wants every scope limited sets a rule for it. *)
+f=blocksall(rule:$quotarule):bool{
+  <(!(rule.limittokens>0)) && (!(rule.limitcostusd>0.0 as f32))
+};
+
+f=blockedstatus(rule:$quotarule;usedtokens:i64;usedcost:f32):$quotastatus{
+  <$quotastatus{
+    ruleid:rule.id;
+    usedtokens:usedtokens;
+    usedcost:usedcost;
+    remainingpct:0.0 as f32;
+    exceeded:true
+  }
+};
+
+f=statusfrom(rule:$quotarule;usedtokens:i64;usedcost:f32):$quotastatus{
+  if(blocksall(rule)){ <blockedstatus(rule;usedtokens;usedcost) }el{};
   let tokenpct=mut.100.0;
   if(rule.limittokens>0){
     tokenpct=(1.0-((mt str.tofloat(str.fromint(usedtokens)){$ok:okv okv;$err:errv 0.0})/(mt str.tofloat(str.fromint(rule.limittokens)){$ok:okv okv;$err:errv 0.0})))*100.0
@@ -129,11 +155,16 @@ f=computequotastatusrow(row:$dbrow;rule:$quotarule):$quotastatus{
   }
 };
 
+f=computequotastatusrow(row:$dbrow;rule:$quotarule):$quotastatus{
+  <statusfrom(rule;db.rowi64(row;"used_tokens");((s.rowf64hundredths(row;"used_cost_usd") as f64) / 100.0) as f32)
+};
+
 (* check answers "is this scope over its quota NOW?" — the reading a dashboard wants. Its
    `tokens` and `cost` parameters are not read: the status is the quota's current state.
    A caller that wants to know whether a request may go ahead asks wouldexceed instead,
    BEFORE spending (GA5.22). *)
 f=check(store:i64;scope:str;tokens:i64;cost:f32):$quotastatus{
+  (* No rule: unlimited, so a fresh installation is not locked out (GA5.23, above). *)
   let rule=findrule(store;scope);
   if(rule.id==""){
     <$quotastatus{
@@ -146,13 +177,7 @@ f=check(store:i64;scope:str;tokens:i64;cost:f32):$quotastatus{
   }el{
     <mt db.one("SELECT used_tokens,used_cost_usd FROM quota_usage WHERE rule_id=? AND period_key=? LIMIT 1";@(rule.id;periodkey(rule.period))) {
       $ok:row computequotastatusrow(row;rule);
-      $err:e $quotastatus{
-          ruleid:rule.id;
-          usedtokens:0;
-          usedcost:0.0 as f32;
-          remainingpct:100.0 as f32;
-          exceeded:false
-        }
+      $err:e statusfrom(rule;0;0.0 as f32)
     }
   }
 };
@@ -182,6 +207,7 @@ f=centsof(cost:f32):i64{
 };
 
 f=projectedover(rule:$quotarule;usedtokens:i64;usedcost:f32;tokens:i64;cost:f32):bool{
+  if(blocksall(rule)){ <true }el{};
   if(rule.limittokens>0){
     if((usedtokens+tokens)>rule.limittokens){ <true }el{}
   }el{};
