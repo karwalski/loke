@@ -5,6 +5,7 @@ m=moke.panellog;
 i=str:std.str;
 i=file:std.file;
 i=os:std.os;
+i=time:std.time;
 
 (* MK6.6 — the MCP and agents panels' history, kept where every worker can see it.
 
@@ -13,15 +14,62 @@ i=os:std.os;
    invocations, eight reads of /api/mcp/tools reported 0, 0, 0, 1, 0, 0, 1, 1. moke has no
    database of its own, and std.db's one process-wide connection (T-30) belongs to the memory
    palace when the memory panel runs. So the history is a file per panel, one line per event,
-   appended and read back whole.
+   appended and read back.
 
-   file.append opens with O_APPEND and writes each line in one call, so two workers appending
-   at once each add a whole line. A line must therefore carry no newline: every caller writes
-   JSON built with shared.jsonobj.escape, or tab-separated fields it has checked.
+   A line must carry no newline: every caller writes JSON built with shared.jsonobj.escape, or
+   tab-separated fields it has checked.
 
    The files live under $HOME/.loke/moke, beside the memory panel's palace, and they outlive a
-   restart. Nothing trims them: a panel reads the last hundred lines, and the total is the line
-   count. *)
+   restart.
+
+   MK6.18 — the files are bounded. Each log is two generations: `<name>.log`, the one appended to,
+   and `<name>.1.log`, the one before it. When an append would take the current file past
+   capbytes() it is first renamed to `<name>.1.log`, replacing the generation before, and the
+   line starts a new file. So a log holds between one and two generations of lines, at most
+   about 2 x capbytes() on disk, and a read returns both generations, oldest first.
+
+   The lines a rotation discards are counted first, into `<name>.dropped`: one line per key,
+   `KEY<tab>N`, where a line's key is its text before the first tab ("*" for a line with no
+   tab, such as the MCP panels' JSON). So a total survives a rotation: total() is what was
+   dropped plus what is kept, and droppedfor() gives the agents panel each agent's share (its
+   run lines start with the agent's index). The rename of a fresh count file over the old one
+   is atomic, so a reader never sees half a count.
+
+   Concurrency. Every append and every read holds `<name>.lock`, a directory: mkdir either
+   creates it or fails because it exists, atomically, which is the only test-and-set std offers
+   here (std.file has no flock, and file.rename is an untyped ABI name; os.mkdir and os.rename
+   are typed). Under the lock a worker checks the size, rotates if it must, and appends, so two
+   workers cannot both rotate (the second sees the new, small file), no append lands in a
+   generation while it is being counted and discarded, and a read never sees a generation
+   between its rename and its count. The lock is held for one append or one read; a rotation
+   also reads and counts the one generation it discards.
+
+   A worker that dies holding the lock would stall every other. A lock older than
+   staleafterms() of waiting is taken to be such a one and removed. That can be wrong only if
+   a live holder takes longer than that over one append, which a rotation of capbytes() does
+   not come near; it is stated rather than hidden. A worker that cannot get the lock at all
+   (the lock directory cannot be made) still appends its line, since O_APPEND writes each line
+   whole, and skips the rotation: a line is never dropped for want of the lock.
+
+   Not atomic across a crash: a worker killed after writing the new count but before renaming
+   the generation it counted would count that generation again at the next rotation. *)
+
+t=$panelhistory{
+  lines:@str;
+  dropped:@str
+};
+
+(* MK6.18: the size, in bytes, at which the current generation is rotated. 512 KiB is about
+   two thousand of the MCP panels' lines and more of the agents' run lines, against the hundred
+   (tools), fifty (memory) and fifty per agent (runs) the panels show, so a rotation never
+   shortens what a panel shows. *)
+f=capbytes():i64{
+  <524288
+};
+
+f=staleafterms():i64{
+  <2000
+};
 
 f=dir():str{
   <str.concat(os.getenv("HOME");"/.loke/moke")
@@ -31,27 +79,197 @@ f=path(name:str):str{
   <"\(dir())/\(name).log"
 };
 
-f=append(name:str;line:str):bool{
-  file.mkdir(dir());
-  <mt file.append(path(name);str.concat(line;"\n")) {
-    $ok:v true;
-    $err:e false
-  }
+f=prevpath(name:str):str{
+  <"\(dir())/\(name).1.log"
 };
 
-(* Every non-empty line, oldest first. A file that does not exist yet is an empty history. *)
-f=lines(name:str):@str{
-  let text=mt file.read(path(name)) {
+f=countpath(name:str):str{
+  <"\(dir())/\(name).dropped"
+};
+
+f=lockpath(name:str):str{
+  <"\(dir())/\(name).lock"
+};
+
+(* True once this process holds the lock. Spins in 1 ms sleeps; after staleafterms() of waiting
+   the lock is taken to belong to a dead worker and removed, at most twice, and then the caller
+   is told it does not hold the lock. *)
+f=lock(name:str):bool{
+  let ld=lockpath(name);
+  let held=mut.false;
+  let waited=mut.0;
+  let rmcount=mut.0;
+  let giveup=mut.false;
+  lp(let i=0;!held && !giveup;i=i+1){
+    if(os.mkdir(ld;448)==0){
+      held=true
+    }el{
+      let slept=time.sleepms(1);
+      waited=waited+1;
+      if(waited>=staleafterms()){
+        if(rmcount>=2){ giveup=true }el{
+          let gone=os.rmdir(ld);
+          rmcount=rmcount+1;
+          waited=0
+        }
+      }el{}
+    }
+  };
+  <held
+};
+
+f=unlock(name:str):bool{
+  <os.rmdir(lockpath(name))==0
+};
+
+(* Every non-empty line of one file, oldest first. A file that does not exist is empty. *)
+f=filelines(p:str):@str{
+  let text=mt file.read(p) {
     $ok:v v;
     $err:e ""
   };
   let parts=str.split(text;"\n");
   let out=mut.@();
   lp(let i=0;i<parts.len;i=i+1){
-    let p:str=parts.get(i);
-    if(str.len(p) > 0){ out=out.push(p) }el{}
+    let part:str=parts.get(i);
+    if(str.len(part) > 0){ out=out.push(part) }el{}
   };
   <out
+};
+
+(* A line's key: its text before the first tab, or "*" when it has none. *)
+f=keyof(line:str):str{
+  let at=str.indexof(line;"\t");
+  if(at<=0){ <"*" }el{};
+  <mt str.slice(line;0 as u64;at as u64) {
+    $ok:v v;
+    $err:e "*"
+  }
+};
+
+(* A zero reads as a parse error (T-33), which is why the fallback is 0. *)
+f=intof(s:str):i64{
+  <mt str.toint(s) {
+    $ok:v v;
+    $parseerr:e 0
+  }
+};
+
+(* The count recorded for `key` in a list of `KEY<tab>N` lines, or 0. *)
+f=countin(counts:@str;key:str):i64{
+  let n=mut.0;
+  lp(let i=0;i<counts.len;i=i+1){
+    let fields=str.split(counts.get(i);"\t");
+    if(fields.len==2){
+      if(str.eq(fields.get(0);key)){ n=n+intof(fields.get(1)) }el{}
+    }el{}
+  };
+  <n
+};
+
+(* The count lines with `lines` added to them, one line per key. *)
+f=addcounts(counts:@str;lines:@str):@str{
+  let keys=mut.@();
+  lp(let i=0;i<counts.len;i=i+1){
+    let fields=str.split(counts.get(i);"\t");
+    if(fields.len==2){
+      if(countin(keys;fields.get(0))==0){ keys=keys.push("\(fields.get(0))\t1") }el{}
+    }el{}
+  };
+  lp(let i=0;i<lines.len;i=i+1){
+    let k=keyof(lines.get(i));
+    if(countin(keys;k)==0){ keys=keys.push("\(k)\t1") }el{}
+  };
+  let out=mut.@();
+  lp(let i=0;i<keys.len;i=i+1){
+    let kf=str.split(keys.get(i);"\t");
+    let k:str=kf.get(0);
+    let n=mut.countin(counts;k);
+    lp(let j=0;j<lines.len;j=j+1){
+      if(str.eq(keyof(lines.get(j));k)){ n=n+1 }el{}
+    };
+    out=out.push("\(k)\t\(n)")
+  };
+  <out
+};
+
+(* Under the lock. The current generation becomes the previous one if adding `incoming` bytes
+   would take it past `cap`; the generation it replaces is counted first. *)
+f=rotateifdue(name:str;incoming:i64;cap:i64):bool{
+  let cur=path(name);
+  let size=mt file.size(cur) {
+    $ok:v v;
+    $err:e 0
+  };
+  if(size==0 || size+incoming<=cap){ <false }el{};
+  let discarded=filelines(prevpath(name));
+  if(discarded.len>0){
+    let counts=addcounts(filelines(countpath(name));discarded);
+    let tmp="\(countpath(name)).tmp";
+    let wrote=mt file.write(tmp;"\(str.join("\n";counts))\n") {
+      $ok:v true;
+      $err:e false
+    };
+    (* A count that cannot be written leaves the generation where it is: lines are kept
+       past the cap rather than discarded uncounted. *)
+    if(!wrote){ <false }el{};
+    if(os.rename(tmp;countpath(name))!=0){ <false }el{}
+  }el{};
+  <os.rename(cur;prevpath(name))==0
+};
+
+f=appendcapped(name:str;line:str;cap:i64):bool{
+  file.mkdir(dir());
+  let text=str.concat(line;"\n");
+  let held=lock(name);
+  let rotated=mut.false;
+  if(held){ rotated=rotateifdue(name;str.len(text) as i64;cap) }el{};
+  let ok=mt file.append(path(name);text) {
+    $ok:v true;
+    $err:e false
+  };
+  let released=mut.false;
+  if(held){ released=unlock(name) }el{};
+  <ok
+};
+
+f=append(name:str;line:str):bool{
+  <appendcapped(name;line;capbytes())
+};
+
+(* Both generations' lines, oldest first, and the counts of every line rotation discarded,
+   read under the lock so a rotation cannot fall between them. *)
+f=history(name:str):$panelhistory{
+  file.mkdir(dir());
+  let held=lock(name);
+  let lines=mut.filelines(prevpath(name));
+  let cur=filelines(path(name));
+  lp(let i=0;i<cur.len;i=i+1){ lines=lines.push(cur.get(i)) };
+  let dropped=filelines(countpath(name));
+  let released=mut.false;
+  if(held){ released=unlock(name) }el{};
+  <$panelhistory{lines:lines;dropped:dropped}
+};
+
+(* Every line still held, oldest first. *)
+f=lines(name:str):@str{
+  <history(name).lines
+};
+
+(* Lines ever appended: those rotation discarded and those still held. *)
+f=total(h:$panelhistory):i64{
+  let n=mut.0;
+  n=h.lines.len as i64;
+  lp(let i=0;i<h.dropped.len;i=i+1){
+    let fields=str.split(h.dropped.get(i);"\t");
+    if(fields.len==2){ n=n+intof(fields.get(1)) }el{}
+  };
+  <n
+};
+
+(* Lines with key `key` that rotation discarded. *)
+f=droppedfor(h:$panelhistory;key:str):i64{
+  <countin(h.dropped;key)
 };
 
 (* The last n of them, oldest first. *)

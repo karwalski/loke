@@ -398,6 +398,73 @@ done
 # The shared log is a file that outlives the request, so it keeps no arguments or results.
 api GET /api/mcp/memory "" 200 '"tool_name":"memory.store","args_json":"",' "the memory log does not keep what was stored"
 
+# MK6.18: the panel logs rotate at a size cap (moke.panellog.capbytes, 512 KiB), under a lock,
+# and keep a count of what rotation discarded so the totals survive it. Judged through the routes
+# with concurrent writers: the current generation is filled (by appending copies of its own lines
+# while the server is idle) to just under the cap, and then 32 POSTs arrive at once from 8
+# connections, so the rotation happens while other workers are appending. Twice, so the second
+# rotation discards (and counts) the first's generation. Every POST must be answered, the total
+# must be exactly what was written, and the files must be within the cap.
+PLDIR="$WORK/home/.loke/moke"
+plfill() {  # $1 log name, $2 prefix: append copies of its first line starting with $2 until
+            # the file is within 600 bytes of the cap
+  python3 - "$PLDIR/$1.log" "${2:-}" <<'PY'
+import os, sys
+p = sys.argv[1]
+first = next(l for l in open(p) if l.startswith(sys.argv[2]))
+n = 0
+with open(p, "a") as f:
+    while os.path.getsize(p) + len(first) < 524288 - 600:
+        f.write(first); f.flush(); n += 1
+print(n)
+PY
+}
+plburst() {  # $1 path, $2 body: 32 concurrent POSTs; prints how many were answered 200
+  python3 - "http://127.0.0.1:$PORT$1" "$2" <<'PY'
+import sys, urllib.request, concurrent.futures
+url, body = sys.argv[1], sys.argv[2].encode()
+def post(_):
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return 0
+with concurrent.futures.ThreadPoolExecutor(8) as ex:
+    print(sum(1 for s in ex.map(post, range(32)) if s == 200))
+PY
+}
+pltotal() {  # $1 path, $2 field
+  curl -s -m 20 "http://127.0.0.1:$PORT$1" | python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$2"
+}
+mk618() {  # $1 log name, $2 GET path, $3 total field, $4 POST path, $5 POST body, $6 expected 200s,
+           # $7 prefix of the line to fill with (the line the GET counts)
+  local before filled1 ok1 filled2 ok2 after want sizes
+  before=$(pltotal "$2" "$3")
+  filled1=$(plfill "$1" "${7:-}"); ok1=$(plburst "$4" "$5")
+  filled2=$(plfill "$1" "${7:-}"); ok2=$(plburst "$4" "$5")
+  after=$(pltotal "$2" "$3")
+  want=$((before + filled1 + 32 + filled2 + 32))
+  sizes=$(python3 -c 'import os,sys; print(max(os.path.getsize(p) for p in sys.argv[1:] if os.path.exists(p)))' "$PLDIR/$1.log" "$PLDIR/$1.1.log")
+  if [ "$ok1" = "$6" ] && [ "$ok2" = "$6" ] && [ "$after" = "$want" ] && [ -f "$PLDIR/$1.1.log" ] \
+     && [ -f "$PLDIR/$1.dropped" ] && [ "$sizes" -le 524288 ] && [ ! -d "$PLDIR/$1.lock" ]; then
+    echo "  ok   MK6.18 $1: two rotations under 64 concurrent POSTs; $3 $after = $before + $filled1 + 32 + $filled2 + 32, a discarded generation counted, every file within the cap"
+  else
+    echo "  FAIL MK6.18 $1: answered $ok1/$ok2 of 32 (wanted $6), $3 $after (wanted $want), largest file $sizes bytes, .1.log $( [ -f "$PLDIR/$1.1.log" ] && echo present || echo absent), .dropped $( [ -f "$PLDIR/$1.dropped" ] && echo present || echo absent), lock $( [ -d "$PLDIR/$1.lock" ] && echo LEFT || echo gone)" >&2
+    fail=1
+  fi
+}
+mk618 mcp-tools /api/mcp/tools total_invocations /api/mcp/invoke '{"tool_name":"nosuchtool","args":{}}' 32
+mk618 agent-runs '/api/agents/diary?agent_id=data-quality-scanner' total_runs /api/agents/scan \
+  '{"dataset_id":"mk618","headers":["a"],"rows_json":"[[\"1\"]]"}' 32 "$(printf '0\t')"
+# After the rotations the agents panel still rebuilds. The schema detector's one run line was in
+# the generation the second rotation discarded, so its total comes from the per-agent count
+# (panellog.droppedfor) and is still 1, not 0; its history and last run are gone with the line.
+api GET '/api/agents/diary?agent_id=schema-change-detector' "" 200 '"total_runs":1,' "MK6.18 the schema detector's run is still counted after its line was rotated away"
+api GET /api/agents "" 200 '"agent_id":"schema-change-detector"' "MK6.18 the agents panel still rebuilds after two rotations of its run log"
+
 # BG1.5, GA2.6, GA2.7: every moke API route, and every route that reaches loke (/sysmon,
 # /lokehealth), makes loke's own refusal first. moke reaches loke with no Origin, which loke
 # allows, so without it a foreign page could drive loke through moke, and a rebound page could
