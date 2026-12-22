@@ -153,6 +153,17 @@ GDPR distinguishes between **anonymisation** (irreversible, data is no longer pe
   surrogate mappings per conversation (`docs/research/disclosure-measurement-findings.md` §2). Only the
   magnitude, the scoping frontier and the residual are open questions.
 
+  **PL1.3 (2026-12-23) built both axes as settings and left the policy open.** `privacy.surrogate_scope`
+  takes `per_request` (the default: tokens numbered within one request and salted with its id, which is
+  what loke did before the setting existed) or `per_session` (a token keyed by HMAC on the loke-issued
+  session id, so one value has one token within a session and another in the next; a request with no
+  session is numbered per request). `privacy.surrogate_style` takes `opaque_token` (the default).
+  `global` and `type_consistent` are refused by name: neither is built. Every redacted-data disclosure
+  row records the scope and style its placeholders were assigned under (`surrogate_scope`,
+  `surrogate_style`, disclosure-accounting spec 3.3). **The defaults record current behaviour; they are
+  not a chosen policy.** Which scope loke should default to, and the Recital 26 answer that depends on
+  it, remain the user's decision, informed by PL1.4.
+
   **A separate and more serious defect sits underneath this one.** Both NER layers return a hardcoded
   constant token, `"[" + label + "_NER_1]"` (`ner.tk:83-87`, `ner_local.tk:59-62`), so every entity of a
   given type in one prompt collapses to a single token — and `placeholder.tk`'s `restore()` then replaces

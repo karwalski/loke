@@ -1,0 +1,179 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=tests.unit.privacy.testsurrogatescope;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=std:std;
+i=db:std.db;
+i=sdb:core.storage.db;
+i=audit:core.storage.audit;
+i=dl:core.audit.disclosure;
+i=pl:core.privacy.pipeline;
+i=ph:core.privacy.placeholder;
+i=fr:core.privacy.filterregistry;
+i=cfg:shared.config;
+i=sh:shared.types;
+
+(* PL1.3 - the two axes of surrogate scoping, as configuration, against the production modules
+   (core.privacy.placeholder, core.privacy.pipeline, shared.config, core.audit.disclosure and
+   the real migrations).
+
+     scope  per_request (the default, today's behaviour): the same value gets a different
+            token in each request. per_session: the same token within a session, a different
+            one in another session. A per_session request with no session is numbered per
+            request. global is refused: not built
+     style  opaque_token (the default). type_consistent is refused: not built
+     record every redacted-data disclosure row carries the scope and style, the reserve
+            digest covers them, and a value outside the spec's vocabulary is not written and
+            fails the reserve
+
+   Which scope loke should default to is the user's open decision; this asserts only that the
+   default is what loke did before the setting existed. *)
+
+f=entity(kind:str;value:str):$piientity{
+  <$piientity{entitytype:kind;value:value;start:0 as u32;end:0 as u32;confidence:0.9;placeholder:""}
+};
+
+f=one(kind:str;value:str):@$piientity{
+  <@(entity(kind;value))
+};
+
+f=tokenof(placed:@$piientity;i:i64):str{
+  if(i>=placed.len){ <"" }el{};
+  let e:$piientity=placed.get(i);
+  <e.placeholder
+};
+
+(* The regex layer alone: the other layers are switched off, not left to time out. *)
+f=regexonly():$pipelineconfig{
+  let c=mut.pl.newconfig("http://127.0.0.1:9";"http://127.0.0.1:9");
+  c=pl.withlayer(c;fr.nerid();false);
+  c=pl.withlayer(c;fr.presidioid();false);
+  c=pl.withlayer(c;fr.privacyfilterid();false);
+  <c
+};
+
+f=placeholderin(run:$pipelinerun):str{
+  <tokenof(run.result.entities;0)
+};
+
+f=storedir():str{
+  <str.concat(std.homedir();"/.loke/test-surrogate-scope")
+};
+
+f=openfresh():i64{
+  let dir=storedir();
+  file.mkdir(dir);
+  file.delete(str.concat(dir;"/loke.db"));
+  file.delete(str.concat(dir;"/loke.db-wal"));
+  file.delete(str.concat(dir;"/loke.db-shm"));
+  <mt sdb.openstore(dir) {
+    $ok:s 1;
+    $err:e 0
+  }
+};
+
+f=firstcol(rs:@$dbrow;c:str):str{
+  if(rs.len==0){ <"<no row>" }el{ <db.rowstr(rs.get(0);c) }
+};
+
+f=textof(sql:str;params:@str):str{
+  <mt db.many(sql;params) {
+    $ok:rs firstcol(rs;"v");
+    $err:e "<error>"
+  }
+};
+
+f=event(cid:str):$auditevent{
+  <$auditevent{eventtype:"llm_dispatch";usecase:"browser-chat";modelid:"qwen2.5:7b";provider:"ollama";sensitivity:"confidential";risktier:"MEDIUM";tokensin:0;tokensout:0;costusd:0.0;durationms:0 as u32;correlationid:cid}
+};
+
+f=reserve(store:i64;cid:str;scope:str;style:str):bool{
+  <dl.reserveredacted(event(cid);cid;"none";"local";"sha256:9f1c";"127.0.0.1:11434";120;45;"email:1";1;"scanned=regex";"task_requires_prose";"user";scope;style;store)
+};
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+
+  (* ── the vocabulary and the defaults ─────────────────────────────────────── *)
+  if(t.asserteq(ph.surrogateerror(ph.scopeperrequest();ph.styleopaque());"";"per_request with opaque_token can be applied")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(ph.surrogateerror(ph.scopepersession();ph.styleopaque());"";"per_session with opaque_token can be applied")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.len(ph.surrogateerror("global";ph.styleopaque()))>0;"global is refused: a token stable across sessions is not built")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.len(ph.surrogateerror(ph.scopeperrequest();ph.styletypeconsistent()))>0;"type_consistent is refused: no generator exists")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.len(ph.surrogateerror("per_prompt";ph.styleopaque()))>0;"a scope outside the vocabulary is refused")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(ph.effectivescope(ph.scopepersession();"none");ph.scopeperrequest();"per_session without a session (none) is numbered per request")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(ph.effectivescope(ph.scopepersession();"");ph.scopeperrequest();"and so is one with no session id at all")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(ph.effectivescope(ph.scopepersession();"nc-aa");ph.scopepersession();"per_session with a session stays per_session")){pass=pass+1}el{fail=fail+1};
+
+  (* ── the placeholder assignment ──────────────────────────────────────────── *)
+  let mail=one("email";"alice@example.com");
+  let r1=ph.assignscoped(mail;"aaaa1111";ph.scopeperrequest();"nc-s1");
+  let r2=ph.assignscoped(mail;"bbbb2222";ph.scopeperrequest();"nc-s1");
+  if(t.asserteq(tokenof(r1;0);tokenof(ph.assignplaceholders(mail;"aaaa1111");0);"per_request is assignplaceholders unchanged")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!str.eq(tokenof(r1;0);tokenof(r2;0));"per_request: the same value gets a different token in another request")){pass=pass+1}el{fail=fail+1};
+  let s1a=ph.assignscoped(mail;"aaaa1111";ph.scopepersession();"nc-s1");
+  let s1b=ph.assignscoped(mail;"bbbb2222";ph.scopepersession();"nc-s1");
+  let s2=ph.assignscoped(mail;"aaaa1111";ph.scopepersession();"nc-s2");
+  if(t.asserteq(tokenof(s1a;0);tokenof(s1b;0);"per_session: the same value gets the same token in two requests of one session")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!str.eq(tokenof(s1a;0);tokenof(s2;0));"per_session: and a different token in another session")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.startswith(tokenof(s1a;0);"[EMAIL_");"per_session: the token is opaque and names its type")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!str.contains(tokenof(s1a;0);"alice");"per_session: the token carries nothing of the value")){pass=pass+1}el{fail=fail+1};
+  let two=ph.assignscoped(@(entity("email";"alice@example.com");entity("email";"bob@example.com"));"aaaa1111";ph.scopepersession();"nc-s1");
+  if(t.assert(!str.eq(tokenof(two;0);tokenof(two;1));"per_session: two values of one type get two tokens")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(tokenof(two;0);tokenof(s1a;0);"per_session: a value's token does not depend on what else the request holds")){pass=pass+1}el{fail=fail+1};
+  let crosstype=ph.assignscoped(@(entity("au_tfn";"123456782");entity("bank_account";"123456782"));"aaaa1111";ph.scopepersession();"nc-s1");
+  if(t.assert(!str.eq(tokenof(crosstype;0);tokenof(crosstype;1));"per_session: equal values of two types get two tokens")){pass=pass+1}el{fail=fail+1};
+  let nosess=ph.assignscoped(mail;"aaaa1111";ph.scopepersession();"none");
+  if(t.asserteq(tokenof(nosess;0);tokenof(r1;0);"per_session with no session assigns exactly as per_request")){pass=pass+1}el{fail=fail+1};
+
+  (* ── the pipeline ─────────────────────────────────────────────────────────── *)
+  let text="Write to alice@example.com today.";
+  let d1=pl.runforward(text;"";regexonly());
+  let d2=pl.runforward(text;"";regexonly());
+  if(t.asserteq(d1.surrogatescope;"per_request";"a run with no setting is per_request")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(d1.surrogatestyle;"opaque_token";"and opaque_token")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.len(placeholderin(d1))>0 && !str.eq(placeholderin(d1);placeholderin(d2));"and two runs give the value two tokens")){pass=pass+1}el{fail=fail+1};
+  let sess=pl.withsession(pl.withsurrogates(regexonly();"per_session";"opaque_token");"nc-0123abcd");
+  let p1=pl.runforward(text;"";sess);
+  let p2=pl.runforward(text;"";sess);
+  let p3=pl.runforward(text;"";pl.withsession(sess;"nc-4567ef01"));
+  if(t.assert(pl.issafetoforward(p1);"a per_session run is forwardable")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(p1.surrogatescope;"per_session";"and records per_session")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(placeholderin(p1);placeholderin(p2);"two runs in one session give the value one token")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(p1.result.anonymised;placeholderin(p1)) && !str.contains(p1.result.anonymised;"alice@example.com");"and the anonymised text carries the token, not the value")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!str.eq(placeholderin(p1);placeholderin(p3));"a run in another session gives it another")){pass=pass+1}el{fail=fail+1};
+  let ns=pl.runforward(text;"";pl.withsession(pl.withsurrogates(regexonly();"per_session";"opaque_token");"none"));
+  if(t.asserteq(ns.surrogatescope;"per_request";"per_session configured, no session: the run records per_request, the scope it used")){pass=pass+1}el{fail=fail+1};
+  let glob=pl.runforward(text;"";pl.withsurrogates(regexonly();"global";"opaque_token"));
+  if(t.assert(!pl.issafetoforward(glob);"a run configured with global is refused")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(pl.refusalreason(glob);"privacy.surrogate_scope");"and the refusal names the setting")){pass=pass+1}el{fail=fail+1};
+  let typed=pl.runforward(text;"";pl.withsurrogates(regexonly();"per_request";"type_consistent"));
+  if(t.assert(!pl.issafetoforward(typed);"a run configured with type_consistent is refused")){pass=pass+1}el{fail=fail+1};
+
+  (* ── config.toml ─────────────────────────────────────────────────────────── *)
+  let toml="[privacy]\nsurrogate_scope = \"per_session\"\n";
+  if(t.asserteq(cfg.privacysetting(toml;"surrogate_scope";"per_request");"per_session";"privacy.surrogate_scope is read from config.toml")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(cfg.privacysetting(toml;"surrogate_style";"opaque_token");"opaque_token";"an unset privacy.surrogate_style is the default")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(cfg.privacysetting("";"surrogate_scope";"per_request");"per_request";"no file: the default")){pass=pass+1}el{fail=fail+1};
+
+  (* ── the disclosure row ──────────────────────────────────────────────────── *)
+  let store=openfresh();
+  if(t.assert(store!=0;"a fresh store opens and migrates")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(reserve(store;"sc-a";"per_request";"opaque_token");"a redact-and-forward dispatch is reserved with its scope and style")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(textof("SELECT COALESCE(surrogate_scope,'<null>') AS v FROM disclosure_log WHERE correlation_id=?";@("sc-a"));"per_request";"the row records surrogate_scope")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(textof("SELECT COALESCE(surrogate_style,'<null>') AS v FROM disclosure_log WHERE correlation_id=?";@("sc-a"));"opaque_token";"the row records surrogate_style")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(textof("SELECT COALESCE(disclosure_digest,'') AS v FROM audit_log WHERE correlation_id=? AND event_type='llm_dispatch'";@("sc-a"));audit.disclosuredigest("sc-a";false);"the dispatch row binds the reserve as written, scope and style included")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(reserve(store;"sc-b";"per_session";"opaque_token");"a per_session dispatch is reserved")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(textof("SELECT COALESCE(surrogate_scope,'<null>') AS v FROM disclosure_log WHERE correlation_id=?";@("sc-b"));"per_session";"and records per_session")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!reserve(store;"sc-c";"per_prompt";"opaque_token");"a scope outside the spec's vocabulary fails the reserve")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(textof("SELECT COUNT() AS v FROM disclosure_log WHERE correlation_id=?";@("sc-c"));"0";"and leaves no row")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(textof("SELECT COUNT() AS v FROM audit_log WHERE correlation_id=?";@("sc-c"));"0";"and no audit row")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!reserve(store;"sc-d";"per_request";"");"a missing style fails the reserve")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(audit.verifychain(store).ok;"the chain verifies")){pass=pass+1}el{fail=fail+1};
+
+  <fail
+};

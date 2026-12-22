@@ -161,6 +161,10 @@ emitters fails, which is the correct outcome and is the acceptance criterion for
 
 `surrogate_style` and `surrogate_scope` are recorded because they are the two factors of the scoping
 ablation (PL1.4). Without them in the record, the ablation cannot be run over real traffic at all.
+Since PL1.3 (2026-12-23) both request paths that send redacted data, the browser endpoint and `loke
+ask`'s hops, write them through `core.audit.disclosure.reserveredacted`, inside the reserve's
+transaction and before its digest is taken; a value outside the vocabulary above fails the reserve, so
+the dispatch does not happen. loke builds `per_request`, `per_session` and `opaque_token` only.
 
 ---
 

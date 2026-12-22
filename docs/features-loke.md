@@ -97,7 +97,7 @@ to original values.
 > `PERSON` in a prompt collapses to `[PERSON_NER_1]` and restoration can substitute the wrong person's
 > name. Fixing the collision is **PL1.1**; deciding the scoping policy deliberately is **PL1.3**. Restore
 > also has an off-by-one: the loop bound at `placeholder.tk:46` is `i>len` where valid indices end at
-> `len-1`, so it reads one index past the end of the entry array (**PL1.2**).
+> `len-1`, so it reads one index past the end of the entry array (**PL1.2**). *Update 2026-12-23:* PL1.1 and PL1.2 are fixed, and PL1.3 made the scoping a setting: `privacy.surrogate_scope` is `per_request` (the default, today's behaviour: a different token in every request) or `per_session` (one token per value within a loke-issued session), `privacy.surrogate_style` is `opaque_token`, type-consistent surrogates and a global scope are not built, and each redacted-data disclosure record names the scope and style used. The default is current behaviour, not a chosen policy: the choice is still open.
 
 **Evaluation Mode** (`core/privacy/evaluation.tk`): Measures layer quality against labelled datasets — precision, recall, F1 score per layer. Invoked by `loke privacy evaluate --file <file>`, which reads the corpus JSONL or a `[{text, entities: [{start, end, type}]}]` JSON array (F3b.9). loke's `/evaluate` page shows each layer's detections on a sample text side by side (`POST /api/evaluate`), without values, with the detections entity routing did not accept, and scores a labelled file of either format per layer.
 

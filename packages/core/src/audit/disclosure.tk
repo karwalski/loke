@@ -224,6 +224,47 @@ f=reserveaudited(ev:$auditevent;requestid:str;sessionid:str;providerclass:str;mo
   <endtx(reserved && audited)
 };
 
+(* PL1.3 - spec 3.3. A redacted-data row records the surrogate scope and style its
+   placeholders were assigned under (core.privacy.placeholder), because they are the two
+   factors of PL1.4's ablation. The vocabulary is the spec's, closed: a value outside it is
+   not written, and the reserve fails, so the dispatch does not happen. `global` and
+   `type_consistent` are in the spec's vocabulary although loke does not build them yet; a
+   run configured with either is refused before it gets here (pipeline.withsurrogates). *)
+f=surrogatescopevalid(scope:str):bool{
+  <str.eq(scope;"per_request") || str.eq(scope;"per_session") || str.eq(scope;"global")
+};
+
+f=surrogatestylevalid(style:str):bool{
+  <str.eq(style;"opaque_token") || str.eq(style;"type_consistent")
+};
+
+(* Written onto the reserve just inserted, inside its transaction and before its audit row
+   digests it, so the reserve digest covers both columns (surrogate_scope and surrogate_style
+   are in core.storage.audit.disclosurereservecols). A separate UPDATE because insertreserve
+   is at fifteen arguments and a call past sixteen is miscompiled at this pin (T-53). *)
+f=setsurrogates(correlationid:str;scope:str;style:str):bool{
+  if(!surrogatescopevalid(scope) || !surrogatestylevalid(style)){ <false }el{};
+  let written=mt db.exec("UPDATE disclosure_log SET surrogate_scope=?, surrogate_style=? WHERE correlation_id=? AND custody='redacted-data' AND state='dispatched'";@(scope;style;correlationid)) {
+    $ok:v true;
+    $err:e false
+  };
+  <written && changedrows()==1
+};
+
+(* The redact-and-forward reserve: custody redacted-data with the check not run (spec C1-C3,
+   as every caller of this path passed), the fallback selection, and the surrogate scope and
+   style. The browser request path and `loke ask`'s hops (core.audit.hoprecord) reserve with
+   it. One transaction with the `llm_dispatch` audit row, as reserveaudited. *)
+f=reserveredacted(ev:$auditevent;requestid:str;sessionid:str;providerclass:str;modelversion:str;endpointhost:str;bodybytes:i64;questionbytes:i64;entitytypes:str;entitiestotal:i64;detectionlayers:str;fallbackreason:str;fallbackby:str;scope:str;style:str;store:i64):bool{
+  if(sqlok("BEGIN IMMEDIATE")==false){ <false };
+  let reserved=insertreserve(ev;requestid;sessionid;providerclass;modelversion;endpointhost;bodybytes;questionbytes;entitytypes;entitiestotal;detectionlayers;"redacted-data";"not_run";fallbackreason;fallbackby);
+  let scoped=mut.false;
+  if(reserved){ scoped=setsurrogates(ev.correlationid;scope;style) }el{};
+  let audited=mut.false;
+  if(scoped){ audited=insertreserveaudit(store;ev) }el{};
+  <endtx(reserved && scoped && audited)
+};
+
 (* The outcome. The audit row is what must not be lost, so it commits even when the
    completion changed nothing (a row already swept to abandoned, say), and the return says
    whether the disclosure row was completed. If the audit row cannot be written, the
