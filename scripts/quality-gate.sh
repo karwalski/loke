@@ -721,6 +721,12 @@ step_build() {
 step_test() {
   [[ -x ./scripts/run_tests.sh ]] || { echo "scripts/run_tests.sh missing or not executable" >&2; return 1; }
   ./scripts/run_tests.sh . || return 1
+  # X8.10: the keychain guard still fails a test binary that imports the keychain and writes to
+  # the watched file, and exempts, with a printed line, one that imports none. Against a
+  # throwaway keychain, never the login one.
+  if [[ -x ./scripts/check_keychain_guard.sh ]]; then
+    ./scripts/check_keychain_guard.sh || return 1
+  fi
   # F10.36: one real HTTP request per route. Handler tests never enter ooke's accept
   # loop, and that is where a server that crashed on every API request was hiding.
   if [[ -x ./scripts/smoke_serve.sh ]]; then

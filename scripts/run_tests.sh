@@ -347,8 +347,24 @@ GUARDED=0
 # clean is reported (KEYCHAIN? line) but not failed. The cost, accepted: a test that really
 # does write to the keychain is run twice, so it writes twice before it is failed.
 #
+# The exemption (X8.10, the user's decision 2026-12-22). The re-run is a coincidence filter,
+# and it only works for tests much shorter than the interval between other processes' writes:
+# a test that runs for minutes sees a write in both windows and was failed for a write it could
+# not have made (test_cut_body, AD1.3's 23-minute marginal run). So a test binary that IMPORTS
+# NO KEYCHAIN SYMBOL is exempt: `nm -u` on the linked binary lists every symbol it takes from a
+# dylib, and if none is a Security keychain entry point (kcimports, below: SecKeychain*,
+# SecItem*, SecAccess*, SecTrustedApplication*, SecIdentity*) the binary has no way to reach the
+# keychain itself, and a change to the watched file during its run is another process's. The
+# exemption is printed for every test it applies to (KC-EXEMPT), and a change seen during an
+# exempt test is printed too (KEYCHAIN~), so nothing is skipped silently. A binary that does
+# import one, or whose imports nm cannot list, keeps the full guard above.
+# What it does not cover, stated: a process the test SPAWNS is not inspected. A test that
+# starts the built loke server (which imports the keychain) and is exempt itself would not be
+# caught writing through it; the smoke servers select a throwaway keychain at start-up (X8.9).
+#
 # LOKE_KEYCHAIN_GUARD_FILES overrides the watched files, for the guard's own mutation test
-# (point it at a throwaway keychain the mutant writes to). It is never needed otherwise.
+# (point it at a throwaway keychain the mutant writes to; scripts/check_keychain_guard.sh). It
+# is never needed otherwise.
 KC_GUARD_FILES="${LOKE_KEYCHAIN_GUARD_FILES:-$REALHOME/Library/Keychains/login.keychain-db}"
 KC_GUARD_LIVE=""
 for f in $KC_GUARD_FILES; do [ -f "$f" ] && KC_GUARD_LIVE="$KC_GUARD_LIVE $f"; done
@@ -363,6 +379,14 @@ else
   echo "NOTE: keychain guard inactive — none of $KC_GUARD_FILES exists (not macOS, or no login keychain)"
 fi
 KC_SUSPECTS=""
+KC_EXEMPTED=0
+# kcimports <binary>: the keychain symbols the binary imports, one per line; exit 2 if nm
+# could not list its imports at all (then the caller must not exempt it).
+kcimports() {
+  _u=$(nm -u "$1" 2>/dev/null) || return 2
+  [ -n "$_u" ] || return 2
+  printf '%s\n' "$_u" | grep -E '^_Sec(Keychain|Item|Access|TrustedApplication|Identity)' || true
+}
 
 # ── X-CI: a hung test is a failure, not the end of the run ───────────────────────────
 #
@@ -469,6 +493,18 @@ for SRC in $(find "$DIR" -name 'test_*.tk' -not -path '*/_archived-tests/*' -not
     continue
   fi
 
+  # The keychain guard's exemption (X8.10, KEYCHAIN GUARD above): decided on the binary, once.
+  KC_EXEMPT=""
+  if [ -n "$KC_GUARD_LIVE" ]; then
+    if KC_IMPORTS=$(kcimports "$BUILDDIR/$NAME"); then
+      if [ -z "$KC_IMPORTS" ]; then
+        KC_EXEMPT=1
+        KC_EXEMPTED=$((KC_EXEMPTED+1))
+        echo "KC-EXEMPT    $SRC (imports no keychain symbol: nm -u lists no SecKeychain*/SecItem*/SecAccess*/SecTrustedApplication*/SecIdentity*; keychain guard not applied — X8.10)"
+      fi
+    fi
+  fi
+
   # Step 3: run, under a fresh throwaway HOME and the real-HOME guard (F3b.13, above).
   TESTHOME="$TESTHOME_ROOT/$NAME"
   GUARD_LOG="$BUILDDIR/$NAME.realhome.log"
@@ -485,7 +521,10 @@ for SRC in $(find "$DIR" -name 'test_*.tk' -not -path '*/_archived-tests/*' -not
   KC_AFTER=$(kcstat)
   GUARDED=$((GUARDED+1))
   KC_TOUCHED=""
-  if [ "$KC_BEFORE" != "$KC_AFTER" ]; then
+  if [ "$KC_BEFORE" != "$KC_AFTER" ] && [ -n "$KC_EXEMPT" ]; then
+    echo "KEYCHAIN~    $SRC (the watched keychain file changed during its run; not counted and not re-run: the binary imports no keychain symbol — X8.10)"
+    KC_SUSPECTS="$KC_SUSPECTS $NAME(exempt)"
+  elif [ "$KC_BEFORE" != "$KC_AFTER" ]; then
     # Suspicion only: confirm with a second run (KEYCHAIN GUARD, above). The re-run's
     # own result is discarded; only whether the keychain changed again counts.
     rm -rf "$TESTHOME"; mkdir -p "$TESTHOME"
@@ -550,6 +589,7 @@ echo "Fail: $FAIL"
 echo "Total: $((PASS+FAIL))"
 echo "Real-HOME guard: $GUARDED test binaries ran under a throwaway HOME with the guard on $GUARD_PREFIX (F3b.13)"
 if [ -n "$KC_GUARD_LIVE" ]; then
+  echo "Keychain guard: $KC_EXEMPTED of $GUARDED test binaries exempt (import no keychain symbol); the rest were guarded (X8.10)"
   KC_SUITE_AFTER=$(kcstat)
   if [ "$KC_SUITE_BEFORE" = "$KC_SUITE_AFTER" ]; then
     echo "Keychain guard: the watched keychain file's metadata ($KC_GUARD_LIVE ) is identical before and after the run (X8.7)"
