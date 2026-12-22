@@ -48,16 +48,13 @@ i=q:core.governance.quota;
 
    TWO MEASUREMENTS THAT ARE NOT ASSERTIONS, BOTH REPORTED RATHER THAN FIXED HERE.
 
-   1. `check(store;scope;tokens;cost)` DISCARDS its `tokens` and `cost` arguments.
-      quota.tk:140 binds them in the signature and the body never reads them: it looks up
-      the rule, then reads the usage row already in the table. Measured against a
-      1000-token quota with nothing recorded yet, `check(store;"team-a";5000;0.0)` returns
-      exceeded=false and usedtokens=0 — so a request five times the size of the whole
-      quota is answered "fine". The two parameters read as a pre-authorisation API and
-      there is none: a caller must recordusage first and ask afterwards, by which point
-      the tokens are already spent. Nothing calls check() today (the only mention of
-      core.governance.quota outside the module is a comment in packages/shared/src/types.tk),
-      so this is latent, and it is the first thing to settle before it is wired.
+   1. `check(store;scope;tokens;cost)` DISCARDS its `tokens` and `cost` arguments, and
+      that is now its documented meaning: "am I over NOW?". Measured 2026-09-24 against a
+      1000-token quota with nothing recorded, `check(store;"team-a";5000;0.0)` returned
+      exceeded=false — a request five times the whole quota answered "fine". GA5.22
+      (owner's decision, 2026-12-22) added `wouldexceed(store;scope;tokens;cost)`, the
+      pre-authorisation reading, rather than changing check. Both are asserted below, the
+      measured case included.
 
    2. A scope with no rule is UNLIMITED, and so is a rule whose limits are both zero.
       Both are asserted below, because they are the module's behaviour and a reader needs
@@ -124,6 +121,7 @@ f=main():i64{
   if(t.asserteq(q.findrule(store;"no-such-scope").id;"";"findrule agrees: the sentinel for a missing rule is an empty id, not an error")){pass=pass+1}el{fail=fail+1};
   if(t.assert(!q.recordusage(store;"no-such-scope";100;0.0 as f32);"and usage cannot be recorded against a scope with no rule")){pass=pass+1}el{fail=fail+1};
   if(t.assert(nrows("SELECT id FROM quota_usage")==0;"so no usage row is written for it — 'returns false' and 'wrote nothing' are different claims")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!q.wouldexceed(store;"no-such-scope";999999;500.0 as f32);"and wouldexceed does not refuse a scope with no rule (GA5.23: no rule is no limit)")){pass=pass+1}el{fail=fail+1};
 
   (* ── A token rule ────────────────────────────────────────────────────────────*)
   if(t.assert(q.setrule(store;$quotarule{id:"rule-team-a";scope:"team-a";limittokens:1000;limitcostusd:0.0 as f32;period:"all-time"});"a rule can be set")){pass=pass+1}el{fail=fail+1};
@@ -131,6 +129,17 @@ f=main():i64{
   if(t.asserteq(rulea.id;"rule-team-a";"and read back by scope")){pass=pass+1}el{fail=fail+1};
   if(t.assert(rulea.limittokens==1000;"with the token limit it was given")){pass=pass+1}el{fail=fail+1};
   if(t.asserteq(rulea.period;"all-time";"and the period")){pass=pass+1}el{fail=fail+1};
+
+  (* ── GA5.22: pre-authorisation ──────────────────────────────────────────────
+     The row's measured case, nothing recorded yet: a 5000-token request against a
+     1000-token quota. check keeps its meaning (the quota is not over NOW), and
+     wouldexceed refuses the request that would take it over. *)
+  if(t.assert(q.wouldexceed(store;"team-a";5000;0.0 as f32);"GA5.22: wouldexceed REFUSES 5000 tokens against a 1000-token quota with nothing recorded")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!q.check(store;"team-a";5000;0.0 as f32).exceeded;"while check still answers 'not over now' for the same arguments: its meaning is unchanged")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!q.wouldexceed(store;"team-a";1000;0.0 as f32);"a first request of exactly the whole quota is allowed: no usage row counts as zero used, and the limit itself is reachable")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(q.wouldexceed(store;"team-a";1001;0.0 as f32);"one token more is refused")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(q.wouldexceed(store;"team-a";0-5;0.0 as f32);"a negative request is refused rather than counted as making room")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(nrows("SELECT id FROM quota_usage")==0;"and asking records nothing: pre-authorisation is not spending")){pass=pass+1}el{fail=fail+1};
 
   (* ── Below the limit ─────────────────────────────────────────────────────────
      250 of 1000. The percentage is asserted by EQUALITY rather than "> 0": 75% is the
@@ -151,6 +160,8 @@ f=main():i64{
   if(t.assert(mid.usedtokens==750;"a second recording ACCUMULATES: 250+500=750, it does not overwrite")){pass=pass+1}el{fail=fail+1};
   if(t.assert(mid.remainingpct==25.0 as f32;"leaving 25%")){pass=pass+1}el{fail=fail+1};
   if(t.assert(!mid.exceeded;"still not exceeded")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!q.wouldexceed(store;"team-a";250;0.0 as f32);"GA5.22: with 750 used, 250 more fits exactly")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(q.wouldexceed(store;"team-a";251;0.0 as f32);"and 251 more would take it over, so it is refused before it is spent")){pass=pass+1}el{fail=fail+1};
 
   (* ── EXACTLY at the limit ────────────────────────────────────────────────────
      The boundary the row names, and the one that decides whether a quota is a limit or a
@@ -161,6 +172,7 @@ f=main():i64{
   if(t.assert(at.usedtokens==1000;"usage reaches exactly the limit")){pass=pass+1}el{fail=fail+1};
   if(t.assert(at.remainingpct==0.0 as f32;"which is 0% remaining")){pass=pass+1}el{fail=fail+1};
   if(t.assert(at.exceeded;"AND USAGE EQUAL TO THE LIMIT IS EXCEEDED — the test is `!(remaining > 0)`, so the boundary is inclusive")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(q.wouldexceed(store;"team-a";1;0.0 as f32);"GA5.22: at the limit, a further request of one token is refused")){pass=pass+1}el{fail=fail+1};
 
   (* ── Above the limit ─────────────────────────────────────────────────────────
      recordusage does not refuse an overrun — nothing consults check() before it writes —
@@ -193,6 +205,9 @@ f=main():i64{
   if(t.assert(cost1.usedcost==0.25 as f32;"a recorded cost reads back to the cent")){pass=pass+1}el{fail=fail+1};
   if(t.assert(cost1.remainingpct==75.0 as f32;"$0.25 of a $1.00 quota leaves 75%")){pass=pass+1}el{fail=fail+1};
   if(t.assert(!cost1.exceeded;"and is not exceeded")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!q.wouldexceed(store;"team-c";0;0.75 as f32);"GA5.22: with $0.25 used, $0.75 more fits a $1.00 quota exactly, compared in cents")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(q.wouldexceed(store;"team-c";0;0.76 as f32);"and $0.76 more would take it over, so it is refused")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!q.wouldexceed(store;"team-c";999999;0.0 as f32);"a cost-only rule does not limit tokens: its zero token limit is not a zero allowance")){pass=pass+1}el{fail=fail+1};
   q.recordusage(store;"team-c";0;0.80 as f32);
   let cost2=q.check(store;"team-c";0;0.0 as f32);
   if(t.assert(cost2.usedcost==1.05 as f32;"costs accumulate in cents: 0.25+0.80=1.05")){pass=pass+1}el{fail=fail+1};
