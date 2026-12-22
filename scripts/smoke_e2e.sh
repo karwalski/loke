@@ -539,12 +539,14 @@ case "$OUTF" in
   *) echo "  FAIL the selected fallback did not run after the no-custody refusal: $(printf '%s' "$OUTF" | head -c 300)" >&2; fail=1 ;;
 esac
 
-# A cloud route is refused citing T-58, and nothing is sent.
+# A cloud route is refused, stating the real reason (a product decision not yet taken, F5.11d;
+# it used to cite T-58, which toke 3.1.0 fixed), and nothing is sent.
 : > "$SEEN"
 CODE=$(curl -s -m 40 -o "$WORK/nccloud" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
         -d "{$NCDATA,\"provider\":\"anthropic\",\"text\":\"Which region has the most customers?\"}" http://127.0.0.1:11430/api/pipeline)
 case "$CODE $(cat "$WORK/nccloud")" in
-  "403 "*'"refusal":"cloud_route_refused"'*T-58*) echo "  ok   a no-custody request for a cloud provider is refused (403), citing T-58" ;;
+  "403 "*'"refusal":"cloud_route_refused"'*T-58*) echo "  FAIL the cloud no-custody refusal still cites T-58, which toke 3.1.0 fixed (F5.11d)" >&2; fail=1 ;;
+  "403 "*'"refusal":"cloud_route_refused"'*'a product decision not yet taken'*) echo "  ok   a no-custody request for a cloud provider is refused (403), stating that cloud no-custody is a product decision not yet taken" ;;
   *) echo "  FAIL a cloud no-custody route was not refused: $CODE $(head -c 300 "$WORK/nccloud")" >&2; fail=1 ;;
 esac
 if grep -q '^/api/generate' "$SEEN"; then echo "  FAIL the cloud-routed request reached a model" >&2; fail=1
