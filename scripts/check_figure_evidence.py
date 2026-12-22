@@ -75,7 +75,9 @@ FENCE = re.compile(r"^\s*(?:```|~~~)")
 
 NUM = r"\d+(?:\.\d+)?"
 # A numeric table cell: a number or a range, with an optional unit.
-CELL_FIGURE = re.compile(rf"(?<![\w.]){NUM}(?:\s*[–-]\s*{NUM})?(?:\s*(?:%|x|MB/s|ms|MB|s)\b|%)?")
+# A table cell's figure may carry a sign (EM1.2 publishes control-corrected risks, which go below
+# zero). The sign is part of the figure, so `-0.012` cannot be passed off as the row's `0.012`.
+CELL_FIGURE = re.compile(rf"(?<![\w.])[-−]?{NUM}(?:\s*[–-]\s*{NUM})?(?:\s*(?:%|x|MB/s|ms|MB|s)\b|%)?")
 # A figure in prose. Kept to the shapes check_claims.py treats as published figures, plus rates.
 PROSE_FIGURES = [
     re.compile(rf"{NUM}\s*(?:[–-]\s*{NUM})?\s*%"),
@@ -251,8 +253,9 @@ def check_citation(token, kind, row):
         true = v
     if unit.lower() == "x" and row["units"] != "ratio":
         return [f"printed as a multiplier, but the row's units are {row['units']!r}"]
-    if not _matches(nums[0], true):
-        return [f"printed {nums[0]}, but the row records {true:g}"]
+    shown = ("-" if token.lstrip("*_ ").startswith(("-", "−")) else "") + nums[0]
+    if not _matches(shown, true):
+        return [f"printed {shown}, but the row records {true:g}"]
     return []
 
 

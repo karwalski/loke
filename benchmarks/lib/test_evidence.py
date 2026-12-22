@@ -102,6 +102,15 @@ class MismatchedFigure(unittest.TestCase):
         self.assertTrue(any("'1.62x' cites ev:4c287ad3c0f3: printed 1.62, but the row records 1.5929" in e
                             for e in errors), errors)
 
+    def test_a_negative_figure_must_keep_its_sign(self):
+        # EM1.2: a control-corrected risk below zero. Printed without its sign it is a
+        # different, favourable-looking number, and must fail.
+        cell = "**-0.012** <sub>[ev:c7dc04a1a4e8 n=400]</sub>"
+        self.assertIn(cell, DOC)
+        self.assertEqual(run(), [])
+        errors = run(DOC.replace(cell, cell.replace("-", "", 1), 1))
+        self.assertTrue(any("printed 0.012, but the row records -0.0118" in e for e in errors), errors)
+
     def test_rounding_the_wrong_way_fails(self):
         # The row is 1.4946: 1.49x, not 1.50x. The check found this on the published page.
         doc = DOC.replace("1.49x <sub>[ev:d72e6141382a", "1.50x <sub>[ev:d72e6141382a", 1)

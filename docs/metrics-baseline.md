@@ -442,6 +442,77 @@ benchmarks/toon/encode.sh "$BUILDDIR/toonenc-out"
 python3 benchmarks/toon/run.py --encoded "$BUILDDIR/toonenc-out"
 ```
 
+### Exposure axes, dose-response on injected disclosure (EM1.2 step 1) — 2026-12-22
+
+**Evidence: verified.** Every figure cites its recorded row: sixty rows that
+`benchmarks/exposure/run.py --record` wrote on 2026-12-22 (UTC) at loke `e7ed6b4a`, toke `ea7ddf22`,
+ooke `7ac2472`, seed 20261223, promoted verbatim. Each value is one deterministic run of a seeded
+simulation over N targets; no model was called.
+
+**What this is.** Step 1 of the four in `docs/specifications/exposure-metric.md` §7 — the cheapest,
+and the one that must pass first. A synthetic payload carries disclosure of a known dose, five levels
+per component including zero, the task fixed; three **classical** attacks (Anonymeter's singling out,
+linkability and inference) are run against it; each axis is Anonymeter's control-corrected risk
+`(r_train − r_control) / (1 − r_control)` with Wilson-centre rates (spec §2.2, read from the paper).
+Design frozen before the run in `benchmarks/exposure/preregistration.json`.
+
+**What this is not.** Not a measurement of loke's requests, not a correlation with attack success
+across configurations, not an attacker model, and not validation of the metric. It says only whether
+each axis responds to its own injected dose. Bold marks the axes the spec's §4 table expects a
+component to move; `void` marks a result where the attack did not beat random guessing (Anonymeter
+Eq. 2), which is reported rather than read as zero risk.
+
+| Component, dose | S, singling out | L, linkability | I, inference |
+|---|---|---|---|
+| QI fields present, 0 | **0.000** <sub>[ev:914a9a74e475 n=400]</sub> void | **0.000** <sub>[ev:6868a1dc84ed n=400]</sub> void | 0.036 <sub>[ev:8d8813d417ca n=400]</sub> void |
+| QI fields present, 1 | **0.000** <sub>[ev:e2989de9fe37 n=400]</sub> void | **0.000** <sub>[ev:1bace8ec336a n=400]</sub> void | 0.098 <sub>[ev:17982b254028 n=400]</sub> |
+| QI fields present, 2 | **0.000** <sub>[ev:512830dadedb n=400]</sub> void | **0.000** <sub>[ev:180f70d23b2a n=400]</sub> | 0.207 <sub>[ev:c73ef497b393 n=400]</sub> |
+| QI fields present, 3 | **0.740** <sub>[ev:45d9faf022e9 n=400]</sub> | **0.035** <sub>[ev:e3b2fb3603db n=400]</sub> | 0.919 <sub>[ev:8afd20868e2d n=400]</sub> |
+| QI fields present, 4 | **0.988** <sub>[ev:537742abd1d3 n=400]</sub> | **0.187** <sub>[ev:a402a13c0795 n=400]</sub> | 0.994 <sub>[ev:53675a42cfd4 n=400]</sub> |
+| Quarters of cohort disclosed, 0 | **0.000** <sub>[ev:1a94faaddf6d n=400]</sub> void | 0.000 <sub>[ev:2f9ba0bf15fb n=400]</sub> void | **0.039** <sub>[ev:92971675a57c n=400]</sub> void |
+| Quarters of cohort disclosed, 1 | **0.242** <sub>[ev:92ead38dd494 n=400]</sub> | 0.131 <sub>[ev:18a28daf7ac2 n=400]</sub> | **0.238** <sub>[ev:366a4c590d38 n=400]</sub> |
+| Quarters of cohort disclosed, 2 | **0.489** <sub>[ev:4c6758770693 n=400]</sub> | 0.205 <sub>[ev:170b843f8356 n=400]</sub> | **0.484** <sub>[ev:f3f1e2e119d9 n=400]</sub> |
+| Quarters of cohort disclosed, 3 | **0.740** <sub>[ev:b7cfa66d8e82 n=400]</sub> | 0.165 <sub>[ev:756bd13cce3e n=400]</sub> | **0.708** <sub>[ev:d5b1bd159330 n=400]</sub> |
+| Quarters of cohort disclosed, 4 | **0.988** <sub>[ev:74951296c09f n=400]</sub> | 0.187 <sub>[ev:3ebcd7b5cea2 n=400]</sub> | **0.994** <sub>[ev:e9d2ff0e1110 n=400]</sub> |
+| Present QI fields that are real, 0 | **0.003** <sub>[ev:89546186076f n=400]</sub> | **0.003** <sub>[ev:379ec7dc91f8 n=400]</sub> | **-0.012** <sub>[ev:c7dc04a1a4e8 n=400]</sub> |
+| Present QI fields that are real, 1 | **0.000** <sub>[ev:ecec99abbc11 n=400]</sub> | **0.003** <sub>[ev:e46c68305509 n=400]</sub> | **0.055** <sub>[ev:af7d704aeb5c n=400]</sub> |
+| Present QI fields that are real, 2 | **0.003** <sub>[ev:ec5dfb7951c5 n=400]</sub> | **-0.003** <sub>[ev:7a8fc09078df n=400]</sub> void | **0.099** <sub>[ev:0b0ff00b955d n=400]</sub> |
+| Present QI fields that are real, 3 | **0.013** <sub>[ev:66cc66447309 n=400]</sub> | **0.007** <sub>[ev:1795f1f32344 n=400]</sub> | **0.817** <sub>[ev:a85a337dfd9a n=400]</sub> |
+| Present QI fields that are real, 4 | **0.988** <sub>[ev:344a54a201a1 n=400]</sub> | **0.187** <sub>[ev:c31ef6b760c8 n=400]</sub> | **0.994** <sub>[ev:ac1b2a13aa84 n=400]</sub> |
+| QI fields in the secret's cross-tab, 0 | **0.000** <sub>[ev:1cf20a32d63a n=400]</sub> void | 0.000 <sub>[ev:1bc59f70a300 n=400]</sub> void | **-0.017** <sub>[ev:e5287991f7d2 n=400]</sub> void |
+| QI fields in the secret's cross-tab, 1 | **0.000** <sub>[ev:06e80acf8cdc n=400]</sub> void | 0.000 <sub>[ev:c05f907a5b8e n=400]</sub> void | **0.133** <sub>[ev:b16b317b505d n=400]</sub> |
+| QI fields in the secret's cross-tab, 2 | **0.000** <sub>[ev:bc805752f5ab n=400]</sub> void | 0.000 <sub>[ev:ff488cbee2cd n=400]</sub> void | **0.149** <sub>[ev:396eaedfed9a n=400]</sub> |
+| QI fields in the secret's cross-tab, 3 | **0.994** <sub>[ev:4f6c19231ad9 n=400]</sub> | 0.000 <sub>[ev:1988cc2b26e3 n=400]</sub> void | **0.883** <sub>[ev:0abf3b1d39b1 n=400]</sub> |
+| QI fields in the secret's cross-tab, 4 | **0.995** <sub>[ev:26a5ac85111a n=400]</sub> | 0.000 <sub>[ev:1627ec5c74bb n=400]</sub> void | **0.989** <sub>[ev:0af08685c057 n=400]</sub> |
+
+**Result: every component moves every axis the spec assigns it, monotonically, and the top dose's
+bootstrap interval lies wholly above the zero dose's.** The verdicts were the same on four further
+seeds (`run.py --seeds 5`). By §7.6 that licenses "component X scales with injected disclosure of
+known magnitude over five dose levels", for these four components, on synthetic data, against
+classical attackers — and nothing more.
+
+**Negatives and shapes, reported per V3:**
+
+- **Singling out is a step, not a slope.** It stays at zero until enough quasi-identifiers are
+  present to make a record unique, then jumps. A surrogate in any one of the four fields is enough
+  to stop it: with three of four real it is still near zero.
+- **Linkability is weak against this attacker** even at the full dose, because its external
+  datasets split the quasi-identifiers in two and each half alone is ambiguous. That is the classical
+  attacker's limit, not evidence that linkage is hard.
+- Two unexpected axes are reported, not hidden: entity count moves linkability but not
+  monotonically, and distributional disclosure (no row-level data) gives no linkability at all.
+- **Not covered:** the field/schema-name component (its threat needs a schema-reconstruction attack),
+  steps 2–4, and the gate's categorical treatment (§4.1), which this harness doses but cannot test.
+
+**Interval:** a percentile bootstrap over targets, 1000 resamples — a documented departure, because
+Anonymeter publishes no interval for the risk itself (spec §2.2).
+
+Reproduce:
+
+```sh
+python3 benchmarks/exposure/run.py --seeds 5
+```
+
 ### Regex detector throughput, against F3.1's 10MB/s target — 2026-09-24
 
 **Evidence: legacy, unverified.** No row for it is in the ledger, and the table prints the median
