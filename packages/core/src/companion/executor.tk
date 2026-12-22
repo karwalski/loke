@@ -6,14 +6,19 @@ m=core.companion.executor;
 i=ch:core.companion.channel;
 i=json:std.json;
 i=jx:shared.jsonobj;
+i=pl:core.privacy.pipeline;
 i=sh:shared.types;
 i=str:std.str;
 i=t:core.companion.types;
 i=tls:std.tls;
 
+(* F8.3. A request carries the privacy pipeline's run, not a prompt. It carried `prompt:str`,
+   sent as given, so a caller that forgot to anonymise first would have sent raw text to a
+   device off this machine. The only text this module sends is a run's anonymised text, and
+   only when the run is one core.privacy.pipeline would forward (sendrefusal). *)
 t=$remoterequest{
   model:str;
-  prompt:str;
+  scan:$pipelinerun;
   maxtokens:i32
 };
 
@@ -73,8 +78,42 @@ f=parseremoteresponse(raw:str):$remoteresponse{
   <$remoteresponse{ text:text; tokensused:tokensused; latencyms:latencyms; ok:true; err:"" }
 };
 
+(* F8.3. Why req must not be sent, or "" when it may. A run the pipeline would not forward
+   (pl.issafetoforward: no layer completed, a veto, an unplaced span, a config or policy
+   error) is refused with the pipeline's own reason. So is a run whose anonymised text still
+   holds a value one of its entities names: a $pipelinerun is a plain record any caller can
+   build, and this is the check that the text sent is the text the entities were masked
+   out of. Neither reason names a value. *)
+f=leaksentity(scan:$pipelinerun):bool{
+  let es=scan.result.entities;
+  let found=mut.false;
+  lp(let i=0;i<es.len;i=i+1){
+    let e:$piientity=es.get(i);
+    if(str.len(e.value)>0 && str.contains(scan.result.anonymised;e.value)){ found=true }el{}
+  };
+  <found
+};
+
+f=sendrefusal(req:$remoterequest):str{
+  if(!pl.issafetoforward(req.scan)){ <"privacy pipeline refused: \(pl.refusalreason(req.scan))" }el{};
+  if(leaksentity(req.scan)){ <"privacy pipeline refused: a detected entity is still in the anonymised text" }el{};
+  <""
+};
+
+f=payload(req:$remoterequest):str{
+  <"{\"type\":\"generate\",\"model\":\(jx.escape(req.model)),\"prompt\":\(jx.escape(req.scan.result.anonymised)),\"maxtokens\":\(req.maxtokens)}"
+};
+
+(* F8.3. Refuses before anything is sent; the link is closed either way. The reply's text
+   holds the run's placeholders: restoring them is the caller's work, as it is for every
+   provider (core.privacy.placeholder), and this module has no caller yet. *)
 f=executeconn(conn:$chanlink;req:$remoterequest):$remoteresponse{
-  if(ch.send(conn;"{\"type\":\"generate\",\"model\":\(jx.escape(req.model)),\"prompt\":\(jx.escape(req.prompt)),\"maxtokens\":\(req.maxtokens)}")){
+  let refusal=sendrefusal(req);
+  if(str.len(refusal)>0){
+    ch.close(conn);
+    <failedresponse(refusal)
+  }el{};
+  if(ch.send(conn;payload(req))){
     <executerecv(conn)
   }el{
     ch.close(conn);
@@ -82,7 +121,10 @@ f=executeconn(conn:$chanlink;req:$remoterequest):$remoteresponse{
   }
 };
 
+(* F8.3. Refused before connecting, so a refused request opens no connection either. *)
 f=execute(companion:$companion;keypair:$tlskeypair;req:$remoterequest):$remoteresponse{
+  let refusal=sendrefusal(req);
+  if(str.len(refusal)>0){ <failedresponse(refusal) }el{};
   let conn=ch.connect(companion;keypair);
   if(!conn.up){ <failedresponse("connection failed") }el{};
   <executeconn(conn;req)
