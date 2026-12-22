@@ -127,6 +127,17 @@ step_checks() {
     [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "  benchmarks/cb1 tests failed" >&2; failed=1; }
   fi
 
+  # EM1.2 and PL1.4: Anonymeter's estimator (Eq. 1 and 3, read from the paper) and the low-FPR
+  # operating point; the dose-response harness on a small population; the linkage harness on its
+  # test-fake attacker. None of these runs a model, and none produces a published figure.
+  for t in benchmarks.lib.test_attack_stats benchmarks.exposure.test_run benchmarks.linkage.test_run; do
+    if [[ -f "$(echo "$t" | tr . /).py" ]]; then
+      echo "  $t"
+      python3 -m unittest -q "$t" 2>&1 | tail -3 >&2
+      [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "  $t failed" >&2; failed=1; }
+    fi
+  done
+
   # X8.13: the privacy-filter sidecar binds without HTTPServer's reverse-DNS lookup of its
   # address (35 s on the GitHub macOS runner), proved with socket.getfqdn replaced by one that
   # fails or stalls, so the result does not depend on this machine's resolver. transformers is

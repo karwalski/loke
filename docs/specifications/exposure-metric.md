@@ -125,12 +125,25 @@ A_axis = success(treatment) − success(control)
 
 with a Wilson-score confidence interval on each term and a bootstrap interval on the difference.
 
-> **Verification debt.** Findings §4 records that Anonymeter's exact control-adjusted estimator and its
-> confidence-interval treatment could not be confirmed in the research pass, and states that the
-> estimator is load-bearing. The formula above is the general shape, not Anonymeter's estimator. Before
-> any implementation, the primary source is read and the estimator implemented as published, or a
-> deliberate documented departure is recorded. Coding the general shape and citing Anonymeter for it
-> would be a misattribution, and the estimator affects every number the metric produces.
+> **Verification debt — closed 2026-12-23 (EM1.2).** Findings §4 recorded that Anonymeter's exact
+> control-adjusted estimator and its interval treatment could not be confirmed in the research pass.
+> The primary source has now been read: Giomi, Boenisch, Wehmeyer, Tasnádi, *A Unified Framework for
+> Quantifying Privacy Risk in Synthetic Data*, PoPETs 2023(2), arXiv:2211.10459, §4.2. What it
+> publishes, and what loke does with each part:
+>
+> | Anonymeter | As published | loke |
+> |---|---|---|
+> | Eq. (1) success rate | Wilson score: point estimate `r = (N_S + z²/2) / (N_A + z²)` — the Wilson **centre**, not `N_S/N_A` — with half-width `δr = z/(N_A + z²) · √(N_S(N_A − N_S)/N_A + z²/4)` | Implemented as published (`benchmarks/lib/attack_stats.py`, `wilson`), z at 0.95 |
+> | Eq. (2) attack strength | `s = r_train − r_naive` against a random-guess "naive" attack, `δs` by quadrature; if `r_naive ≥ r_train` the attack has failed and the result is void, not zero | Implemented: every axis result carries `valid = r_train > r_naive` and a void result is marked, not dropped silently |
+> | Eq. (3) risk | `R = (r_train − r_control) / (1 − r_control)` — the difference **normalised** by the most a perfect attacker could gain over the control | Implemented as published (`risk`). This is the EM1.2 axis value |
+> | Interval on `R` | **None given.** The paper gives intervals for the rates (Eq. 1) and for `s`, not for `R` | **Departure:** a percentile bootstrap over the targets, treatment and control outcomes resampled independently, 0.95 |
+> | Singling out with unequal control size | Appendix B rescales `r_control` for a control set smaller than the training set | Not needed: the EM1.2 harness draws `D_control` at the same size as `D_train` by construction |
+>
+> The formula at the top of this section, the raw difference, is therefore **not** Anonymeter's
+> estimator. It remains the quantity findings §6 defines for the linkage ablation
+> (`LSR(arm) − LSR(arm E)`), and PL1.4's harness reports it under that name; the per-request axes of
+> EM1.2 report Anonymeter's normalised `R`. Both are labelled with which they are wherever they
+> appear, and neither is presented as the other.
 
 ### 2.3 Why these three and not a theory of leakage
 

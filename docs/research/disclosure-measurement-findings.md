@@ -135,9 +135,11 @@ account-level link does not — a shared account, a rotated key, an exported or 
   Data," PoPETs 2023(2)** (arXiv:2211.10459) — the **Anonymeter** framework. Operationalises the
   WP216 triad as three separately-measured risks — singling out, linkability, inference — each as a
   **control-corrected** attack success rate, so the reported quantity is an adversarial *advantage*
-  over a baseline rather than a raw accuracy. *(The exact control-adjusted estimator and its
-  confidence-interval treatment are **unverified** — the papers would not parse. Read directly; the
-  estimator is load-bearing.)*
+  over a baseline rather than a raw accuracy. *(Verified 2026-12-23 from the paper, §4.2, by
+  EM1.2: rates are Wilson-score centres (Eq. 1), the risk is the **normalised**
+  `(r_train − r_control)/(1 − r_control)` (Eq. 3), a naive random-guess attack decides validity
+  (Eq. 2), and no interval is published for the risk itself. Recorded with loke's departure in
+  `docs/specifications/exposure-metric.md` §2.2.)*
   **loke should adopt these three axes directly** rather than invent its own, inheriting both the
   legitimacy and the control-correction discipline.
 - **Pilgram et al., "A consensus privacy metrics framework for synthetic data," Patterns 2025**
