@@ -24,7 +24,7 @@
 
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-LOKE_BIN="$ROOT/packages/browser/build/loke"
+LOKE_BIN="$ROOT/packages/browser/build/loke-smoke"  # X8.9: the smoke build, on a throwaway keychain
 MOKE_BIN="$ROOT/build/trees/moke/moke"
 for b in "$LOKE_BIN" "$MOKE_BIN"; do
   [ -x "$b" ] || { echo "smoke_e2e: $b not built" >&2; exit 1; }

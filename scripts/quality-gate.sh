@@ -716,6 +716,11 @@ step_build() {
   if [[ -x ./scripts/check_capabilities.sh ]]; then
     ./scripts/check_capabilities.sh || return 1
   fi
+  # X8.9: the smoke servers run build/loke-smoke, whose keychain module selects a throwaway
+  # keychain; nothing in the production binary can.
+  if [[ -x ./scripts/check_smoke_keychain.sh ]]; then
+    ./scripts/check_smoke_keychain.sh || return 1
+  fi
 }
 
 step_test() {

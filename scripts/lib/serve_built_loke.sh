@@ -26,7 +26,7 @@ WORK="${1:?usage: serve_built_loke.sh WORKDIR PORTFILE}"
 PORTFILE="${2:?usage: serve_built_loke.sh WORKDIR PORTFILE}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SRC="$ROOT/packages/browser"
-BIN="$SRC/build/loke"
+BIN="$SRC/build/loke-smoke"  # X8.9: the smoke build, on a throwaway keychain
 
 [ -x "$BIN" ] || { echo "serve_built_loke: $BIN not built; run scripts/build_loke.sh" >&2; exit 1; }
 

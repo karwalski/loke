@@ -20,12 +20,12 @@
 # It serves a copy on port $SMOKE_PORT (default 11499), so it never collides with a
 # loke already running on 11430.
 #
-#   scripts/smoke_serve.sh            # uses packages/browser/build/loke
+#   scripts/smoke_serve.sh            # uses packages/browser/build/loke-smoke (X8.9)
 
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT/packages/browser"
-BIN="$SRC/build/loke"
+BIN="$SRC/build/loke-smoke"
 PORT="${SMOKE_PORT:-11499}"
 
 [ -x "$BIN" ] || { echo "smoke_serve: $BIN not built; run scripts/build_loke.sh" >&2; exit 1; }
@@ -272,8 +272,8 @@ fi
 
 # LS1.4a: POST /api/settings merges one key into ~/.loke/settings.json. It wrote {key:value}
 # over the whole file, so saving one setting lost every other. Judged on the response body
-# and on the file the server wrote. No API key is posted: the keychain the server would write
-# to is the user's, whatever HOME is.
+# and on the file the server wrote. No API key is posted here; the keychain save is judged in
+# the X8.9 block below, against this smoke build's throwaway keychain.
 SETF="$WORK/home/.loke/settings.json"
 mkdir -p "$WORK/home/.loke"
 printf '%s' '{"port":11430,"theme":"dark"}' > "$SETF"
@@ -355,6 +355,51 @@ if [ "$code" != 403 ]; then
   echo "  FAIL GET /api/layermetrics from https://evil.example: got [$code], must be refused (GA2.6)" >&2; fail=1
 else
   echo "  ok   GET /api/layermetrics from https://evil.example [$code]"
+fi
+
+# X8.9: this server is the SMOKE build (packages/browser/build/loke-smoke), whose keychain module
+# selects a throwaway keychain, $HOME/loke-smoke.keychain-db under the throwaway HOME, in the
+# worker before each keychain call (build_loke.sh, step 1b). Judged on what /api/settings reads
+# and on where a saved key lands, never on the user's keychain: the only keychain this touches is
+# that throwaway file (the security(1) lookup names it and asks for attributes only, no secret).
+#   1. GET /api/settings reads no anthropic key, and the throwaway file now exists: the read went
+#      there. Nothing is posted unless it does.
+#   2. a key saved through POST /api/settings is in THAT file, and GET reads it back masked
+#   3. the server restarted with that file moved away reads no key, and makes a fresh file: the
+#      read follows the throwaway file, so the key was never in the default keychain.
+SMOKEKC="$WORK/home/loke-smoke.keychain-db"
+settingsfield() { curl -s -m 10 "http://127.0.0.1:$PORT/api/settings" | python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' anthropic 2>/dev/null; }
+got=$(settingsfield)
+if [ "$got" = "not set" ] && [ -f "$SMOKEKC" ]; then
+  echo "  ok   GET /api/settings reads no anthropic key, from the throwaway keychain it made at $SMOKEKC (X8.9)"
+  out=$(curl -s -m 20 -X POST -H 'Content-Type: application/json' -d '{"key":"anthropic_api_key","value":"x89Q-smoke-throwaway-key"}' "http://127.0.0.1:$PORT/api/settings")
+  if [ "$out" = '{"ok":true}' ] && security find-generic-password -s dev.loke -a api_key.anthropic "$SMOKEKC" >/dev/null 2>&1; then
+    echo "  ok   POST /api/settings saved the key into the throwaway keychain file"
+  else
+    echo "  FAIL POST /api/settings: [$out], or the item is not in $SMOKEKC" >&2; fail=1
+  fi
+  got=$(settingsfield)
+  if [ "$got" = "x89Q****" ]; then echo "  ok   GET /api/settings reads it back from there, masked [$got]"
+  else echo "  FAIL GET /api/settings anthropic is [$got] after the save; wanted [x89Q****]" >&2; fail=1; fi
+  kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
+  for _ in $(seq 1 40); do curl -s -o /dev/null -m 1 "http://127.0.0.1:$PORT/" || break; sleep 0.25; done
+  mv "$SMOKEKC" "$SMOKEKC.first"
+  ( cd "$WORK" && HOME="$WORK/home" exec ./loke >> "$WORK/serve.log" 2>&1 ) &
+  PID=$!
+  up=0
+  for _ in $(seq 1 40); do
+    if curl -s -o /dev/null -m 1 "http://127.0.0.1:$PORT/"; then up=1; break; fi
+    sleep 0.25
+  done
+  got=$(settingsfield)
+  if [ "$up" -eq 1 ] && [ -f "$SMOKEKC" ] && [ "$got" = "not set" ]; then
+    echo "  ok   restarted on a fresh throwaway keychain, GET /api/settings reads no key: the read follows the throwaway file"
+  else
+    echo "  FAIL after a restart on a fresh throwaway keychain: up=$up, file $( [ -f "$SMOKEKC" ] && echo made || echo absent), anthropic [$got]; wanted [not set]" >&2; fail=1
+  fi
+else
+  echo "  FAIL GET /api/settings anthropic [$got] and throwaway keychain $( [ -f "$SMOKEKC" ] && echo present || echo absent); wanted [not set] from a throwaway it made. No key was posted (X8.9)" >&2
+  fail=1
 fi
 
 # F10.38: and it still is, so no answer above came from a server that took the port later.

@@ -46,6 +46,11 @@
 #   --link=none|binary     none (default) type-checks only; binary links an executable
 #   --main=FILE            entry-point .tk compiled to <objroot>/main.ll (link=binary)
 #   --binary=PATH          output executable (default <objroot>/<name>)
+#   --smoke-swap=FILE      a second build of ONE module of the tree (FILE declares the same
+#   --smoke-binary=PATH    m= as a tree module): the tree is linked a second time, into
+#                          PATH, with that module's object replaced by FILE's (link=binary;
+#                          both or neither). Only the smoke servers run it; see X8.9 in
+#                          scripts/build_loke.sh
 #   --extra=FILE[:NAME]    extra .tk outside the roots, compiled into the census
 #   --iface=DIR            interface dir (default build/trees/<name>/interfaces)
 #   --objdir=DIR           object dir   (default build/trees/<name>/obj)
@@ -87,6 +92,8 @@ TKCONFIG="--config=$PROJECTDIR/tkc.toml"
 LINK=none
 MAIN=
 BINARY=
+SMOKE_SWAP=
+SMOKE_BINARY=
 IFACE_DIR=
 OBJDIR=
 REPORT=
@@ -110,6 +117,8 @@ while [ $# -gt 0 ]; do
     --link=*)               LINK=${1#*=} ;;
     --main=*)               MAIN=${1#*=} ;;
     --binary=*)             BINARY=${1#*=} ;;
+    --smoke-swap=*)         SMOKE_SWAP=${1#*=} ;;
+    --smoke-binary=*)       SMOKE_BINARY=${1#*=} ;;
     --iface=*)              IFACE_DIR=${1#*=} ;;
     --objdir=*)             OBJDIR=${1#*=} ;;
     --report=*)             REPORT=${1#*=} ;;
@@ -268,6 +277,7 @@ ensure_stdlib_archive() {
 # have them silently overwrite each other.
 echo "[$NAME] interfaces -> $IFACE_DIR"
 rm -rf "$IFACE_DIR" "$OBJDIR" "$OBJROOT/main.ll" "$OBJROOT/main.ll.o" "$BINARY"
+[ -n "$SMOKE_BINARY" ] && rm -rf "$OBJROOT/smoke" "$SMOKE_BINARY"
 mkdir -p "$IFACE_DIR/ooke" "$OBJDIR"
 for f in "$OOKE_DIR/src"/ooke.*.tki; do
   [ -f "$f" ] && cp "$f" "$IFACE_DIR/ooke/$(basename "$f" | sed 's/^ooke\.//')"
@@ -433,6 +443,16 @@ if [ "$LINK" = binary ]; then
   echo "[$NAME] compiling main $MAIN"
   mkdir -p "$OBJROOT"
   compile_one "$MAIN" --emit-llvm --out "$OBJROOT/main.ll"
+  if [ -n "$SMOKE_BINARY" ] && [ -z "$SMOKE_SWAP" ]; then die "--smoke-binary needs --smoke-swap"; fi
+  if [ -n "$SMOKE_SWAP" ]; then
+    [ -n "$SMOKE_BINARY" ] || die "--smoke-swap needs --smoke-binary"
+    [ -f "$SMOKE_SWAP" ] || die "smoke module not found: $SMOKE_SWAP"
+    SMOKE_BUILDNAME=$(buildname_of "$(modpath_of "$SMOKE_SWAP")")
+    [ -f "$OBJDIR/$SMOKE_BUILDNAME" ] || die "smoke module $SMOKE_SWAP replaces no module of the tree ($SMOKE_BUILDNAME)"
+    echo "[$NAME] compiling smoke module $SMOKE_SWAP (replaces $SMOKE_BUILDNAME in $SMOKE_BINARY only)"
+    mkdir -p "$OBJROOT/smoke"
+    compile_one "$SMOKE_SWAP" --emit-llvm --out "$OBJROOT/smoke/$SMOKE_BUILDNAME"
+  fi
 fi
 
 if [ -n "$LEGACY_REPORT" ]; then
@@ -457,6 +477,10 @@ done
 if [ -f "$OBJROOT/main.ll" ]; then
   clang -c -x ir "$OBJROOT/main.ll" -o "$OBJROOT/main.ll.o" \
     || { IRFAIL=$((IRFAIL + 1)); echo "  IR->obj FAILED: $OBJROOT/main.ll" >&2; }
+fi
+if [ -n "$SMOKE_SWAP" ] && [ -f "$OBJROOT/smoke/$SMOKE_BUILDNAME" ]; then
+  clang -c -x ir "$OBJROOT/smoke/$SMOKE_BUILDNAME" -o "$OBJROOT/smoke/$SMOKE_BUILDNAME.o" \
+    || { IRFAIL=$((IRFAIL + 1)); echo "  IR->obj FAILED: $OBJROOT/smoke/$SMOKE_BUILDNAME" >&2; }
 fi
 [ "$IRFAIL" -gt 0 ] && echo "[$NAME] $IRFAIL object(s) did not assemble from IR" >&2
 
@@ -642,16 +666,33 @@ echo "$VENDOR/tomlc99/toml.c" >> "$CLIST"
 
 # No -Wl,-undefined,dynamic_lookup: undefined symbols must fail the link here rather
 # than crash at runtime.
-clang -std=c99 -D_GNU_SOURCE -O1 -iquote "$STDLIB" \
-  -I"$VENDOR/cmark/src" -I"$VENDOR/tomlc99" \
-  -I/opt/homebrew/include -L/opt/homebrew/lib \
-  -Wno-implicit-function-declaration -Wno-pedantic -DTK_HAVE_OPENSSL \
-  $(cat "$OBJLIST") \
-  -x c $(cat "$CLIST") \
-  -o "$BINARY" -lssl -lcrypto -lz -lm -lsqlite3 \
-  -framework Security -framework CoreFoundation -framework ImageIO -framework CoreGraphics -lobjc
+# linkbin <objlist> <output>
+linkbin() {
+  clang -std=c99 -D_GNU_SOURCE -O1 -iquote "$STDLIB" \
+    -I"$VENDOR/cmark/src" -I"$VENDOR/tomlc99" \
+    -I/opt/homebrew/include -L/opt/homebrew/lib \
+    -Wno-implicit-function-declaration -Wno-pedantic -DTK_HAVE_OPENSSL \
+    $(cat "$1") \
+    -x c $(cat "$CLIST") \
+    -o "$2" -lssl -lcrypto -lz -lm -lsqlite3 \
+    -framework Security -framework CoreFoundation -framework ImageIO -framework CoreGraphics -lobjc
+}
+linkbin "$OBJLIST" "$BINARY"
 
 echo "[$NAME] done: $BINARY ($(du -h "$BINARY" | cut -f1))"
+
+# The smoke binary: the same object list with the one swapped module's object in place of
+# the tree's, so it differs from the binary above in that module only.
+if [ -n "$SMOKE_BINARY" ]; then
+  [ -f "$OBJROOT/smoke/$SMOKE_BUILDNAME.o" ] || die "no smoke object at $OBJROOT/smoke/$SMOKE_BUILDNAME.o; cannot link"
+  grep -qx "$OBJDIR/$SMOKE_BUILDNAME.o" "$OBJLIST" || die "$OBJDIR/$SMOKE_BUILDNAME.o is not on the link line; nothing to swap"
+  echo "[$NAME] linking $SMOKE_BINARY ($SMOKE_BUILDNAME swapped for $SMOKE_SWAP)..."
+  sed "s|^$OBJDIR/$SMOKE_BUILDNAME\.o\$|$OBJROOT/smoke/$SMOKE_BUILDNAME.o|" "$OBJLIST" > "$OBJLIST.smoke"
+  grep -qx "$OBJROOT/smoke/$SMOKE_BUILDNAME.o" "$OBJLIST.smoke" || die "the smoke link line does not carry the swapped object"
+  linkbin "$OBJLIST.smoke" "$SMOKE_BINARY"
+  rm -f "$OBJLIST.smoke"
+  echo "[$NAME] done: $SMOKE_BINARY ($(du -h "$SMOKE_BINARY" | cut -f1))"
+fi
 # A binary that links is still not a pass while modules are missing from it.
 [ "$FAILED" -gt 0 ] && exit 1
 exit 0

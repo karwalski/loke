@@ -16,7 +16,7 @@
 
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-LOKE_BIN="$ROOT/packages/browser/build/loke"
+LOKE_BIN="$ROOT/packages/browser/build/loke-smoke"  # X8.9: the smoke build, on a throwaway keychain
 MOKE_BIN="$ROOT/build/trees/moke/moke"
 command -v node >/dev/null || { echo "smoke_ui: SKIPPED — node is not installed" >&2; exit 0; }
 [ -x "${CHROME:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}" ] || { echo "smoke_ui: SKIPPED — Google Chrome not found" >&2; exit 0; }

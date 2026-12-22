@@ -36,7 +36,7 @@
 # loke itself serves on $SMOKE_PORT (default 11498). Throwaway HOME: no real key, no real
 # audit trail. Nothing here contacts anything but loopback.
 #
-#   scripts/smoke_privacy_harness.sh                    # packages/browser/build/loke
+#   scripts/smoke_privacy_harness.sh                    # packages/browser/build/loke-smoke (X8.9)
 #   LOKE_BIN=/path/to/mutant scripts/smoke_privacy_harness.sh
 #   HARNESS_REPORT=cells.json HARNESS_RECORD=benchmarks/results/x.jsonl scripts/smoke_privacy_harness.sh
 #
@@ -72,7 +72,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT/packages/browser"
-BIN="${LOKE_BIN:-$SRC/build/loke}"
+BIN="${LOKE_BIN:-$SRC/build/loke-smoke}"  # X8.9: the smoke build, on a throwaway keychain
 CLIBIN="${LOKE_CLI_BIN:-$ROOT/build/trees/loke-cli/loke-cli}"
 PORT="${SMOKE_PORT:-11498}"
 OLLAMA_PORT=11434

@@ -360,7 +360,7 @@ GUARDED=0
 # import one, or whose imports nm cannot list, keeps the full guard above.
 # What it does not cover, stated: a process the test SPAWNS is not inspected. A test that
 # starts the built loke server (which imports the keychain) and is exempt itself would not be
-# caught writing through it; the smoke servers select a throwaway keychain at start-up (X8.9).
+# caught writing through it; the smoke build of loke keeps to a throwaway keychain (X8.9).
 #
 # LOKE_KEYCHAIN_GUARD_FILES overrides the watched files, for the guard's own mutation test
 # (point it at a throwaway keychain the mutant writes to; scripts/check_keychain_guard.sh). It
