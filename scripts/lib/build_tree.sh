@@ -664,6 +664,8 @@ find "$STDLIB" -name '*.c' > "$CLIST"
 find "$VENDOR/cmark/src" -name '*.c' ! -name 'main.c' >> "$CLIST"
 echo "$VENDOR/tomlc99/toml.c" >> "$CLIST"
 
+# Foundation and Vision are for std.ocr (MK21.4a): it finds Vision's classes by name at run
+# time, so without them on the link line moke.finance.extract would answer "no recogniser".
 # No -Wl,-undefined,dynamic_lookup: undefined symbols must fail the link here rather
 # than crash at runtime.
 # linkbin <objlist> <output>
@@ -675,7 +677,8 @@ linkbin() {
     $(cat "$1") \
     -x c $(cat "$CLIST") \
     -o "$2" -lssl -lcrypto -lz -lm -lsqlite3 \
-    -framework Security -framework CoreFoundation -framework ImageIO -framework CoreGraphics -lobjc
+    -framework Security -framework CoreFoundation -framework ImageIO -framework CoreGraphics \
+    -framework Foundation -framework Vision -lobjc
 }
 linkbin "$OBJLIST" "$BINARY"
 

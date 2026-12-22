@@ -476,6 +476,12 @@ for SRC in $(find "$DIR" -name 'test_*.tk' -not -path '*/_archived-tests/*' -not
 
   # Step 2: link against the prebuilt archives.
   #
+  # ImageIO, CoreGraphics, Foundation and Vision are std.ocr's (MK21.4a): a test that reaches
+  # moke.finance.extract pulls in ocr.o, which calls CoreGraphics and ImageIO directly and finds
+  # Vision's classes by name at run time. Without Vision on the link line the classes do not
+  # resolve and every recognition answers "no engine". Linking a framework nothing uses costs
+  # nothing else.
+  #
   # The archives link lazily, so a test pulls in the modules it actually references
   # and their transitive dependencies, and nothing else. -force_load was wrong here:
   # it dragged in every page handler, which need ooke's own objects, and turned a
@@ -485,7 +491,8 @@ for SRC in $(find "$DIR" -name 'test_*.tk' -not -path '*/_archived-tests/*' -not
     $([ -f "$LOKE_A" ] && echo "$LOKE_A") $([ -f "$MOKE_A" ] && echo "$MOKE_A") $([ -f "$CLI_A" ] && echo "$CLI_A") \
     $([ -f "$OOKE_A" ] && echo "$OOKE_A") "$STDLIB_A" \
     -o "$BUILDDIR/$NAME" -lm -lz -lsqlite3 -lssl -lcrypto \
-    -framework Security -framework CoreFoundation -lobjc \
+    -framework Security -framework CoreFoundation -framework ImageIO -framework CoreGraphics \
+    -framework Foundation -framework Vision -lobjc \
     2>/dev/null; then
     echo "LINK_ERROR   $SRC"
     FAIL=$((FAIL+1))
