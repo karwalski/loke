@@ -129,6 +129,10 @@ t=$report{
                          the only governance control whose changes the trail records;
                          an edit to the policy itself is not recorded, and the summary
                          says so.
+     gdpr_art30_summary  every dispatch outcome, one row per provider call, and a summary
+                         of the recipients (provider / model), purposes (use case) and
+                         sensitivity classifications the trail records, each with its
+                         count (G4.4). See generategdprart30 for what it is and is not.
      cost_savings        every dispatch outcome, with the cost figure. Cost attaches to a
                          call. Since LS1.1y the request path writes the list-price cost
                          of the tokens the provider reported; rows from before carry 0.0.
@@ -144,6 +148,7 @@ f=knowntemplate(name:str):bool{
   if(str.eq(name;"routing_decisions")){<true}el{};
   if(str.eq(name;"policy_changes")){<true}el{};
   if(str.eq(name;"cost_savings")){<true}el{};
+  if(str.eq(name;"gdpr_art30_summary")){<true}el{};
   <false
 };
 
@@ -153,11 +158,12 @@ f=templatelist():str{
     "pii_detection_log";
     "routing_decisions";
     "policy_changes";
-    "cost_savings"))
+    "cost_savings";
+    "gdpr_art30_summary"))
 };
 
 
-(* One SQL builder for all five templates. They differed only in an event filter and each
+(* One SQL builder for every template. They differed only in an event filter and each
    spelled the SELECT list, the window and the ORDER BY out again — five chances for the
    column drift above to come back in one place and not the others. The window clause and
    the ordering come from core.storage.db so there is exactly one spelling of each. *)
@@ -240,7 +246,7 @@ f=costvalue(r:$dbrow):str{
 f=rowvalue(r:$dbrow;valuekind:str):str{
   if(str.eq(valuekind;"cost")){<costvalue(r)}el{};
   if(str.eq(valuekind;"sensitivity")){<s.rowstr(r;"sensitivity")}el{};
-  if(str.eq(valuekind;"provider")){
+  if(str.eq(valuekind;"provider") || str.eq(valuekind;"processing")){
     <str.join(" / ";@(s.rowstr(r;"provider");s.rowstr(r;"model_id")))
   }el{};
   <severityof(r)
@@ -283,9 +289,73 @@ f=summaryof(results:@$dbrow;label:str;valuekind:str):str{
   let n=str.fromint(results.len);
   if(str.eq(valuekind;"cost")){
     <"\(label): \(n), total cost $\(s.moneyfromhundredths(costtotalhundredths(results)))"
-  }el{
-    <"\(label): \(n)"
-  }
+  }el{};
+  if(str.eq(valuekind;"processing")){
+    <processingsummary(results;label;n)
+  }el{};
+  <"\(label): \(n)"
+};
+
+(* G4.4. Joined, not interpolated: a string literal does not lex inside an interpolation. *)
+f=processingsummary(results:@$dbrow;label:str;n:str):str{
+  <str.join("";@(
+    label; ": "; n;
+    ". Recipients (provider / model): "; tally(results;"recipient");
+    ". Purposes (use case): "; tally(results;"purpose");
+    ". Sensitivity classifications: "; tally(results;"category")))
+};
+
+(* G4.4. One row's value under a gdpr_art30_summary heading. An empty column reads
+   "not recorded", so a gap in the trail is said, not printed as a blank. *)
+f=processingkey(r:$dbrow;kind:str):str{
+  let v=processingraw(r;kind);
+  if(str.len(str.trim(v))==0 || str.eq(v;" / ")){ <"not recorded" }el{};
+  <v
+};
+
+f=processingraw(r:$dbrow;kind:str):str{
+  if(str.eq(kind;"recipient")){
+    <str.join(" / ";@(s.rowstr(r;"provider");s.rowstr(r;"model_id")))
+  }el{};
+  if(str.eq(kind;"purpose")){ <s.rowstr(r;"use_case") }el{};
+  <str.toupper(s.rowstr(r;"sensitivity"))
+};
+
+(* Each distinct value once, in the rows' order (newest first), with its count:
+   "anthropic / claude-3.5-sonnet (2), openai / gpt-4o (1)". "none" for no rows. *)
+f=tally(results:@$dbrow;kind:str):str{
+  let keys=distinctkeys(results;kind);
+  if(keys.len==0){ <"none" }el{};
+  let parts=mut.@();
+  lp(let j=0;j<keys.len;j=j+1){
+    let key=keys.get(j);
+    parts=parts.push("\(key) (\(str.fromint(countkey(results;kind;key))))")
+  };
+  <str.join(", ";parts)
+};
+
+f=distinctkeys(results:@$dbrow;kind:str):@str{
+  let keys=mut.@();
+  lp(let i=0;i<results.len;i=i+1){
+    let k=processingkey(results.get(i);kind);
+    if(haskey(keys;k)){}el{ keys=keys.push(k) }
+  };
+  <keys
+};
+
+f=haskey(keys:@str;k:str):bool{
+  lp(let i=0;i<keys.len;i=i+1){
+    if(str.eq(keys.get(i);k)){ <true }el{}
+  };
+  <false
+};
+
+f=countkey(results:@$dbrow;kind:str;key:str):i64{
+  let n=mut.0;
+  lp(let i=0;i<results.len;i=i+1){
+    if(str.eq(processingkey(results.get(i);kind);key)){ n=n+1 }el{}
+  };
+  <n
 };
 
 f=buildreport(results:@$dbrow;filter:$reportfilter;reporttype:str;title:str;category:str;valuekind:str;label:str;note:str):$report{
@@ -428,6 +498,32 @@ f=generatecost(conn:i64;filter:$reportfilter):$report{
 };
 
 
+(* G4.4. A regulatory-labelled template, built from audit_log alone: what the trail records
+   about the disclosures loke made, arranged under the headings of a GDPR Article 30 record
+   of processing activities that the trail can speak to (recipients, purposes, categories
+   by sensitivity). It is an INPUT to such a record, kept by the controller, and the note
+   says so: it is not the record, not a compliance assessment, and it does not make any
+   processing compliant (docs/claims.md E13). The headings the trail cannot fill are named
+   as not recorded rather than left out, so the gap is visible to whoever completes the
+   record. Like every template it reads audit_log only, so no prompt content or placeholder
+   value can reach it. *)
+f=gdprart30note():str{
+  <". This summarises what loke's audit trail records about the provider calls it made, as an input to a GDPR Article 30 record of processing activities. It is not that record and not a compliance assessment, and producing it does not make any processing compliant. Not recorded by the trail, so not in this report: the controller and its representative, the categories of data subjects, the categories of personal data beyond loke's sensitivity classification, the lawful basis, transfers to third countries, retention periods and security measures"
+};
+
+f=generategdprart30(conn:i64;filter:$reportfilter):$report{
+  <runreport(
+    filter;
+    dispatchoutcomeclause();
+    "gdpr_art30_summary";
+    "GDPR Article 30 Processing Summary (input to a record of processing, not a compliance assessment)";
+    "processing";
+    "processing";
+    "Provider calls, one row per call";
+    gdprart30note())
+};
+
+
 (* The dispatch was `let result=mut.generatecost(conn;filter)` followed by a chain of ifs
    with an empty final else, so cost_savings worked only by being the initialiser and
    `--template nonsense` quietly produced a cost report under whatever name was asked
@@ -459,6 +555,9 @@ f=generate(conn:i64;filter:$reportfilter):$report!$lokeerr{
   }el{};
   if(str.eq(filter.reporttype;"cost_savings")){
     <$ok(generatecost(conn;filter))
+  }el{};
+  if(str.eq(filter.reporttype;"gdpr_art30_summary")){
+    <$ok(generategdprart30(conn;filter))
   }el{};
   (* GA5.14. Every name knowntemplate admits has its own branch above, so this line is
      unreachable today. It says unknown rather than cost on purpose: the previous spelling

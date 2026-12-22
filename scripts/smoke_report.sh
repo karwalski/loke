@@ -9,7 +9,7 @@
 # decision and one provider call, a kill-switch change is a control change and not a
 # routing decision, a refused request is in the compliance summary, the cost total is the
 # outcome's, each format renders, a window that holds nothing reports nothing, an unknown
-# template and PDF are refused with exit 1, and a raw value planted in memory_drawers (where
+# template and PDF are refused with exit 1, gdpr_art30_summary (G4.4) tallies and disclaims, and a raw value planted in memory_drawers (where
 # loke.db does keep conversation text in the clear) is printed by no report. GA5.32: a refused
 # kill-switch change through the CLI is audited as kill_switch_change_refused and counted by no
 # template, and the JSON and CSV exports of a row holding a quote, a comma, a newline and a
@@ -126,9 +126,16 @@ run pdf generate --period Q1-2026 --format pdf
 check "PDF exits 1 and says it is not built" $([ "$rc" -eq 1 ] && grep -q "PDF output is not built" "$WORK/pdf.txt"; echo $?)
 
 run templates templates
-check "report templates lists the five" $(grep -q "^Report templates: compliance_summary, pii_detection_log, routing_decisions, policy_changes, cost_savings$" "$WORK/templates.txt"; echo $?)
+check "report templates lists the six" $(grep -q "^Report templates: compliance_summary, pii_detection_log, routing_decisions, policy_changes, cost_savings, gdpr_art30_summary$" "$WORK/templates.txt"; echo $?)
 
-for t in compliance_summary pii_detection_log routing_decisions policy_changes cost_savings; do
+# G4.4: the GDPR Article 30 processing summary over the March rows: one provider call, its
+# recipient, purpose and classification tallied, and the report saying what it is not.
+run art30 generate --template gdpr_art30_summary --period 2026-03
+check "gdpr_art30_summary exits 0" $([ "$rc" -eq 0 ]; echo $?)
+check "one provider call, its recipient, purpose and classification tallied" $(grep -q "^Summary: Provider calls, one row per call: 1\. Recipients (provider / model): anthropic / claude-3.5-sonnet (1)\. Purposes (use case): browser-chat (1)\. Sensitivity classifications: CONFIDENTIAL (1)\." "$WORK/art30.txt"; echo $?)
+check "and it says it is not a compliance assessment, and claims no compliance" $(grep -q "not a compliance assessment" "$WORK/art30.txt" && grep -q "does not make any processing compliant" "$WORK/art30.txt" && ! grep -qiE "makes you compliant|ensures compliance|gdpr compliant" "$WORK/art30.txt"; echo $?)
+
+for t in compliance_summary pii_detection_log routing_decisions policy_changes cost_savings gdpr_art30_summary; do
   for f in text csv json; do
     run "pii-$t-$f" generate --template "$t" --period Q1-2026 --format "$f"
   done
@@ -136,7 +143,7 @@ done
 check "the value planted in memory_drawers is printed by no template in any format" $(! cat "$WORK"/*.txt | grep -q "jane.planted"; echo $?)
 
 if [ "$FAILS" -ne 0 ]; then
-  for f in empty routing compliance ksbad policy compliance2026 cost trickyjson trickycsv later regulatory pdf templates; do echo "--- $f ---"; cat "$WORK/$f.txt" 2>/dev/null; done
+  for f in empty routing compliance ksbad policy compliance2026 cost trickyjson trickycsv later regulatory pdf templates art30; do echo "--- $f ---"; cat "$WORK/$f.txt" 2>/dev/null; done
   echo "smoke_report: $FAILS check(s) FAILED"
   exit 1
 fi
