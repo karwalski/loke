@@ -83,16 +83,24 @@ f=mergesetting(existing:str;key:str;value:str):str{
    be read. A read error is not taken for an empty file, because the write that follows
    would then replace settings this process merely failed to read. *)
 f=currentsettings():str{
-  if(!file.exists(settingspath())){ <"{}" }el{};
-  <mt file.read(settingspath()) {$ok:v v; $err:e ""}
+  <currentsettingsat(settingspath())
+};
+
+f=currentsettingsat(path:str):str{
+  if(!file.exists(path)){ <"{}" }el{};
+  <mt file.read(path) {$ok:v v; $err:e ""}
 };
 
 (* Remove an API key field from the JSON settings file, keeping every other entry. A file
    that cannot be read, or is not a JSON object, is left as it is. *)
 f=removekeyfromjson(field:str):bool{
-  let entries=withoutkey(currentsettings();field);
+  <removekeyfromjsonat(settingspath();field)
+};
+
+f=removekeyfromjsonat(path:str;field:str):bool{
+  let entries=withoutkey(currentsettingsat(path);field);
   if(str.len(entries)==0){ <false }el{};
-  <mt file.write(settingspath();str.concat(entries;"}")) {$ok:v true; $err:e false}
+  <mt file.write(path;str.concat(entries;"}")) {$ok:v true; $err:e false}
 };
 
 (* LS1.4a. Whether `key` looks like a credential. Only the two provider keys have a home,
@@ -108,14 +116,60 @@ f=issecretkey(key:str):bool{
    worth asserting: a settings endpoint that returned a key in full would be a
    disclosure, and there was no test for it because the test could not compile. *)
 f=keyfordisplay(service:str;jsonfield:str):str{
+  <maskordefault(apikeyat(settingspath();service;jsonfield))
+};
+
+(* The value of `field` in a settings file's text, "" when it is absent or the text is not
+   JSON. json.str answers a NULL string, not "", for an absent field; normalised here so
+   that no caller holds a null key. *)
+f=legacykey(settingstext:str;field:str):str{
+  let fromjson=mt json.str(mt json.dec(settingstext){$ok:okv okv;$jsonerr:errv jx.emptyobj()};field){$ok:okv okv;$err:errv ""};
+  if(str.len(fromjson)>0){ <fromjson }el{ <"" }
+};
+
+(* GA2.1. A provider key, read the one way every reader reads it (the request path through
+   page.api.pipeline, the settings screen through keyfordisplay), and MIGRATED on that read.
+
+   /api/settings has put a newly saved key in the OS keychain since GA2.1 was first built,
+   but nothing moved a key that was already in settings.json: it stayed there in plain text
+   for good, and was read from there. Now the first read that finds a key in the file and
+   none in the keychain moves it:
+     1. the keychain must have answered "notfound" for the key. Any other failure (locked,
+        denied, no keychain) says nothing about whether a key is stored, and a write over a
+        key this process could not read could replace a different one, so nothing moves;
+     2. the key is written with kc.setapikey and READ BACK, and must come back equal;
+     3. only then is the field taken out of the file, every other setting kept.
+   If any step fails the file is left exactly as it was and the key is still answered from
+   it, so a refusing keychain costs the user nothing they had. The next read tries again.
+
+   A key in BOTH places: the keychain's wins, as before. When the file's copy is the same
+   key, it is a plaintext duplicate and is removed. When it is a DIFFERENT key it is left
+   where it is: which one the user meant is not something to guess, and deleting it could
+   lose the one they wanted (recorded as open on GA2.1).
+
+   No value is logged here; core.storage.keychain.setkey logs the account name only. *)
+f=apikeyat(path:str;service:str;field:str):str{
   let fromkeychain=kc.getapikey(service);
+  let kind=kc.lastkind();
+  let legacy=legacykey(currentsettingsat(path);field);
   if(str.len(fromkeychain)>0){
-    <maskordefault(fromkeychain)
-  }el{
-    (* Migration path: keys used to live in settings.json. *)
-    let content=mt file.read(settingspath()) {$ok:v v; $err:e "{}"};
-    <maskordefault(mt json.str(mt json.dec(content){$ok:okv okv;$jsonerr:errv jx.emptyobj()};jsonfield){$ok:okv okv;$err:errv ""})
-  }
+    if(str.len(legacy)>0 && str.eq(legacy;fromkeychain)){ removekeyfromjsonat(path;field); }el{};
+    <fromkeychain
+  }el{};
+  if(str.len(legacy)==0){ <"" }el{};
+  if(str.eq(kind;"notfound")){
+    finishmigration(path;field;legacy;kc.setapikey(service;legacy);kc.getapikey(service));
+  }el{};
+  <legacy
+};
+
+(* The last step of a migration, with the keychain's answers passed in so that a refusal
+   can be tested without a keychain that refuses: the field leaves the file only when the
+   write succeeded AND the key read back is the key written. True when it left. *)
+f=finishmigration(path:str;field:str;value:str;stored:bool;readback:str):bool{
+  if(!stored){ <false }el{};
+  if(str.len(readback)==0 || !str.eq(readback;value)){ <false }el{};
+  <removekeyfromjsonat(path;field)
 };
 
 f=maskordefault(key:str):str{

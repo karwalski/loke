@@ -1,0 +1,134 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=tests.unit.browser.testkeymigration;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=std:std;
+i=kc:core.storage.keychain;
+i=kcs:std.keychain;
+i=set:page.api.settings;
+i=h:page.api.pipeline;
+
+(* GA2.1 — a provider key still in settings.json is moved to the OS keychain on the first
+   read, and only once the keychain holds it.
+
+   Every keychain call goes to a throwaway keychain FILE under this test's own (throwaway)
+   HOME, selected with std.keychain.use before any keychain call (X8.7), never the user's
+   login keychain. Every settings file is under that HOME too. Provider names are unique to
+   this test except in the last block, which drives page.api.pipeline.anthropickey and
+   page.api.settings.keyfordisplay, the two production readers, under the throwaway
+   keychain and the throwaway HOME's own settings.json.
+
+   A keychain that REFUSES cannot be made on demand (std.keychain has no lock), so the
+   refusal cases drive finishmigration, the step apikeyat ends with, with the keychain's
+   answers passed in: a failed write, and a read-back that differs or is empty. *)
+
+f=makekeychain(tag:str):str{
+  let hex:str=str.randhex(8);
+  let p="\(std.homedir())/loke-test-\(tag)-\(hex).keychain-db";
+  if(kcs.create(p;"loke-throwaway")){
+    <p
+  }el{};
+  <""
+};
+
+f=readfile(p:str):str{
+  <mt file.read(p) { $ok:v v; $err:e "" }
+};
+
+f=writefile(p:str;text:str):bool{
+  <mt file.write(p;text) { $ok:v true; $err:e false }
+};
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+
+  let kcpath=makekeychain("keymigration");
+  if(str.len(kcpath)==0){
+    t.assert(false;"a throwaway keychain could be created; nothing else runs without one");
+    <1
+  }el{};
+  if(kcs.use(kcpath)){}el{
+    t.assert(false;"the throwaway keychain could be selected; nothing else runs without it");
+    kcs.destroy(kcpath);
+    <1
+  };
+
+  let dir=str.concat(std.homedir();"/keymigration");
+  file.mkdir(dir);
+  let path=str.concat(dir;"/settings.json");
+
+  (* ── 1. A key in the file and none in the keychain is migrated ─────────────── *)
+  writefile(path;"{\"port\":11430,\"unitmig_a_api_key\":\"sk-unitmig-legacyvalue-a\",\"ollama_url\":\"http://127.0.0.1:11434\"}");
+  if(t.assert(str.len(kc.getapikey("unitmig_a"))==0;"before: the keychain holds no key for the provider (a miss is a NULL string, so its length is read)")){pass=pass+1}el{fail=fail+1};
+  let got=set.apikeyat(path;"unitmig_a";"unitmig_a_api_key");
+  if(t.asserteq(got;"sk-unitmig-legacyvalue-a";"the first read answers the key that was in settings.json")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(kc.getapikey("unitmig_a");"sk-unitmig-legacyvalue-a";"GA2.1: AND THE KEY IS NOW IN THE OS KEYCHAIN")){pass=pass+1}el{fail=fail+1};
+  let after=readfile(path);
+  if(t.assert(!str.contains(after;"legacyvalue");"GA2.1: AND IT IS NO LONGER IN settings.json IN PLAIN TEXT")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!str.contains(after;"unitmig_a_api_key");"nor is its field")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(after;"\"port\":11430") && str.contains(after;"\"ollama_url\":\"http://127.0.0.1:11434\"");"every other setting survives, a number still a number")){pass=pass+1}el{fail=fail+1};
+
+  (* ── 2. A second read is idempotent ─────────────────────────────────────────── *)
+  if(t.asserteq(set.apikeyat(path;"unitmig_a";"unitmig_a_api_key");"sk-unitmig-legacyvalue-a";"a second read answers the same key, from the keychain")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(readfile(path);after;"and leaves the file exactly as the first read left it")){pass=pass+1}el{fail=fail+1};
+
+  (* ── 3. A refusing keychain leaves the file untouched ──────────────────────── *)
+  let keep="{\"unitmig_b_api_key\":\"sk-unitmig-legacyvalue-b\",\"port\":1}";
+  writefile(path;keep);
+  if(t.assert(!set.finishmigration(path;"unitmig_b_api_key";"sk-unitmig-legacyvalue-b";false;"");"a keychain write that failed does not complete the migration")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(readfile(path);keep;"GA2.1: AND THE FILE STILL HOLDS THE KEY, so a refusing keychain loses nothing")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!set.finishmigration(path;"unitmig_b_api_key";"sk-unitmig-legacyvalue-b";true;"sk-something-else");"a read-back that differs from the key written does not complete it")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(readfile(path);keep;"and the file is untouched")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!set.finishmigration(path;"unitmig_b_api_key";"sk-unitmig-legacyvalue-b";true;"");"an empty read-back (the keychain answered nothing) does not complete it")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(readfile(path);keep;"and the file is untouched")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(set.finishmigration(path;"unitmig_b_api_key";"sk-unitmig-legacyvalue-b";true;"sk-unitmig-legacyvalue-b");"a stored key read back equal completes it")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(readfile(path);"{\"port\":1}";"and only then does the field leave the file")){pass=pass+1}el{fail=fail+1};
+
+  (* ── 4. A key in both places ──────────────────────────────────────────────────
+     The same key twice: the file's plaintext copy is a duplicate and goes. A DIFFERENT key
+     in the file is left: which one the user meant is not guessed (open on GA2.1). *)
+  kc.setapikey("unitmig_c";"sk-unitmig-keychainvalue-c");
+  writefile(path;"{\"unitmig_c_api_key\":\"sk-unitmig-keychainvalue-c\",\"port\":2}");
+  if(t.asserteq(set.apikeyat(path;"unitmig_c";"unitmig_c_api_key");"sk-unitmig-keychainvalue-c";"with the same key in both, the keychain's is answered")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(readfile(path);"{\"port\":2}";"and the plaintext duplicate leaves the file")){pass=pass+1}el{fail=fail+1};
+  let differ="{\"unitmig_c_api_key\":\"sk-unitmig-othervalue-c\",\"port\":3}";
+  writefile(path;differ);
+  if(t.asserteq(set.apikeyat(path;"unitmig_c";"unitmig_c_api_key");"sk-unitmig-keychainvalue-c";"with a different key in the file, the keychain's still wins")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(readfile(path);differ;"and the file's different key is left where it is")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(kc.getapikey("unitmig_c");"sk-unitmig-keychainvalue-c";"and the keychain's key is not overwritten by it")){pass=pass+1}el{fail=fail+1};
+
+  (* ── 5. No key anywhere ─────────────────────────────────────────────────────── *)
+  let nofile=str.concat(dir;"/absent.json");
+  if(t.asserteq(set.apikeyat(nofile;"unitmig_d";"unitmig_d_api_key");"";"no key in either place is empty, so the route is refused")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!file.exists(nofile);"and no settings file is created by reading")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.len(kc.getapikey("unitmig_d"))==0;"and nothing is written to the keychain")){pass=pass+1}el{fail=fail+1};
+
+  (* ── 6. The production readers, under the throwaway HOME's own settings.json ────
+     page.api.pipeline.anthropickey is what a cloud route sends with; keyfordisplay is what
+     the settings screen shows. The first read through either migrates. *)
+  file.mkdir(str.concat(std.homedir();"/.loke"));
+  let realpath=set.settingspath();
+  writefile(realpath;"{\"anthropic_api_key\":\"sk-ant-unitmig-notarealkey-0001\",\"openai_api_key\":\"sk-unitmig-notarealkey-0002\",\"port\":11430}");
+  if(t.asserteq(h.anthropickey();"sk-ant-unitmig-notarealkey-0001";"the request path's read answers the settings.json key")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(kc.getapikey("anthropic");"sk-ant-unitmig-notarealkey-0001";"GA2.1: and the request path's read moved it to the keychain")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!str.contains(readfile(realpath);"notarealkey-0001");"and out of settings.json")){pass=pass+1}el{fail=fail+1};
+  let shown=set.keyfordisplay("openai";"openai_api_key");
+  if(t.assert(str.contains(shown;"****") && !str.contains(shown;"notarealkey");"the settings screen shows the openai key masked")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(kc.getapikey("openai");"sk-unitmig-notarealkey-0002";"GA2.1: and the settings screen's read moved it to the keychain")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(readfile(realpath);"{\"port\":11430}";"settings.json now holds no key, and the port survives")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(h.openaikey();"sk-unitmig-notarealkey-0002";"and the request path finds the moved key in the keychain")){pass=pass+1}el{fail=fail+1};
+
+  kc.deletekey("api_key.unitmig_a");
+  kc.deletekey("api_key.unitmig_b");
+  kc.deletekey("api_key.unitmig_c");
+  kc.deletekey("api_key.anthropic");
+  kc.deletekey("api_key.openai");
+  if(t.assert(kcs.destroy(kcpath);"the throwaway keychain is destroyed at the end")){pass=pass+1}el{fail=fail+1};
+
+  <fail
+};
