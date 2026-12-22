@@ -10,7 +10,8 @@ module implements the three the story names as baselines, and no more:
     B2  minified JSON — tests how much of any saving is just whitespace
     B3  YAML — tests whether a less verbose markup gets there on its own
 
-**TOON itself is deliberately absent.** The methodology says the TOON serialiser
+**TOON itself is deliberately absent from THIS module** (VM1.7 later counts it from
+encodings toke produces; see lib/encoded.py). The methodology says the TOON serialiser
 is the one "specified in the toon-format/toon repository", and no faithful
 implementation is available to this harness: there is no Python or JavaScript TOON
 package installed, and loke's own encoder is
@@ -51,18 +52,18 @@ FORMAT_LABELS = {
 # of the record rather than a silence.
 UNIMPLEMENTED = {
     "f4_toon": (
-        "No faithful TOON encoder is available here. The methodology specifies the "
-        "toon-format/toon implementation; no Python or JS package is installed, and "
-        "loke's own encoder is toke (packages/core/src/optimiser/toon.tk) and needs "
-        "the compiler. An encoder written from the description would measure a "
-        "format of this harness's invention under TOON's name."
+        "Not serialised in Python, deliberately. An encoder written from the description "
+        "would measure a format of this harness's invention under TOON's name. TOON is "
+        "counted instead from encodings toke produces (loke's codec and std.toon at the "
+        "pin) via encode.sh and run.py --encoded; see lib/encoded.py. Neither is the "
+        "toon-format/toon reference implementation the methodology names."
     ),
     "f5_llmlingua": (
         "Requires the LLMLingua-2 sidecar and its XLM-RoBERTa weights, which this "
         "repository does not bundle (claims.md C2)."
     ),
     "f6_toon_llmlingua": "Composition of two formats neither of which is available.",
-    "f7_toke": "Needs the toke compiler; the build is red pending ooke 3.0.0.",
+    "f7_toke": "Not built: the methodology's F7 ('the toke compressed language format') is not implemented by this harness, and the methodology allows it to be omitted as planned work.",
 }
 
 

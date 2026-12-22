@@ -27,11 +27,18 @@ Usage
     python3 benchmarks/toon/run.py            # measure and print
     python3 benchmarks/toon/run.py --record   # also write to benchmarks/results/
     python3 benchmarks/toon/run.py --self-test
+    benchmarks/toon/encode.sh DIR && python3 benchmarks/toon/run.py --encoded DIR
+
+The F4 rows (TOON) are counted only with --encoded: their text comes from loke's
+codec and std.toon built at the toolchain pin (see lib/encoded.py), never from an
+encoder written here.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import pathlib
 import sys
 
@@ -40,7 +47,7 @@ REPO = HERE.parent.parent
 sys.path.insert(0, str(REPO))
 
 from benchmarks.lib import result as result_sink  # noqa: E402
-from benchmarks.toon.lib import datasets, serialisers, tokenisers  # noqa: E402
+from benchmarks.toon.lib import datasets, encoded, serialisers, tokenisers  # noqa: E402
 
 WORKLOAD = "toon-baselines-v1"
 
@@ -51,9 +58,36 @@ CAVEAT = (
     "matches minified JSON has achieved whitespace removal, not compression."
 )
 
+REGRESSION = "PINNED ENCODING REGRESSED: "
 
-def collect() -> tuple[dict, list[str], dict]:
-    """Measure every (payload, format, tokeniser). Returns rows, problems, digests."""
+F4_CAVEAT = (
+    " The TOON text is loke's codec or std.toon at the toke pin, not the "
+    "toon-format/toon reference implementation; a shape the encoder refuses has no "
+    "figure, and the encoding was round-trip checked and SHA-256 pinned before counting.")
+
+
+def write_payloads(outdir: pathlib.Path) -> list[str]:
+    """Write each payload as minified JSON for encode.sh's driver. Returns the names."""
+    outdir.mkdir(parents=True, exist_ok=True)
+    names = []
+    for spec in datasets.SPECS:
+        try:
+            payload = datasets.build(spec)
+        except (FileNotFoundError, datasets.LicenceError) as e:
+            print(f"{spec.name}: {e}", file=sys.stderr)
+            continue
+        (outdir / f"{spec.name}.json").write_text(
+            serialisers.b2_json_min(payload), encoding="utf-8")
+        names.append(spec.name)
+    return names
+
+
+def collect(encdir=None) -> tuple[dict, list[str], dict]:
+    """Measure every (payload, format, tokeniser). Returns rows, problems, digests.
+
+    With `encdir`, the F4 encodings encode.sh wrote there are counted too, each only
+    after lib/encoded.py's guards (refusal, round trip, pinned bytes) pass.
+    """
     toks = tokenisers.available()
     problems: list[str] = []
     if not toks:
@@ -65,6 +99,8 @@ def collect() -> tuple[dict, list[str], dict]:
 
     rows: dict = {}
     digests: dict[str, str] = {}
+    pins = encoded.read_pins()
+    newpins: dict[str, str] = {}
 
     for spec in datasets.SPECS:
         try:
@@ -96,6 +132,31 @@ def collect() -> tuple[dict, list[str], dict]:
                     "licence": spec.licence,
                     "provider": tok.provider,
                 }
+
+        if encdir is None:
+            continue
+        for enc in encoded.ENCODERS:
+            o = encoded.load(encdir, enc, spec.name, payload, pins)
+            if not o.usable:
+                pinned = f"{spec.name}.{encoded.STEM[enc]}.toon" in pins
+                # A pinned encoding that no longer passes is a regression in the encoder,
+                # not a gap in coverage, and fails the run.
+                lead = REGRESSION if pinned else ""
+                problems.append(f"{lead}{spec.name}/{enc}: {o.problem}")
+                continue
+            newpins[f"{spec.name}.{encoded.STEM[enc]}.toon"] = o.digest
+            for tok in toks:
+                rows[(spec.name, enc, tok.name)] = {
+                    "tokens": tok.count(o.text),
+                    "chars": len(o.text),
+                    "shape": spec.shape,
+                    "licence": spec.licence,
+                    "provider": tok.provider,
+                }
+
+    if encdir is not None and not pins and newpins:
+        encoded.write_pins(newpins)
+        print(f"wrote {encoded.PINS.relative_to(REPO)} ({len(newpins)} encodings)")
     return rows, problems, digests
 
 
@@ -108,6 +169,10 @@ def report(rows: dict, problems: list[str], digests: dict, record: bool) -> int:
     if not rows:
         print("Nothing measured.")
         return 1
+    regressed = [p for p in problems if p.startswith(REGRESSION)]
+    if regressed and record:
+        print("not recording: a pinned encoding regressed, see PROBLEMS")
+        return 1
 
     tok_names = sorted({k[2] for k in rows})
     payloads = [s.name for s in datasets.SPECS if any(k[0] == s.name for k in rows)]
@@ -116,8 +181,15 @@ def report(rows: dict, problems: list[str], digests: dict, record: bool) -> int:
     print(f"tokenisers: {', '.join(tok_names)}")
     for provider, why in tokenisers.UNAVAILABLE.items():
         print(f"  {provider}: NOT MEASURED — {why.split('.')[0]}.")
+    formats = list(serialisers.FORMATS) + [
+        e for e in encoded.ENCODERS if any(k[1] == e for k in rows)]
     print(f"formats implemented: {', '.join(serialisers.FORMATS)}")
+    for enc in encoded.ENCODERS:
+        state = "counted" if enc in formats else "not counted (pass --encoded)"
+        print(f"  {enc}: {encoded.LABELS[enc]} — {state}")
     for fmt, why in serialisers.UNIMPLEMENTED.items():
+        if fmt == "f4_toon":
+            continue
         print(f"  {fmt}: NOT IMPLEMENTED — {why.split('.')[0]}.")
     print()
 
@@ -125,7 +197,7 @@ def report(rows: dict, problems: list[str], digests: dict, record: bool) -> int:
     for payload in payloads:
         base_key = lambda t: (payload, "b1_json", t)  # noqa: E731
         print(f"{payload}")
-        for fmt in serialisers.FORMATS:
+        for fmt in formats:
             ratios = []
             counts = []
             for t in tok_names:
@@ -143,7 +215,15 @@ def report(rows: dict, problems: list[str], digests: dict, record: bool) -> int:
             per_tok = "  ".join(
                 f"{t}={rows[(payload, fmt, t)]['tokens']}"
                 for t in tok_names if (payload, fmt, t) in rows)
-            print(f"  {fmt:<14} ratio {gm_ratio:5.3f}  tokens(gm) {gm_tokens:9.1f}   {per_tok}")
+            vs_min = ""
+            if fmt in encoded.ENCODERS:
+                mins = [tokenisers.compression_ratio(rows[(payload, "b2_json_min", t)]["tokens"],
+                                                     rows[(payload, fmt, t)]["tokens"])
+                        for t in tok_names
+                        if (payload, fmt, t) in rows and (payload, "b2_json_min", t) in rows]
+                if mins:
+                    vs_min = f"  vs b2_json_min {tokenisers.geometric_mean(mins):5.3f}"
+            print(f"  {fmt:<14} ratio {gm_ratio:5.3f}  tokens(gm) {gm_tokens:9.1f}   {per_tok}{vs_min}")
 
             if record and fmt != "b1_json":
                 m = result_sink.Measurement(
@@ -156,8 +236,27 @@ def report(rows: dict, problems: list[str], digests: dict, record: bool) -> int:
                     tokenizer="geometric-mean:" + ",".join(tok_names),
                     notes=(f"tokens(b1_json)/tokens({fmt}), geometric mean over "
                            f"{len(ratios)} tokenisers. Payload sha256 "
-                           f"{digests.get(payload, '?')[:16]}."),
-                    caveat=CAVEAT,
+                           f"{digests.get(payload, '?')[:16]}."
+                           + (f" Encoder: {encoded.LABELS[fmt]}." if fmt in encoded.ENCODERS else "")),
+                    caveat=CAVEAT + (F4_CAVEAT if fmt in encoded.ENCODERS else ""),
+                )
+                result_sink.validate(m)
+                result_sink.write(m)
+                written += 1
+            if record and vs_min:
+                # The comparison that matters (CAVEAT): against minified JSON, not indented.
+                m = result_sink.Measurement(
+                    metric="input_token_ratio_vs_minified_json",
+                    value=round(tokenisers.geometric_mean(mins), 4),
+                    units="ratio",
+                    workload=f"{WORKLOAD}/{payload}",
+                    n=len(mins),
+                    arm=fmt,
+                    tokenizer="geometric-mean:" + ",".join(tok_names),
+                    notes=(f"tokens(b2_json_min)/tokens({fmt}), geometric mean over {len(mins)} "
+                           f"tokenisers. Payload sha256 {digests.get(payload, '?')[:16]}. "
+                           f"Encoder: {encoded.LABELS[fmt]}."),
+                    caveat=CAVEAT + F4_CAVEAT,
                 )
                 result_sink.validate(m)
                 result_sink.write(m)
@@ -174,6 +273,9 @@ def report(rows: dict, problems: list[str], digests: dict, record: bool) -> int:
         datasets.write_checksums(digests)
         print(f"wrote {datasets.CHECKSUMS.relative_to(REPO)} ({len(digests)} payloads)")
 
+    if regressed:
+        print(f"{len(regressed)} pinned encoding(s) regressed — see PROBLEMS")
+        return 1
     if record:
         print(f"recorded {written} measurement(s) through benchmarks/lib/result.py")
     else:
@@ -257,6 +359,41 @@ def self_test() -> int:
     except KeyError:
         pass
 
+    # 8. The F4 guards: an encoding made by toke is counted only if it was not a
+    #    refusal, round-trips through its own decoder, and matches its pinned bytes.
+    #    Run on hand-made files, so they need no compiler and hold in every gate.
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=os.environ.get("BUILDDIR") or None) as td:
+        d = pathlib.Path(td)
+        good = [{"a": 1, "b": "x"}, {"a": 2, "b": "y"}]
+        (d / "p.loke.toon").write_text("[2]{a,b}:\n  1,x\n  2,y")
+        (d / "p.loke.back.json").write_text(json.dumps(good))
+        ok = encoded.load(d, "f4_toon_loke", "p", good, {})
+        check(ok.usable, "a round-tripping encoding was not counted")
+        pins = {"p.loke.toon": ok.digest or ""}
+        check(encoded.load(d, "f4_toon_loke", "p", good, pins).usable,
+              "an encoding matching its pin was refused")
+        moved = encoded.load(d, "f4_toon_loke", "p", good, {"p.loke.toon": "0" * 64})
+        check(not moved.usable and "changed" in (moved.problem or ""),
+              "an encoding whose bytes moved from the pin was counted")
+        lossy = encoded.load(d, "f4_toon_loke", "p", [{"a": 1, "b": "x"}], {})
+        check(not lossy.usable and "round-trip" in (lossy.problem or ""),
+              "an encoding that decodes to different data was counted")
+        (d / "q.std.toon").write_text("")
+        (d / "q.std.why").write_text("a nested object")
+        refused = encoded.load(d, "f4_toon_std", "q", good, {})
+        check(not refused.usable and "nested object" in (refused.problem or ""),
+              "a refusal was counted, or lost its reason")
+        check(not encoded.load(d, "f4_toon_std", "absent", good, {}).usable,
+              "a missing encoding was counted")
+        (d / "r.loke.toon").write_text("x: 1")
+        (d / "r.loke.back.json").write_text("not json")
+        check(not encoded.load(d, "f4_toon_loke", "r", {"x": 1}, {}).usable,
+              "an encoding whose decoder gave back no JSON was counted")
+    check(all("not the reference implementation" in encoded.LABELS[e]
+              for e in encoded.ENCODERS),
+          "an F4 row must say it is not the toon-format/toon reference implementation")
+
     # 7. The caveat must say what the number cannot tell you.
     check("accuracy" in CAVEAT.lower(), "the caveat must mention accuracy")
     check("b2_json_min" in CAVEAT, "the caveat must point at the whitespace control")
@@ -267,10 +404,10 @@ def self_test() -> int:
             print("  - " + f, file=sys.stderr)
         return 1
     if toks:
-        print(f"self-test passed: 7 guard groups, tokenisers "
+        print(f"self-test passed: 8 guard groups, tokenisers "
               f"{', '.join(t.name for t in toks)}")
     else:
-        print("self-test passed: 6 guard groups (token guards skipped, no tokeniser)")
+        print("self-test passed: 7 guard groups (token guards skipped, no tokeniser)")
     return 0
 
 
@@ -279,12 +416,19 @@ def main() -> int:
     ap.add_argument("--record", action="store_true",
                     help="write measurements through benchmarks/lib/result.py")
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--write-payloads", metavar="DIR",
+                    help="write each payload as minified JSON for encode.sh, print the names")
+    ap.add_argument("--encoded", metavar="DIR",
+                    help="also count the F4 TOON encodings encode.sh wrote to DIR")
     args = ap.parse_args()
 
     if args.self_test:
         return self_test()
+    if args.write_payloads:
+        print(" ".join(write_payloads(pathlib.Path(args.write_payloads))))
+        return 0
 
-    rows, problems, digests = collect()
+    rows, problems, digests = collect(pathlib.Path(args.encoded) if args.encoded else None)
     return report(rows, problems, digests, args.record)
 
 
