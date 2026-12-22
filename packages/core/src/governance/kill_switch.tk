@@ -9,6 +9,8 @@ i=db:std.db;
 i=str:std.str;
 i=log:shared.log;
 i=t:shared.types;
+i=op:core.privacy.orgpolicy;
+i=kss:core.governance.killswitchscopes;
 
 t=$killswitchstate{
   engaged:bool;
@@ -93,7 +95,7 @@ f=isengaged(store:i64):bool{
    read blocks, in blockedscope (G1.6, 2026-10-01); before, both defaulted to "not
    engaged" on a read error. *)
 f=providers():@str{
-  <@("anthropic";"openai";"google";"mistral";"openrouter";"ollama";"local")
+  <kss.providers()
 };
 
 f=providerkey(provider:str):str{
@@ -147,7 +149,7 @@ f=releaseprovider(store:i64;provider:str):bool{
    set.getboolor cannot do: it returns its default on an error, and the default for "is
    this switched off" is false. A flag with no row is not engaged. *)
 f=usecases():@str{
-  <@("browser-chat";"cli-ask";"cli-proxy";"no-custody")
+  <kss.usecases()
 };
 
 f=usecasekey(usecase:str):str{
@@ -192,12 +194,109 @@ f=flagfailclosed(key:str):bool{
   }
 };
 
-(* G1.6. The global switch read for a request path: engaged, or not readable. isengaged
-   answers "not engaged" when the settings table cannot be read (set.getboolor's default),
-   which is right for a status display and wrong for a gate. *)
+(* ── G1.6, 2026-12-23: the organisation's kill switch, delivered in a policy file ──────
+   core.privacy.orgpolicy's loke.policy.json (~/.loke, deployed for example by MDM) may carry
+   a `kill_switch` object: "global", "providers", "use_cases". It is read here on every check,
+   beside the settings flags and never written into them, so a local `loke kill-switch off`
+   (release, releaseprovider, releaseusecase) does not release it: only changing or removing
+   the file does. Fail closed: a policy file that cannot be applied refuses every send and
+   agent run (its switch is unknown), as the privacy pipeline refuses every run while it
+   stands; see globalblocked for the one read that leaves it to the pipeline.
+   A policy with enforced: false switches nothing off. There is no agent scope in the policy.
+
+   Nothing is fetched: remote policy delivery is a product decision not yet taken
+   (core.policy.loader). The file sits in the user's own loke directory, so, like the rest of
+   the organisation policy, it is not tamper-proof against the user.
+
+   Audited as policy-sourced engagements. Each check compares the policy's entries with the
+   ones last seen (a settings row), and each entry that appeared writes kill_switch_engaged,
+   each that went kill_switch_released, with the scope "policy_<scope>" in correlation_id
+   ("policy_global:all", "policy_provider:openai", "policy_use_case:cli-ask",
+   "policy_global:unreadable"). *)
+f=policyseenkey():str{ <"governance.kill_switch.policy_seen" };
+
+f=listed(items:@str;item:str):bool{
+  let found=mut.false;
+  lp(let i=0;i<items.len;i=i+1){
+    if(str.eq(items.get(i);item)){ found=true }el{}
+  };
+  <found
+};
+
+f=auditpolicyentry(store:i64;eventtype:str;entry:str):bool{
+  let parts=str.split(entry;":");
+  if(parts.len<2){ <false }el{};
+  <auditscoped(store;eventtype;"policy_\(parts.get(0))";parts.get(1))
+};
+
+(* Audit what changed in the policy's entries since the last check, and remember them. *)
+f=syncpolicy(store:i64;entries:@str):bool{
+  let now=str.join(",";entries);
+  let before=set.getstror(store;policyseenkey();"");
+  if(str.eq(now;before)){ <true }el{};
+  let old=mut.@();
+  if(str.len(before)>0){ old=str.split(before;",") }el{};
+  lp(let i=0;i<entries.len;i=i+1){
+    if(!listed(old;entries.get(i))){ auditpolicyentry(store;"kill_switch_engaged";entries.get(i)) }el{}
+  };
+  lp(let j=0;j<old.len;j=j+1){
+    if(!listed(entries;old.get(j))){ auditpolicyentry(store;"kill_switch_released";old.get(j)) }el{}
+  };
+  set.setstr(store;policyseenkey();now;"governance");
+  <true
+};
+
+(* The organisation policy's kill switch entries now (orgpolicy.killswitchentries), audited
+   against the last check when there is a store to audit in. *)
+f=policyentries(store:i64):@str{
+  let entries=op.killswitchentries(op.load(op.policypath()));
+  if(store!=0){ syncpolicy(store;entries) }el{};
+  <entries
+};
+
+(* Which of the policy's switches blocks this request, or "": "policy_unreadable",
+   "policy_global", "policy_provider" or "policy_use_case". *)
+f=policyscope(entries:@str;provider:str;usecase:str):str{
+  if(listed(entries;"global:unreadable")){ <"policy_unreadable" }el{};
+  if(listed(entries;"global:all")){ <"policy_global" }el{};
+  if(listed(entries;"provider:\(provider)")){ <"policy_provider" }el{};
+  if(listed(entries;"use_case:\(usecase)")){ <"policy_use_case" }el{};
+  <""
+};
+
+f=policyglobal(entries:@str):bool{
+  <listed(entries;"global:all") || listed(entries;"global:unreadable")
+};
+
+(* Whether the policy still switches off what a local release of scope ("global",
+   "provider", "use_case", "agent") and target has just released: for `loke kill-switch off`
+   to say that the release does not lift it. *)
+f=policyholds(scope:str;target:str):bool{
+  let entries=op.killswitchentries(op.load(op.policypath()));
+  if(policyglobal(entries)){ <true }el{};
+  <listed(entries;"\(scope):\(target)")
+};
+
+(* The local global flag read for a gate: engaged, or not readable. *)
+f=localglobalblocked(store:i64):bool{
+  <isengaged(store) || flagfailclosed(settingkey())
+};
+
+(* G1.6. The global switch read for a request path: engaged, or not readable, locally, or
+   engaged by the organisation policy. isengaged answers "not engaged" when the settings
+   table cannot be read (set.getboolor's default), which is right for a status display and
+   wrong for a gate.
+
+   A policy file that cannot be applied is NOT read as engaged here, only in blockedscope
+   (every send) and isagentblocked. This is the guard page.api.pipeline asks ahead of the
+   scan, and on that path the privacy pipeline already refuses every run under such a file
+   with its fault named (F3b.8: 503, "organisation policy loke.policy.json cannot be
+   applied: ..."); answering the guard's bare 403 first would hide the fault. Nothing is
+   sent either way: the run is refused, and every hop asks blockedscope. *)
 f=globalblocked(store:i64):bool{
   if(store==0){ <true }el{};
-  <isengaged(store) || flagfailclosed(settingkey())
+  if(listed(policyentries(store);"global:all")){ <true }el{};
+  <localglobalblocked(store)
 };
 
 (* One audit_log row per change of a scoped switch and per refusal it causes where the
@@ -207,8 +306,8 @@ f=globalblocked(store:i64):bool{
    engaged switch that could not be audited still blocks. *)
 f=auditscoped(store:i64;eventtype:str;scope:str;target:str):bool{
   if(store==0){ <false }el{};
-  let ucol=mut.""; if(str.eq(scope;"use_case")){ ucol=target }el{};
-  let pcol=mut.""; if(str.eq(scope;"provider")){ pcol=target }el{};
+  let ucol=mut.""; if(str.eq(scope;"use_case") || str.eq(scope;"policy_use_case")){ ucol=target }el{};
+  let pcol=mut.""; if(str.eq(scope;"provider") || str.eq(scope;"policy_provider")){ pcol=target }el{};
   let ok=au.insertevent(store;$auditevent{eventtype:eventtype;usecase:ucol;modelid:"";provider:pcol;sensitivity:"";risktier:"";tokensin:0 as u32;tokensout:0 as u32;costusd:0.0;durationms:0 as u32;correlationid:"\(scope):\(target)"});
   if(ok){}el{
     log.error("kill switch: the audit row for \(eventtype) \(scope):\(target) could not be written";"kill-switch";"system")
@@ -302,6 +401,7 @@ f=releaseagent(store:i64;agentid:str):bool{
 
 f=isusecaseblocked(store:i64;usecase:str):bool{
   if(store==0){ <true }el{};
+  if(listed(policyentries(store);"use_case:\(usecase)")){ <true }el{};
   <flagfailclosed(usecasekey(usecase))
 };
 
@@ -309,12 +409,13 @@ f=isusecaseblocked(store:i64;usecase:str):bool{
    agent id cannot have been switched off or released, and is refused with the rest. *)
 f=isagentblocked(store:i64;agentid:str):bool{
   if(store==0 || !agentidvalid(agentid)){ <true }el{};
-  if(isengaged(store)){ <true }el{};
+  if(isengaged(store) || policyglobal(policyentries(store))){ <true }el{};
   <flagfailclosed(agentkey(agentid))
 };
 
 (* Which switch blocks this request, or "" when none does: "store" (no store, fail
-   closed), "global", "provider" or "use_case", in that order.
+   closed), one of the organisation policy's (policyscope, G1.6 2026-12-23), "global",
+   "provider" or "use_case", in that order.
 
    G1.6, 2026-10-01. The global and provider flags are read fail closed here, as the scoped
    ones always were. isengaged and the provider read went through set.getboolor, whose
@@ -323,7 +424,9 @@ f=isagentblocked(store:i64;agentid:str):bool{
    dispatch) read the switch as off. isengaged is still asked first, for its auto-release. *)
 f=blockedscope(store:i64;provider:str;usecase:str):str{
   if(store==0){ <"store" }el{};
-  if(globalblocked(store)){ <"global" }el{};
+  let fromorg=policyscope(policyentries(store);provider;usecase);
+  if(str.len(fromorg)>0){ <fromorg }el{};
+  if(localglobalblocked(store)){ <"global" }el{};
   if(flagfailclosed(providerkey(provider))){ <"provider" }el{};
   if(isusecaseblocked(store;usecase)){ <"use_case" }el{};
   <""
@@ -369,7 +472,7 @@ f=blockedagents(store:i64):@str{
 
 (* Every active entry: "global" when the global switch is engaged, then each blocked
    provider by name, then "use_case:<id>" per blocked use case and "agent:<id>" per
-   blocked agent. *)
+   blocked agent. The organisation policy's are policyactive's. *)
 f=listactive(store:i64):@str{
   let out=mut.@();
   if(isengaged(store)){ out=out.push("global") }el{};
@@ -390,6 +493,14 @@ f=listactive(store:i64):@str{
   <out
 };
 
+f=policyitem(entry:str):str{ <"policy:\(entry)" };
+
+(* G1.6. The organisation policy's switches, as "policy:<scope>:<target>", for
+   `loke kill-switch status` beside listactive. *)
+f=policyactive(store:i64):@str{
+  <policyentries(store).map(&policyitem)
+};
+
 f=fallbackmessage(provider:str):str{
   <"\(provider) is switched off by the kill switch, so this request was not sent. A local model can still answer, or an administrator can release the switch."
 };
@@ -397,6 +508,19 @@ f=fallbackmessage(provider:str):str{
 (* The message a refused request is given, naming the switch that refused it. *)
 f=refusalmessage(store:i64;provider:str;usecase:str):str{
   let scope=blockedscope(store;provider;usecase);
+  let pol=op.filename();
+  if(str.eq(scope;"policy_unreadable")){
+    <"The organisation policy \(pol) cannot be applied, so the kill switch it may carry cannot be read and this request was not sent. The policy file must be corrected or removed."
+  }el{};
+  if(str.eq(scope;"policy_global")){
+    <"The organisation policy \(pol) switches off all AI traffic, so this request was not sent. A local loke kill-switch off does not release it."
+  }el{};
+  if(str.eq(scope;"policy_provider")){
+    <"The organisation policy \(pol) switches off \(provider), so this request was not sent. A local loke kill-switch off does not release it."
+  }el{};
+  if(str.eq(scope;"policy_use_case")){
+    <"The organisation policy \(pol) switches off the \(usecase) use case, so this request was not sent to any model. A local loke kill-switch off does not release it."
+  }el{};
   if(str.eq(scope;"use_case")){
     <"The \(usecase) use case is switched off by the kill switch, so this request was not sent to any model. An administrator can release it with: loke kill-switch off --use-case \(usecase)"
   }el{};

@@ -608,6 +608,32 @@ else
   HOME="$WORK/lk/home" "$CLI_BIN" kill-switch off --use-case browser-chat >/dev/null 2>&1
   pipe_post "hello there, please write to $EMAIL" ""
   judge "released, the same request is answered again" 200 '"ok":true'
+  # G1.6 (2026-12-23): the organisation's kill switch, in loke.policy.json (read per check).
+  # It refuses with nothing sent, a local `loke kill-switch off` does not lift it (and says
+  # so), its engagement is audited as policy-sourced, and removing the file releases it.
+  KSPOLICY="$WORK/lk/home/.loke/loke.policy.json"
+  if [ -e "$KSPOLICY" ]; then echo "  FAIL a loke.policy.json already exists in the throwaway HOME; the G1.6 check would not own it" >&2; fail=1
+  else
+    printf '{"kill_switch":{"use_cases":["browser-chat"]}}\n' > "$KSPOLICY"
+    : > "$SEEN"; : > "$SEEN.ner"
+    pipe_post "hello there, please write to $EMAIL" ""
+    judge "G1.6: with the organisation policy switching off browser-chat, the request is refused, naming the policy" 403 'The organisation policy loke.policy.json switches off the browser-chat use case'
+    if [ -s "$SEEN" ] || grep -qs . "$SEEN.ner"; then echo "  FAIL G1.6: a request the policy switched off reached a model" >&2; fail=1
+    else echo "  ok   G1.6: and nothing reached the model, not even the NER layer"; fi
+    KSOFF=$(HOME="$WORK/lk/home" "$CLI_BIN" kill-switch off --use-case browser-chat 2>&1)
+    case "$KSOFF" in
+      *"organisation policy still switches this off"*) echo "  ok   G1.6: loke kill-switch off says the policy still holds the switch" ;;
+      *) echo "  FAIL G1.6: loke kill-switch off did not say the policy still holds: $KSOFF" >&2; fail=1 ;;
+    esac
+    pipe_post "hello there, please write to $EMAIL" ""
+    judge "G1.6: after a local release the policy still refuses" 403 'switches off the browser-chat use case'
+    polaud=$(dl "SELECT COUNT() FROM audit_log WHERE event_type='kill_switch_engaged' AND use_case='browser-chat' AND correlation_id='policy_use_case:browser-chat'")
+    if [ "$polaud" = "1" ]; then echo "  ok   G1.6: the policy's switch is audited once, as policy-sourced"
+    else echo "  FAIL G1.6: policy-sourced engaged rows '$polaud', expected 1" >&2; fail=1; fi
+    rm -f "$KSPOLICY"
+    pipe_post "hello there, please write to $EMAIL" ""
+    judge "G1.6: with the policy file removed, the request is answered again" 200 '"ok":true'
+  fi
 fi
 
 # F3b.3: the privacy-filter sidecar as a detection layer of the pipeline. http_recorder.py
