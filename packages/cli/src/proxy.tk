@@ -104,8 +104,11 @@ f=parseopts(args:@str):$proxyconfig{
    Restoration is core.privacy.placeholder.restore over a map built from the entities
    the filter found — this call site and mcpbroker.proxy are the only two in the
    repository, and both were in never-compiled trees. *)
-f=handlerequest(reqbody:str;cfg:$proxyconfig;pipecfg:$pipelineconfig;store:i64):str{
-  <handlerequestwith(reqbody;cfg;pipecfg;store;disp.new(disp.getapikeys();""))
+(* F3.9. The dispatcher is built from config.toml's providers.ollama_url, as `loke ask` builds
+   it. This used to pass "" for the Ollama address, so a request routed to the local model went
+   nowhere whatever the configuration said. *)
+f=handlerequest(reqbody:str;cfg:$proxyconfig;pipecfg:$pipelineconfig;store:i64;ollamaurl:str):str{
+  <handlerequestwith(reqbody;cfg;pipecfg;store;disp.new(disp.getapikeys();ollamaurl))
 };
 
 (* G1.6. The kill switch is asked first, before the request is read or scanned, as the
@@ -278,9 +281,12 @@ f=start(cfg:$proxyconfig;lokecfg:$lokeconfig):i64{
   lp(let lv=0;running;lv=lv){
     let conn=net.accept(listener);
     if(conn>0){
-      let reqbody=net.read(conn);
+      (* F3.9. The request is read as HTTP and answered as HTTP. It was one read(2) handed to
+         json.dec whole, request line and headers included, so every HTTP client was answered
+         "invalid request body", and with no status line. *)
+      let reqbody=readrequest(conn);
       if(str.len(reqbody)>0){
-        net.write(conn;handlerequest(reqbody;cfg;pipecfg;store));
+        net.write(conn;httpreply(handlerequest(httpbody(reqbody);cfg;pipecfg;store;lokecfg.ollamaurl)));
         intercepted=intercepted+1
       }el{};
       net.close(conn)
@@ -300,6 +306,70 @@ f=start(cfg:$proxyconfig;lokecfg:$lokeconfig):i64{
   );
 
   <0
+};
+
+(* F3.9. HTTP framing, as mcpbroker.server frames its own. std.net.read is one read(2) of at most
+   4095 bytes, so a request is read until its blank line and then until Content-Length octets of
+   body have arrived, up to maxrequest; a client that closes early ends the read with what came.
+   A body that does not parse is refused by handlerequestwith, so a cut request sends nothing. *)
+f=maxrequest():i64{
+  <1048576
+};
+
+f=sliced(s:str;from:i64;to:i64):str{
+  <mt str.slice(s;from;to){$ok:v v;$err:e ""}
+};
+
+(* The Content-Length header's value in `head` (the request line and headers), or 0. *)
+f=contentlength(head:str):i64{
+  let lower=str.lower(head);
+  let at=str.indexof(lower;"\r\ncontent-length:");
+  if(at<0){ <0 }el{};
+  let rest=sliced(lower;at+17;str.len(lower) as i64);
+  let eol=str.indexof(rest;"\r\n");
+  let num=mut.rest;
+  if(eol>=0){ num=sliced(rest;0;eol) }el{};
+  <mt str.toint(str.trim(num)){$ok:n n;$err:e 0}
+};
+
+(* Whether more of the request is still to come: no blank line yet, or fewer body octets than
+   Content-Length. A bare JSON body (no request line) is taken as it arrived. *)
+f=wantsmore(raw:str):bool{
+  let n=str.len(raw) as i64;
+  if(n==0 || n>=maxrequest() || str.startswith(raw;"{")){ <false }el{};
+  let at=str.indexof(raw;"\r\n\r\n");
+  if(at<0){ <true }el{};
+  <n-(at+4)<contentlength(sliced(raw;0;at))
+};
+
+f=readrequest(conn:i64):str{
+  let raw=mut."";
+  let more=mut.true;
+  lp(let lv=0;more;lv=lv){
+    let chunk:str=net.read(conn);
+    if(str.len(chunk)>0){
+      raw="\(raw)\(chunk)";
+      more=wantsmore(raw)
+    }el{
+      more=false
+    }
+  };
+  <raw
+};
+
+(* The body of an HTTP request, whatever follows the blank line; bytes with no blank line are
+   returned whole. *)
+f=httpbody(raw:str):str{
+  let at=str.indexof(raw;"\r\n\r\n");
+  if(at<0){ <raw }el{};
+  <sliced(raw;at+4;str.len(raw) as i64)
+};
+
+(* Every answer is 200 with the text handlerequestwith returned: the model's reply restored, or
+   a JSON error object. What a coding tool expects back (the Anthropic Messages shape, status
+   codes, streaming) is not built: F3.9e. *)
+f=httpreply(body:str):str{
+  <"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(str.len(body) as i64)\r\nConnection: close\r\n\r\n\(body)"
 };
 
 f=usage():str{

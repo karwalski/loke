@@ -42,8 +42,9 @@ and system-prompt cells through `loke ask` over the built loke-cli binary, each 
 a throwaway HOME, judged on what its own stand-in received and on the disclosure and audit rows
 it wrote; a refused hop (the kill switch) that writes no disclosure row; `loke audit verify`;
 and no raw identifier anywhere in loke.db. With --cli-fallback-bodies, one request whose first
-hop fails: two disclosure rows, failed and completed. See cli_phase. cli.proxy is not driven:
-`loke proxy` is not a command of the binary (cli.commands has no `proxy`), so it cannot be.
+hop fails: two disclosure rows, failed and completed. See cli_phase. With --proxy-bodies, the
+same matrix through `loke proxy claude-code` over the same binary, one HTTP request per cell to
+one proxy process, judged the same way and on its disclosure rows (F3b.19). See proxy_phase.
 
 Exit status 0 only when every assertion passes. The guardian check was an expected failure
 (XFAIL, F3.9a) until /api/pipeline sent it; it is a required pass now.
@@ -363,7 +364,7 @@ class CliRun:
         return r[0][0] if r else -1
 
 
-def disclosure_checks(T, C, name, before_rowid, sent_bodies, want_states):
+def disclosure_checks(T, C, name, before_rowid, sent_bodies, want_states, usecase="cli-ask", provider_want="ollama"):
     """The disclosure rows written since before_rowid: one per sent body, in order, each with
     the state wanted, bytes_body equal to the octets received, and its two audit rows bound."""
     rows = C.rows("SELECT rowid, correlation_id, state, bytes_body, provider, custody, fallback_reason, fallback_selected_by "
@@ -375,15 +376,15 @@ def disclosure_checks(T, C, name, before_rowid, sent_bodies, want_states):
         T.check(state == want_states[k], "%s: hop %d's disclosure row is %s (got %s)" % (name, k, want_states[k], state))
         T.check(nbody == len(body.encode("utf-8")),
                 "%s: hop %d's bytes_body is the octets the stand-in received (%s vs %d)" % (name, k, nbody, len(body.encode("utf-8"))))
-        T.check(provider == "ollama" and custody == "redacted-data" and fbr == "user_choice" and fbby == "user",
-                "%s: hop %d's row names ollama, redacted-data, user_choice by user (got %s %s %s %s)" % (name, k, provider, custody, fbr, fbby))
+        T.check(provider == provider_want and custody == "redacted-data" and fbr == "user_choice" and fbby == "user",
+                "%s: hop %d's row names %s, redacted-data, user_choice by user (got %s %s %s %s)" % (name, k, provider_want, provider, custody, fbr, fbby))
         outcome = "llm_request" if want_states[k] == "completed" else "llm_request_failed"
         aud = C.rows("SELECT event_type, COALESCE(disclosure_digest,''), use_case FROM audit_log WHERE correlation_id=? ORDER BY created_at, rowid", (cid,))
         kinds = [a[0] for a in aud]
         T.check(kinds.count("llm_dispatch") == 1 and kinds.count(outcome) == 1,
                 "%s: hop %d has its llm_dispatch and %s audit rows (got %s)" % (name, k, outcome, kinds))
-        T.check(all(a[1] for a in aud if a[0] in ("llm_dispatch", outcome)) and all(a[2] == "cli-ask" for a in aud),
-                "%s: hop %d's audit rows bind the disclosure digest, use case cli-ask" % (name, k))
+        T.check(all(a[1] for a in aud if a[0] in ("llm_dispatch", outcome)) and all(a[2] == usecase for a in aud),
+                "%s: hop %d's audit rows bind the disclosure digest, use case %s" % (name, k, usecase))
     return rows
 
 
@@ -523,6 +524,160 @@ def cli_fallback(T, a, every_value):
 
 
 
+# ── F3.9 / F3b.19: the CLI proxy, `loke proxy claude-code`, over the BUILT loke-cli binary ──
+#
+# One `loke proxy claude-code --port <port>` process with the CLI phase's throwaway HOME, whose
+# config.toml names this phase's own stand-in. Each cell is one HTTP POST to the proxy, the
+# template's user text as the user message and its system prompt as `system`, judged on what the
+# stand-in received, as the `loke ask` cells are: exactly one model request; no raw identifier in
+# any request but the NER layer's; the guardian at the start of the system message; a placeholder
+# of the detector's type in the user message; the reply, an HTTP 200 whose body is the stand-in's
+# answer restored byte for byte with no placeholder left. And on loke.db (F3b.19): one completed
+# disclosure row for the hop, its bytes_body the octets the stand-in received, provider `local`
+# (the proxy routes claude-code to the local model), user_choice by user, and its llm_dispatch and
+# llm_request rows bound to it under use case cli-proxy. Then one cell per detector with the value
+# in `system` only: it must reach no request but the NER layer's. Then the kill switch: the proxy
+# answers a kill_switch error, sends nothing and writes no disclosure row. Then `loke audit verify`
+# and no raw identifier in the database file.
+#
+# The proxy evaluates no organisation policy, so a cell `loke ask` refuses for approval (RESTRICTED
+# data) is dispatched here, masked; it is judged as a dispatched cell and counted in the summary.
+
+def free_port():
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def proxy_post(port, obj):
+    """POST obj to the proxy: (status, body, content-length header)."""
+    req = urllib.request.Request("http://127.0.0.1:%d/v1/messages" % port, data=json.dumps(obj).encode(),
+                                 method="POST", headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            raw = r.read()
+            return r.status, raw.decode("utf-8", "replace"), r.headers.get("Content-Length"), len(raw)
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        return e.code, raw.decode("utf-8", "replace"), e.headers.get("Content-Length"), len(raw)
+    except (urllib.error.URLError, OSError) as e:
+        return 0, str(e), None, 0
+
+
+def proxy_phase(T, a, templates, every_value):
+    import os, socket, subprocess
+    C = CliRun(a.cli_bin, a.cli_home)
+    bodies = a.proxy_bodies
+    cells, syscells = [], []
+    rowid = lambda: (C.rows("SELECT COALESCE(MAX(rowid),0) FROM disclosure_log") or [[0]])[0][0]
+    port = free_port()
+    proc = subprocess.Popen([a.cli_bin, "proxy", "claude-code", "--port", str(port)],
+                            env=dict(os.environ, HOME=a.cli_home),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        up = False
+        for _ in range(80):
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+                up = True
+                break
+            except OSError:
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.25)
+        if not T.check(up, "proxy: `loke proxy claude-code --port %d` is listening (exit %s)" % (port, proc.poll())):
+            return cells, syscells
+
+        def one(name, obj, value, ptype, cell, judge_text):
+            before, brow = len(recorded(bodies)), rowid()
+            status, out, clen, nraw = proxy_post(port, obj)
+            got = recorded(bodies)[before:]
+            before_fail = T.fail
+            text = obj["messages"][0]["content"]
+            T.check(status == 200 and clen is not None and int(clen) == nraw,
+                    "%s: an HTTP 200 whose Content-Length is the body's octets (got %s, %s vs %d)" % (name, status, clen, nraw))
+            gens = model_requests(got)
+            if not T.check(len(gens) == 1, "%s: exactly one request reached the model (got %d; reply %s)" % (name, len(gens), out[:160])):
+                return
+            body = gens[0][2]
+            msys, muser = chat_parts(body)
+            for r in got:
+                if ner_or_intent(r):
+                    continue
+                T.check(not any(leaks(r[2], v) for v in every_value),
+                        "%s: %s %s carries no raw identifier" % (name, r[0], r[1]))
+            T.check(msys.startswith(GUARDIAN), "%s: the guardian is the start of the model's system message" % name)
+            if value and judge_text:
+                T.check(re.search(r"\[%s_[0-9a-f]+_[0-9]+\]|\[%s_[0-9]+\]" % (ptype, ptype), muser) is not None,
+                        "%s: the model was sent a %s placeholder where the value was" % (name, ptype))
+            elif judge_text:
+                T.check(muser == text, "%s: text with no identifier reached the model unchanged" % name)
+            T.check(out == "echo: " + text, "%s: the reply is the model's answer restored byte for byte" % name)
+            T.check(PLACEHOLDER.search(out) is None, "%s: no placeholder survives into the reply" % name)
+            disclosure_checks(T, C, name, brow, [body], ["completed"], usecase="cli-proxy", provider_want="local")
+            cell["guardian"] = msys.startswith(GUARDIAN)
+            cell["dispatched"] = True
+            cell["passed"] = T.fail == before_fail
+
+        for tmpl in templates:
+            for (dtype, value, ptype) in CASES:
+                name = "proxy %s x %s" % (tmpl["id"], dtype)
+                sysp, user = render(tmpl, raw_data(tmpl, value))
+                cell = {"template": tmpl["id"], "detector": dtype, "held": False, "passed": False}
+                one(name, {"system": sysp, "messages": [{"role": "user", "content": user}]}, value, ptype, cell, True)
+                cells.append(cell)
+
+        clean = "Summarise the weather report for today."
+        for (dtype, value, ptype) in CASES:
+            if not value:
+                continue
+            name = "proxy system x %s" % dtype
+            cell = {"detector": dtype, "held": False, "passed": False}
+            one(name, {"system": "You are assisting a customer. Their record: %s. Be brief." % value,
+                       "messages": [{"role": "user", "content": clean}]}, value, ptype, cell, False)
+            syscells.append(cell)
+
+        # The kill switch, read by the running proxy from loke.db on each request (G1.6).
+        rc, out, err = C.run(["kill-switch", "on"])
+        T.check(rc == 0, "proxy: loke kill-switch on (got %s %s)" % (rc, (err or out)[-160:]))
+        before, brow = len(recorded(bodies)), rowid()
+        nks = len(C.rows("SELECT id FROM audit_log WHERE event_type='kill_switch_refused'"))
+        status, out, _, _ = proxy_post(port, {"messages": [{"role": "user", "content": "Customer record: harness.probe@example.com. Status open."}]})
+        got = recorded(bodies)[before:]
+        T.check('"error":"kill_switch"' in out and "harness.probe" not in out,
+                "proxy kill switch: the proxy answers a kill_switch error, with no text (%s)" % out[:160])
+        T.check(len(got) == 0, "proxy kill switch: nothing reached the stand-in, not even the NER layer (got %d)" % len(got))
+        T.check(rowid() == brow, "proxy kill switch: NO DISCLOSURE ROW FOR A REFUSED REQUEST")
+        rc, out, err = C.run(["kill-switch", "off"])
+        T.check(rc == 0, "proxy: loke kill-switch off")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    rc, out, err = C.run(["audit", "verify"])
+    T.check(rc == 0, "proxy: loke audit verify passes over every row written (exit %s: %s)" % (rc, (out + err)[-300:]))
+    raw = b""
+    for suffix in ("", "-wal"):
+        try:
+            with open(C.db + suffix, "rb") as f:
+                raw += f.read()
+        except FileNotFoundError:
+            pass
+    found = [v for v in every_value if v.encode("utf-8") in raw]
+    T.check(not found, "proxy: NO RAW IDENTIFIER IS ANYWHERE IN loke.db (found %s)" % found)
+    allrec = recorded(bodies)
+    T.check(not any(leaks(r[2], v) for r in allrec if not ner_or_intent(r) for v in every_value),
+            "proxy: across all %d recorded requests, none but the NER layer's carried a raw identifier" % len(allrec))
+    return cells, syscells
+
+
 def cli_main(T, a, templates, every_value):
     """The CLI phases only, run by scripts/smoke_privacy_harness.sh after the browser's, each
     against its own stand-in."""
@@ -542,6 +697,19 @@ def cli_main(T, a, templates, every_value):
     if a.cli_fallback_bodies:
         cli_fallback(T, a, every_value)
         print("  privacy harness (loke ask fallback): %d assertions ok, %d failed" % (T.ok, T.fail))
+    if a.proxy_bodies:
+        cells, syscells = proxy_phase(T, a, templates, every_value)
+        print("  privacy harness (loke proxy, CLI): %d templates x %d detector cases = %d cells, %d passed every "
+              "assertion, %d of them RESTRICTED cells `loke ask` refuses for approval (the proxy evaluates no policy), "
+              "guardian reached the model in %d; %d system-prompt cells, %d passed; %d assertions ok, %d failed"
+              % (len(templates), len(CASES), len(cells), sum(1 for c in cells if c["passed"]),
+                 sum(1 for c in cells if c.get("detector") == "au_tfn"),
+                 sum(1 for c in cells if c.get("guardian")), len(syscells), sum(1 for c in syscells if c["passed"]),
+                 T.ok, T.fail))
+        if a.report:
+            with open(a.report, "w") as f:
+                json.dump({"path": "cli.proxy", "cells": cells, "syscells": syscells, "ok": T.ok, "fail": T.fail,
+                           "measured_at": time.strftime("%Y-%m-%dT%H:%M:%S")}, f, indent=1)
     return 0 if T.fail == 0 else 1
 
 def main():
@@ -553,6 +721,7 @@ def main():
     ap.add_argument("--cli-home", help="the throwaway HOME whose .loke/config.toml names the CLI stand-in")
     ap.add_argument("--cli-bodies", help="the CLI stand-in's log: run the CLI matrix")
     ap.add_argument("--cli-fallback-bodies", help="the CLI stand-in's log, first model failing: run the CLI fallback")
+    ap.add_argument("--proxy-bodies", help="the proxy stand-in's log: run `loke proxy claude-code` over the CLI matrix (F3.9, F3b.19)")
     ap.add_argument("--report")
     ap.add_argument("--record", help="append the counts to this result file (benchmarks.lib.result)")
     a = ap.parse_args()

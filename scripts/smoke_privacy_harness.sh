@@ -61,11 +61,14 @@
 # in the database file. Then a fallback run with the first model failing: two rows, failed and
 # completed, on <id> and <id>-h1.
 #
+# Then the CLI proxy, `loke proxy claude-code` (F3.9, F3b.19), over the same binary and HOME:
+# one proxy process, one HTTP request per cell of the same matrix and system-prompt cells,
+# judged on what its own stand-in received and on the disclosure and audit rows (use case
+# cli-proxy); the kill switch; `loke audit verify`; no raw identifier in loke.db.
+#
 # What it does NOT cover: the Anthropic route (its endpoint is fixed to the real provider, so
 # no stand-in can take its place in the binary; tests/integration/test_system_prompt_disclosure.tk
-# and test_browser_fallback.tk drive the route against a recorder instead), the CLI proxy
-# (cli.proxy: `loke proxy` is not a command of the binary, so nothing can reach it there), and
-# detection recall, which is measured against the corpus in
+# and test_browser_fallback.tk drive the route against a recorder instead), and detection recall, which is measured against the corpus in
 # tests/integration/test_detection_recall.tk. Each detector type is exercised with one value the
 # regex layer is known to detect.
 
@@ -200,6 +203,20 @@ if start_cli_recorder clifallback "qwen2.5:7b"; then
     --cli-bin "$CLIBIN" --cli-home "$CLIHOME" --cli-fallback-bodies "$WORK/clifallback.log.bodies" || rc=1
 else
   echo "smoke_privacy_harness: the CLI fallback stand-in never came up" >&2
+  rc=1
+fi
+
+kill "$RECPID" 2>/dev/null; wait "$RECPID" 2>/dev/null
+
+# F3.9 / F3b.19: the CLI proxy, `loke proxy claude-code`, over the same binary and HOME, against
+# its own stand-in. privacy_harness.py starts the proxy on a port the OS hands out, sends each
+# cell as an HTTP request, and stops it (proxy_phase).
+if start_cli_recorder proxy ""; then
+  python3 "$ROOT/scripts/lib/privacy_harness.py" --templates "$ROOT/packages/core/src/privacy/template.tk" \
+    --cli-bin "$CLIBIN" --cli-home "$CLIHOME" --proxy-bodies "$WORK/proxy.log.bodies" \
+    ${HARNESS_PROXY_REPORT:+--report "$HARNESS_PROXY_REPORT"} || rc=1
+else
+  echo "smoke_privacy_harness: the proxy stand-in never came up" >&2
   rc=1
 fi
 
