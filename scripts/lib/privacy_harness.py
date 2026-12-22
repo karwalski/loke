@@ -309,8 +309,12 @@ def record(path, templates, cells, syscells):
 # hash chain and the reconciliation), and no raw identifier, as typed, is anywhere in the
 # database file.
 #
-# RESTRICTED cells are not held on this path: `loke ask` evaluates no organisation policy and has
-# no approval gate (filed as F5.3c). They are routed to a local model and judged as any cell is.
+# F5.3c: `loke ask` decides the organisation policy as the browser does, and a cell the browser
+# HOLDS for approval (HIGH risk over RESTRICTED data, GA5.26) is REFUSED here, because the CLI
+# takes no approval: it must exit non-zero saying so, nothing may reach the model, no disclosure
+# row may be written, and the refusal must be audited as policy_require_approval (use case
+# cli-ask) with a decision trace recording require_approval. Every tax file number cell must be
+# one of them. A cell that is sent has the policy's decision on its trace, never not_evaluated.
 
 def model_requests(got):
     return [r for r in got if r[0] == "POST" and r[1] == "/api/chat" and GUARDIAN in r[2]]
@@ -394,9 +398,19 @@ def cli_phase(T, a, templates, every_value):
         before = len(recorded(bodies))
         brow = rowid()
         args = ["ask", text] + (["--system", sysp] if sysp else [])
+        nheld = len(C.rows("SELECT id FROM audit_log WHERE event_type='policy_require_approval' AND use_case='cli-ask'"))
         rc, out, err = C.run(args)
         got = recorded(bodies)[before:]
         before_fail = T.fail
+        if rc != 0 and "loke ask cannot take an approval" in (out + err):
+            # F5.3c: refused where the browser holds.
+            cell["held"] = True
+            T.check(len(model_requests(got)) == 0, "%s: refused for approval, and the model received nothing" % name)
+            T.check(rowid() == brow, "%s: refused for approval, and NO DISCLOSURE ROW was written" % name)
+            T.check(len(C.rows("SELECT id FROM audit_log WHERE event_type='policy_require_approval' AND use_case='cli-ask'")) == nheld + 1,
+                    "%s: the refusal is audited as policy_require_approval, use case cli-ask" % name)
+            cell["passed"] = T.fail == before_fail
+            return
         if not T.check(rc == 0, "%s: loke ask exited 0 (got %s: %s)" % (name, rc, (err or out)[-200:])):
             return
         gens = model_requests(got)
@@ -427,7 +441,7 @@ def cli_phase(T, a, templates, every_value):
         for (dtype, value, ptype) in CASES:
             name = "cli %s x %s" % (tmpl["id"], dtype)
             sysp, user = render(tmpl, raw_data(tmpl, value))
-            cell = {"template": tmpl["id"], "detector": dtype, "passed": False}
+            cell = {"template": tmpl["id"], "detector": dtype, "held": False, "passed": False}
             one(name, user, sysp, value, ptype, cell, True)
             cells.append(cell)
 
@@ -436,9 +450,20 @@ def cli_phase(T, a, templates, every_value):
         if not value:
             continue
         name = "cli system_prompt x %s" % dtype
-        cell = {"detector": dtype, "passed": False}
+        cell = {"detector": dtype, "held": False, "passed": False}
         one(name, clean, "You are assisting a customer. Their record: %s. Be brief." % value, value, ptype, cell, False)
         syscells.append(cell)
+
+    # F5.3c: every tax file number cell was refused for approval, and the refusals' traces and
+    # every sent hop's trace carry the policy's decision.
+    tfn = [c for c in cells + syscells if c.get("detector") == "au_tfn"]
+    T.check(len(tfn) > 0 and all(c.get("held") for c in tfn),
+            "cli: every tax file number cell (%d) was refused for approval" % len(tfn))
+    T.check(len(C.rows("SELECT request_id FROM decision_trace WHERE policy_decision='not_evaluated'")) == 0,
+            "cli: no decision trace `loke ask` wrote says not_evaluated")
+    T.check(len(C.rows("SELECT request_id FROM decision_trace WHERE outcome='policy_require_approval' AND policy_decision='require_approval' "
+                       "AND approval_outcome='refused_no_approval_on_cli'")) == sum(1 for c in cells + syscells if c.get("held")),
+            "cli: each refusal has its decision trace, require_approval, refused on the CLI")
 
     # A refused hop (F5.3): with the kill switch on, nothing is sent and no disclosure row is
     # written; the refusal is audited.
@@ -504,8 +529,10 @@ def cli_main(T, a, templates, every_value):
     if a.cli_bodies:
         cells, syscells = cli_phase(T, a, templates, every_value)
         print("  privacy harness (loke ask, CLI): %d templates x %d detector cases = %d cells, %d passed every "
-              "assertion, guardian reached the model in %d; %d system-prompt cells, %d passed; %d assertions ok, %d failed"
+              "assertion, %d refused for approval, guardian reached the model in %d; %d system-prompt cells, %d passed; "
+              "%d assertions ok, %d failed"
               % (len(templates), len(CASES), len(cells), sum(1 for c in cells if c["passed"]),
+                 sum(1 for c in cells if c.get("held")),
                  sum(1 for c in cells if c.get("guardian")), len(syscells), sum(1 for c in syscells if c["passed"]),
                  T.ok, T.fail))
         if a.report:
