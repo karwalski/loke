@@ -1,0 +1,420 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=moke.finance.ledger;
+i=str:std.str;
+i=ft:moke.finance.types;
+i=jx:shared.jsonobj;
+i=reach:shared.reachability;
+i=xport:core.providers.transport;
+i=nd:core.nocustody.dispatch;
+i=dl:core.audit.disclosure;
+
+(* MK21.10 - the disclosure ledger for a whole finance session.
+
+   One entry per request the finance workspace makes off this process, in the order it made
+   them, including the ones it refused before anything was sent. Today those are MK21.7's: the
+   model listing (GET /api/tags) and the taxonomy ask (POST /api/generate). MK21.9's
+   explainpayload goes through post() here if it is ever sent.
+
+   Each entry holds:
+     - the destination as host:port, and whether the host is loopback (reach.isloopbackurl);
+     - the exact body handed to transport, and its length in octets. This is DA1's bytes_body
+       (spec 5.3: octets of the request body as handed to transport). Headers are not counted,
+       for DA1's reason: the transport does not report the octets it writes (DA1.9);
+     - the body's top-level JSON field names (shared.jsonobj.keys), none when it is not JSON;
+     - the session's category names the body carries;
+     - how many of the session's transactions, and how many of its distinct merchant strings
+       (the cleaned merchant and the original description), the body or the path carries;
+     - DA1's check and custody words: nd.checkname over the rows found, dl.custodyof of that.
+   The counts are not taken from the caller. They are computed here, from the bytes, against
+   the session's own transactions, with the C2 check NC1.12 built (nd.valuesfound): a value is
+   found when the body holds it outside loke's framing, case-insensitively, as written or
+   JSON-escaped. A body that does not open with the guardian (the tax payload is plain text) has
+   no framing to subtract, so there a value is found wherever it occurs. A row is included when
+   any of its reference cells (referencecells) is found; a value shorter than nd.minvaluelen()
+   bytes cannot be told from an ordinary word and is counted as unchecked, not as absent.
+
+   post() is the send: it builds the entry from the same string it then hands to transport, so
+   the recorded bytes are the sent bytes. noted() records a request another module made on the
+   caller's behalf (core.models.ollama's GET, which has no body); its bytes are what that module
+   sends, read from its code, not observed here, and the entry says so (via "noted").
+
+   Session-only. The ledger is a value the session holds: it writes nothing to disk, does not
+   write DA1's disclosure_log (that needs loke's database, and MK21.2 has not decided at-rest
+   protection), and logs nothing. Only render() turns it into text, for the user's own view. A
+   body that the check found carrying a statement value is not reproduced there. *)
+
+t=$ledgerentry{
+  seq:i64;
+  purpose:str;
+  method:str;
+  path:str;
+  destination:str;
+  loopback:bool;
+  via:str;
+  sent:bool;
+  refusal:str;
+  body:str;
+  bytes:i64;
+  isjson:bool;
+  fields:@str;
+  categories:@str;
+  categoriesunchecked:i64;
+  rowschecked:i64;
+  rowsincluded:i64;
+  merchantschecked:i64;
+  merchantsunchecked:i64;
+  merchantsincluded:i64;
+  check:str;
+  custody:str;
+  replybytes:i64;
+  outcome:str
+};
+
+t=$financeledger{
+  entries:@$ledgerentry;
+  nextseq:i64
+};
+
+(* What post() answers: the ledger with the request in it, and the reply text ("" when none). *)
+t=$ledgerpost{
+  ledger:$financeledger;
+  reply:str
+};
+
+f=newledger():$financeledger{
+  <$financeledger{entries:@();nextseq:1}
+};
+
+(* ── The reference: every value of the session a request must not carry ──────────────── *)
+
+f=pad2(n:i64):str{
+  if(n<10){ <"0\(n)" };
+  <"\(n)"
+};
+
+f=centstext(c:i64):str{
+  let a=mut.c;
+  if(c<0){ a=0-c }el{};
+  if(c<0){ <"-\(a/100).\(pad2(a%100))" };
+  <"\(a/100).\(pad2(a%100))"
+};
+
+f=unsignedcents(c:i64):str{
+  if(c<0){ <centstext(0-c) };
+  <centstext(c)
+};
+
+f=cut(s:str;a:i64;b:i64):str{
+  <mt str.slice(s;a;b){$ok:v v;$err:e ""}
+};
+
+(* The forms a statement prints an ISO date in: DD/MM/YYYY and D/M/YY. *)
+f=dateforms(iso:str):@str{
+  if(str.len(iso)!=10){ <@(iso) };
+  let y=cut(iso;0;4);
+  let mo=cut(iso;5;7);
+  let d=cut(iso;8;10);
+  let dn=str.trimprefix(d;"0");
+  let mn=str.trimprefix(mo;"0");
+  <@(iso;"\(d)/\(mo)/\(y)";"\(dn)/\(mn)/\(cut(y;2;4))")
+};
+
+(* One row of cells per transaction: merchant, description, amount (signed and unsigned),
+   balance when the statement has one, and the date in each printed form. MK21.7's pre-send
+   check uses the same reference (moke.finance.categorise.referencecells). *)
+f=referencecells(txs:@$transaction):@(@str){
+  let rows=mut.@();
+  lp(let i=0;i<txs.len;i=i+1){
+    let tx:$transaction=txs.get(i);
+    let cells=mut.@(tx.merchant;tx.description;centstext(tx.amountcents);unsignedcents(tx.amountcents));
+    if(tx.hasbalance){
+      cells=cells.push(centstext(tx.balancecents));
+      cells=cells.push(unsignedcents(tx.balancecents))
+    }el{};
+    let ds=dateforms(tx.date);
+    lp(let j=0;j<ds.len;j=j+1){ cells=cells.push(ds.get(j)) };
+    rows=rows.push(cells)
+  };
+  <rows
+};
+
+f=hasfolded(xs:@str;v:str):bool{
+  let lv=str.tolower(v);
+  let seen=mut.false;
+  lp(let i=0;i<xs.len;i=i+1){
+    if(str.eq(str.tolower(xs.get(i));lv)){ seen=true }el{}
+  };
+  <seen
+};
+
+(* The session's distinct merchant strings: each transaction's cleaned merchant and original
+   description, trimmed, once each whatever their case. *)
+f=merchantstrings(txs:@$transaction):@str{
+  let out=mut.@();
+  lp(let i=0;i<txs.len;i=i+1){
+    let tx:$transaction=txs.get(i);
+    let pair=@(str.trim(tx.merchant);str.trim(tx.description));
+    lp(let j=0;j<pair.len;j=j+1){
+      let v=pair.get(j);
+      if(str.len(v)>0 && !hasfolded(out;v)){ out=out.push(v) }el{}
+    }
+  };
+  <out
+};
+
+(* ── The check, on the bytes ───────────────────────────────────────────────────────── *)
+
+f=checkable(v:str):bool{
+  <(str.len(str.trim(v)) as i64)>=nd.minvaluelen()
+};
+
+f=modelof(body:str):str{
+  <jx.strvalue(nd.decode(body);"model";"")
+};
+
+(* Whether the request carries v: in the body outside loke's framing (nd.valuesfound) when the
+   body opens with the guardian, anywhere in it when it does not, or anywhere in the path. *)
+f=carries(body:str;model:str;framed:bool;path:str;v:str):bool{
+  let inpath=nd.valuepresent(str.tolower(path);"";str.trim(v));
+  if(framed){ <inpath || nd.valuesfound(body;model;@(@(v)))>0 };
+  <inpath || nd.valuepresent(str.tolower(body);"";str.trim(v))
+};
+
+f=rowcarried(body:str;model:str;framed:bool;path:str;cells:@str):bool{
+  let hit=mut.false;
+  lp(let j=0;j<cells.len;j=j+1){
+    let v=cells.get(j);
+    if(!hit && checkable(v) && carries(body;model;framed;path;v)){ hit=true }el{}
+  };
+  <hit
+};
+
+f=rowcheckable(cells:@str):bool{
+  let any=mut.false;
+  lp(let j=0;j<cells.len;j=j+1){
+    if(checkable(cells.get(j))){ any=true }el{}
+  };
+  <any
+};
+
+(* "host:port" of a URL, the port written out even when the URL leaves it to the scheme. *)
+f=destinationof(url:str):str{
+  let authority=reach.cutat(reach.cutat(nd.hostof(url);"/");"?");
+  let bracket=str.lastindex(authority;"]");
+  if(str.lastindex(authority;":")>bracket){ <authority };
+  <"\(authority):\(reach.urlport(url))"
+};
+
+f=pathof(url:str):str{
+  let rest=nd.hostof(url);
+  let slash=str.indexof(rest;"/");
+  if(slash<0){ <"/" };
+  <cut(rest;slash;str.len(rest) as i64)
+};
+
+(* The entry for one request, computed from its bytes and the session's data. Pure: nothing is
+   sent. post() and noted() use it; a caller may use it to see what a body would disclose. *)
+f=entryfor(seq:i64;purpose:str;method:str;url:str;body:str;txs:@$transaction;categories:@str):$ledgerentry{
+  let path=pathof(url);
+  let model=modelof(body);
+  let framed=nd.guardianframed(body;model);
+  let trimmed=str.trim(body);
+  let fields=mut.@();
+  if(str.startswith(trimmed;"{")){ fields=jx.keys(nd.decode(body)) }el{};
+  let cats=mut.@();
+  let catskipped=mut.0;
+  lp(let i=0;i<categories.len;i=i+1){
+    let c=categories.get(i);
+    if(!checkable(c)){ catskipped=catskipped+1 }el{
+      if(carries(body;model;framed;path;c)){ cats=cats.push(c) }el{}
+    }
+  };
+  let rows=referencecells(txs);
+  let rchecked=mut.0;
+  let rfound=mut.0;
+  lp(let i=0;i<rows.len;i=i+1){
+    let cells:@str=rows.get(i);
+    if(rowcheckable(cells)){
+      rchecked=rchecked+1;
+      if(rowcarried(body;model;framed;path;cells)){ rfound=rfound+1 }el{}
+    }el{}
+  };
+  let ms=merchantstrings(txs);
+  let mchecked=mut.0;
+  let mskipped=mut.0;
+  let mfound=mut.0;
+  lp(let i=0;i<ms.len;i=i+1){
+    let v=ms.get(i);
+    if(checkable(v)){
+      mchecked=mchecked+1;
+      if(carries(body;model;framed;path;v)){ mfound=mfound+1 }el{}
+    }el{ mskipped=mskipped+1 }
+  };
+  let found=mut.rfound;
+  if(rchecked==0){ found=0-1 }el{};
+  let check=nd.checkname(found);
+  <$ledgerentry{seq:seq;purpose:purpose;method:method;path:path;destination:destinationof(url);loopback:reach.isloopbackurl(url);via:"ledger";sent:true;refusal:"";body:body;bytes:str.len(body) as i64;isjson:fields.len>0;fields:fields;categories:cats;categoriesunchecked:catskipped;rowschecked:rchecked;rowsincluded:rfound;merchantschecked:mchecked;merchantsunchecked:mskipped;merchantsincluded:mfound;check:check;custody:dl.custodyof(check);replybytes:0;outcome:""}
+};
+
+f=withentry(lg:$financeledger;e:$ledgerentry):$financeledger{
+  <$financeledger{entries:lg.entries.push(e);nextseq:lg.nextseq+1}
+};
+
+f=finished(e:$ledgerentry;via:str;replybytes:i64;outcome:str):$ledgerentry{
+  <$ledgerentry{seq:e.seq;purpose:e.purpose;method:e.method;path:e.path;destination:e.destination;loopback:e.loopback;via:via;sent:e.sent;refusal:e.refusal;body:e.body;bytes:e.bytes;isjson:e.isjson;fields:e.fields;categories:e.categories;categoriesunchecked:e.categoriesunchecked;rowschecked:e.rowschecked;rowsincluded:e.rowsincluded;merchantschecked:e.merchantschecked;merchantsunchecked:e.merchantsunchecked;merchantsincluded:e.merchantsincluded;check:e.check;custody:e.custody;replybytes:replybytes;outcome:outcome}
+};
+
+(* A request refused before anything was built or sent. Nothing left, so nothing is counted
+   and no body is kept: a body refused for carrying a statement value is not stored. *)
+f=refused(lg:$financeledger;purpose:str;method:str;url:str;code:str):$financeledger{
+  let e=$ledgerentry{seq:lg.nextseq;purpose:purpose;method:method;path:pathof(url);destination:destinationof(url);loopback:reach.isloopbackurl(url);via:"ledger";sent:false;refusal:code;body:"";bytes:0;isjson:false;fields:@();categories:@();categoriesunchecked:0;rowschecked:0;rowsincluded:0;merchantschecked:0;merchantsunchecked:0;merchantsincluded:0;check:"";custody:"";replybytes:0;outcome:"refused before sending"};
+  <withentry(lg;e)
+};
+
+(* The send. The entry is built from body, and body is what transport is handed. A URL the
+   transport would not send to (neither loopback nor https) is recorded as refused, unsent. *)
+f=post(lg:$financeledger;purpose:str;url:str;body:str;txs:@$transaction;categories:@str):$ledgerpost{
+  if(!xport.sendable(url)){
+    <$ledgerpost{ledger:refused(lg;purpose;"POST";url;"not_sendable");reply:""}
+  }el{};
+  let e=entryfor(lg.nextseq;purpose;"POST";url;body;txs;categories);
+  let reply=xport.post(url;body;@());
+  let outcome=mut."no answer";
+  if(str.len(reply)>0){ outcome="answered" }el{};
+  <$ledgerpost{ledger:withentry(lg;finished(e;"ledger";str.len(reply) as i64;outcome));reply:reply}
+};
+
+(* A request another module made, recorded by the caller that asked for it. body is what that
+   module sends ("" for a GET). *)
+f=noted(lg:$financeledger;purpose:str;method:str;url:str;body:str;txs:@$transaction;categories:@str):$financeledger{
+  let e=entryfor(lg.nextseq;purpose;method;url;body;txs;categories);
+  <withentry(lg;finished(e;"noted";0;"made by another module; reply not seen here"))
+};
+
+(* Every sent entry checked again against the session's data as it is now (more statements may
+   have been imported since), keeping each request's bytes, destination and outcome. *)
+f=recheck(lg:$financeledger;txs:@$transaction;categories:@str):$financeledger{
+  let out=mut.@();
+  lp(let i=0;i<lg.entries.len;i=i+1){
+    let e:$ledgerentry=lg.entries.get(i);
+    if(e.sent){
+      let url="http://\(e.destination)\(e.path)";
+      let again=entryfor(e.seq;e.purpose;e.method;url;e.body;txs;categories);
+      out=out.push(finished($ledgerentry{seq:again.seq;purpose:again.purpose;method:again.method;path:again.path;destination:e.destination;loopback:e.loopback;via:e.via;sent:true;refusal:"";body:again.body;bytes:again.bytes;isjson:again.isjson;fields:again.fields;categories:again.categories;categoriesunchecked:again.categoriesunchecked;rowschecked:again.rowschecked;rowsincluded:again.rowsincluded;merchantschecked:again.merchantschecked;merchantsunchecked:again.merchantsunchecked;merchantsincluded:again.merchantsincluded;check:again.check;custody:again.custody;replybytes:0;outcome:""};e.via;e.replybytes;e.outcome))
+    }el{ out=out.push(e) }
+  };
+  <$financeledger{entries:out;nextseq:lg.nextseq}
+};
+
+(* ── Totals, each summed from the entries' own counts ─────────────────────────────── *)
+
+f=sentcount(lg:$financeledger):i64{
+  let n=mut.0;
+  lp(let i=0;i<lg.entries.len;i=i+1){
+    let e:$ledgerentry=lg.entries.get(i);
+    if(e.sent){ n=n+1 }el{}
+  };
+  <n
+};
+
+f=refusedcount(lg:$financeledger):i64{
+  <(lg.entries.len as i64)-sentcount(lg)
+};
+
+f=bytessent(lg:$financeledger):i64{
+  let n=mut.0;
+  lp(let i=0;i<lg.entries.len;i=i+1){
+    let e:$ledgerentry=lg.entries.get(i);
+    if(e.sent){ n=n+e.bytes }el{}
+  };
+  <n
+};
+
+f=rowsincluded(lg:$financeledger):i64{
+  let n=mut.0;
+  lp(let i=0;i<lg.entries.len;i=i+1){
+    let e:$ledgerentry=lg.entries.get(i);
+    n=n+e.rowsincluded
+  };
+  <n
+};
+
+f=merchantsincluded(lg:$financeledger):i64{
+  let n=mut.0;
+  lp(let i=0;i<lg.entries.len;i=i+1){
+    let e:$ledgerentry=lg.entries.get(i);
+    n=n+e.merchantsincluded
+  };
+  <n
+};
+
+f=offloopback(lg:$financeledger):i64{
+  let n=mut.0;
+  lp(let i=0;i<lg.entries.len;i=i+1){
+    let e:$ledgerentry=lg.entries.get(i);
+    if(e.sent && !e.loopback){ n=n+1 }el{}
+  };
+  <n
+};
+
+(* ── The plain-text view ───────────────────────────────────────────────────────────── *)
+
+f=listed(xs:@str):str{
+  if(xs.len==0){ <"none" };
+  let sep=", ";
+  <str.join(sep;xs)
+};
+
+f=wherefrom(loopback:bool):str{
+  if(loopback){ <"this machine (loopback)" };
+  <"OFF this machine"
+};
+
+f=howsent(via:str):str{
+  if(str.eq(via;"noted")){ <"made by another module for this session; its bytes are what that module sends" };
+  <"handed to transport by the ledger itself; these are the bytes it was given"
+};
+
+f=contentview(e:$ledgerentry):str{
+  if(e.bytes==0){ <"    (no body)" };
+  if(e.rowsincluded>0 || e.merchantsincluded>0){
+    <"    (withheld from this view: the check found statement values in it; the counts above say how many)"
+  };
+  let nl="\n";
+  let lines=str.split(e.body;nl);
+  let out=mut.@();
+  lp(let i=0;i<lines.len;i=i+1){ out=out.push("    | \(lines.get(i))") };
+  <str.join(nl;out)
+};
+
+f=renderentry(e:$ledgerentry):str{
+  let head="#\(e.seq) \(e.method) \(e.destination)\(e.path), \(wherefrom(e.loopback))";
+  if(!e.sent){
+    <"\(head)\n  purpose: \(e.purpose)\n  REFUSED before sending (\(e.refusal)): nothing left the device"
+  };
+  let catnote=mut."";
+  if(e.categoriesunchecked>0){ catnote=" (\(e.categoriesunchecked) name(s) under \(nd.minvaluelen()) bytes could not be checked)" }el{};
+  let mnote=mut."";
+  if(e.merchantsunchecked>0){ mnote=", \(e.merchantsunchecked) under \(nd.minvaluelen()) bytes could not be checked" }el{};
+  let a="\(head)\n  purpose: \(e.purpose)\n  sent: \(howsent(e.via))\n  outcome: \(e.outcome)";
+  let b="  body: \(e.bytes) bytes (headers not counted)\n  JSON field names: \(listed(e.fields))\n  category names carried: \(listed(e.categories))\(catnote)";
+  let c="  transaction rows included: \(e.rowsincluded) (checked against \(e.rowschecked) transactions)\n  merchant strings included: \(e.merchantsincluded) (checked against \(e.merchantschecked) distinct merchant strings\(mnote))";
+  let d="  check: \(e.check), custody: \(e.custody)\n  content:\n\(contentview(e))";
+  <"\(a)\n\(b)\n\(c)\n\(d)"
+};
+
+f=render(lg:$financeledger):str{
+  let parts=mut.@("Disclosure ledger for this session (kept in memory only; nothing here is stored)");
+  parts=parts.push("Requests sent: \(sentcount(lg)), all bodies together \(bytessent(lg)) bytes; refused before sending: \(refusedcount(lg)); sent off this machine: \(offloopback(lg))");
+  parts=parts.push("Transaction rows included: \(rowsincluded(lg))");
+  parts=parts.push("Merchant strings included: \(merchantsincluded(lg))");
+  parts=parts.push("Each count is computed from the bytes of each request against this session's transactions, not stated by the code that sent it.");
+  lp(let i=0;i<lg.entries.len;i=i+1){
+    parts=parts.push("");
+    parts=parts.push(renderentry(lg.entries.get(i)))
+  };
+  let nl="\n";
+  <str.join(nl;parts)
+};

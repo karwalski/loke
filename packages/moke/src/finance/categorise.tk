@@ -6,8 +6,8 @@ i=str:std.str;
 i=ft:moke.finance.types;
 i=fc:moke.finance.category;
 i=reach:shared.reachability;
-i=xport:core.providers.transport;
 i=nd:core.nocustody.dispatch;
+i=lgr:moke.finance.ledger;
 
 (* MK21.7 - categorisation without disclosure, on the shared contract moke.finance.category.
 
@@ -37,6 +37,11 @@ i=nd:core.nocustody.dispatch;
    balance (as decimal text, signed and unsigned) of the session's transactions. One found, or
    none checkable, and the body is not sent. The destination must be loopback: the same
    unresolved product decision that keeps nd.attempt off cloud models keeps this off them.
+
+   MK21.10: every request ask makes is in the session's disclosure ledger (moke.finance.ledger),
+   including the ones it refuses: the model listing is noted, and the question is SENT by
+   lgr.post, which records the exact string it hands to transport. askin takes the session's
+   ledger and returns it, grown, in $catask.ledger; ask starts a fresh one.
 
    What this does NOT do, stated rather than implied: it writes no disclosure_log row and does
    not consult the kill switch, because both need loke's database and this story is session-only
@@ -68,7 +73,8 @@ t=$catask{
   sent:str;
   model:str;
   categories:@str;
-  suggestions:@$categoryrule
+  suggestions:@$categoryrule;
+  ledger:$financeledger
 };
 
 (* ── The rule set ─────────────────────────────────────────────────────────────────── *)
@@ -290,52 +296,10 @@ f=question(rs:$catruleset;asg:@$categoryassignment):str{
 
 (* ── The C2 reference: every value the body must not hold ─────────────────────────── *)
 
-f=pad2(n:i64):str{
-  if(n<10){ <"0\(n)" };
-  <"\(n)"
-};
-
-f=centstext(c:i64):str{
-  let a=mut.c;
-  if(c<0){ a=0-c }el{};
-  if(c<0){ <"-\(a/100).\(pad2(a%100))" };
-  <"\(a/100).\(pad2(a%100))"
-};
-
-f=unsignedcents(c:i64):str{
-  if(c<0){ <centstext(0-c) };
-  <centstext(c)
-};
-
-f=cut(s:str;a:i64;b:i64):str{
-  <mt str.slice(s;a;b){$ok:v v;$err:e ""}
-};
-
-(* The forms a statement prints an ISO date in: DD/MM/YYYY and D/M/YY. *)
-f=dateforms(iso:str):@str{
-  if(str.len(iso)!=10){ <@(iso) };
-  let y=cut(iso;0;4);
-  let mo=cut(iso;5;7);
-  let d=cut(iso;8;10);
-  let dn=str.trimprefix(d;"0");
-  let mn=str.trimprefix(mo;"0");
-  <@(iso;"\(d)/\(mo)/\(y)";"\(dn)/\(mn)/\(cut(y;2;4))")
-};
-
+(* The reference is the ledger's (MK21.10), so the pre-send check and the ledger's count judge a
+   body against the same values. *)
 f=referencecells(txs:@$transaction):@(@str){
-  let rows=mut.@();
-  lp(let i=0;i<txs.len;i=i+1){
-    let tx:$transaction=txs.get(i);
-    let cells=mut.@(tx.merchant;tx.description;centstext(tx.amountcents);unsignedcents(tx.amountcents));
-    if(tx.hasbalance){
-      cells=cells.push(centstext(tx.balancecents));
-      cells=cells.push(unsignedcents(tx.balancecents))
-    }el{};
-    let ds=dateforms(tx.date);
-    lp(let j=0;j<ds.len;j=j+1){ cells=cells.push(ds.get(j)) };
-    rows=rows.push(cells)
-  };
-  <rows
+  <lgr.referencecells(txs)
 };
 
 (* ── The reply: the model's taxonomy and rules, as data ───────────────────────────── *)
@@ -382,8 +346,12 @@ f=parserules(text:str):@$categoryrule{
 
 (* ── The consultation ─────────────────────────────────────────────────────────────── *)
 
-f=askrefused(code:str;why:str;sent:str;model:str):$catask{
-  <$catask{ok:false;refusal:code;reason:why;sent:sent;model:model;categories:@();suggestions:@()}
+f=askrefused(lg:$financeledger;code:str;why:str;sent:str;model:str):$catask{
+  <$catask{ok:false;refusal:code;reason:why;sent:sent;model:model;categories:@();suggestions:@();ledger:lg}
+};
+
+f=askpurpose():str{
+  <"categorisation: ask the local model for a taxonomy and keyword rules (category names and counts only)"
 };
 
 (* The exact body for a model: the NC1.12 Ollama envelope, the guardian, and question(). *)
@@ -392,25 +360,37 @@ f=body(model:str;rs:$catruleset;asg:@$categoryassignment):str{
 };
 
 (* Ask the local model at base (Ollama's address; a loopback recorder in tests) for a taxonomy
-   and rules. wanted names a model, "" for the first Ollama lists. txs are the session's
-   transactions: the reference the body is checked against, never part of it. *)
+   and rules, in a fresh ledger. See askin. *)
 f=ask(base:str;wanted:str;rs:$catruleset;asg:@$categoryassignment;txs:@$transaction):$catask{
+  <askin(lgr.newledger();base;wanted;rs;asg;txs)
+};
+
+(* The same, recording every request in lg, the session's ledger, which comes back in
+   $catask.ledger. wanted names a model, "" for the first Ollama lists. txs are the session's
+   transactions: the reference the body is checked against, never part of it. *)
+f=askin(lg:$financeledger;base:str;wanted:str;rs:$catruleset;asg:@$categoryassignment;txs:@$transaction):$catask{
+  let url="\(base)/api/generate";
   if(!reach.isloopbackurl(base)){
-    <askrefused("not_local";"categorisation asks a model on this machine only: whether it may ask a cloud model is a product decision not yet taken";"";"")
+    <askrefused(lgr.refused(lg;askpurpose();"POST";url;"not_local");"not_local";"categorisation asks a model on this machine only: whether it may ask a cloud model is a product decision not yet taken";"";"")
+  }el{};
+  let listing=mut.lg;
+  if(reach.localserviceup(base)){
+    listing=lgr.noted(lg;"categorisation: list the installed local models";"GET";"\(base)/api/tags";"";txs;rs.categories)
   }el{};
   let model=nd.choosemodel(nd.installed(base);wanted);
-  if(str.len(model)==0){ <askrefused("no_local_model";"no local model is installed, so nothing was asked";"";"") };
+  if(str.len(model)==0){ <askrefused(listing;"no_local_model";"no local model is installed, so nothing was asked";"";"") };
   let sent=body(model;rs;asg);
   let check=nd.checkname(nd.valuesfound(sent;model;referencecells(txs)));
   if(!str.eq(check;"sentinel_pass")){
-    <askrefused(check;"the question was checked against the statement and not sent";"";model)
+    <askrefused(lgr.refused(listing;askpurpose();"POST";url;check);check;"the question was checked against the statement and not sent";"";model)
   }el{};
-  let text=nd.responseof(xport.post("\(base)/api/generate";sent;@()));
-  if(str.len(text)==0){ <askrefused("model_failed";"the local model returned no text";sent;model) };
+  let p=lgr.post(listing;askpurpose();url;sent;txs;rs.categories);
+  let text=nd.responseof(p.reply);
+  if(str.len(text)==0){ <askrefused(p.ledger;"model_failed";"the local model returned no text";sent;model) };
   let rules=parserules(text);
   let cats=parsecategories(text);
-  if(rules.len==0 && cats.len==0){ <askrefused("no_suggestions";"the model's answer held no category or rule line";sent;model) };
-  <$catask{ok:true;refusal:"";reason:"";sent:sent;model:model;categories:cats;suggestions:rules}
+  if(rules.len==0 && cats.len==0){ <askrefused(p.ledger;"no_suggestions";"the model's answer held no category or rule line";sent;model) };
+  <$catask{ok:true;refusal:"";reason:"";sent:sent;model:model;categories:cats;suggestions:rules;ledger:p.ledger}
 };
 
 (* Add the model's rules to the end of the rule set, numbered, still suggested and disabled, so
