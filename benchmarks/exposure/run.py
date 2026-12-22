@@ -44,6 +44,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import pathlib
 import random
 import sys
@@ -348,12 +349,20 @@ def report(results, mono, p, record: bool) -> int:
         for r in results:
             for axis in ATTACKS:
                 a = r[axis]
+                # Bounds are rounded outwards to the recorded precision, never widened to fit:
+                # an estimate outside its own interval is refused, not repaired (VM1.3b).
+                lo = math.floor(a["risk_lo"] * 1e4) / 1e4
+                hi = math.ceil(a["risk_hi"] * 1e4) / 1e4
+                if not lo <= round(a["risk"], 4) <= hi:
+                    print(f"NOT RECORDED {r['component']}/dose{r['dose']}/{axis}: risk "
+                          f"{a['risk']:+.4f} outside its bootstrap interval [{lo}, {hi}]")
+                    continue
                 m = result_sink.Measurement(
                     metric=f"exposure_risk_{axis}", value=round(a["risk"], 4), units="risk",
                     workload=f"{WORKLOAD}/{r['component']}/dose{r['dose']}", n=a["na"],
                     arm=r["component"], seed=r["seed"],
-                    ci_low=round(min(a["risk_lo"], a["risk"]), 4),
-                    ci_high=round(max(a["risk_hi"], a["risk"]), 4),
+                    ci_low=lo,
+                    ci_high=hi,
                     ci_method=f"percentile-bootstrap-{p['bootstrap']}-over-targets",
                     notes=(f"r_train {a['r_train']:.4f}±{a['d_train']:.4f}, r_control "
                            f"{a['r_control']:.4f}±{a['d_control']:.4f}, r_naive {a['r_naive']:.4f} "
