@@ -59,7 +59,7 @@ class FakeModel:
             self.errors -= 1
             raise hn.ModelError("503")
         if prompt.startswith("Rejected:"):
-            return hn.ModelReply("ARTIFACT retry", 10, 5, "provider-reported")
+            return hn.ModelReply("ARTIFACT retry", 10, 5, "provider_reported")
         item = next(i for q, i in self.by_question.items() if f"Q: {q}\n" in prompt)
         if "DATA:" in prompt:
             if self.overflow:

@@ -66,7 +66,9 @@ class ModelReply:
     text: str
     tokens_in: int | None = None
     tokens_out: int | None = None
-    tokens_source: str = "estimated"      # or "provider-reported" (DA1.1 section 5.3)
+    # DA1.1 section 5.3: provider_reported, local_tokeniser or heuristic. Anything but
+    # provider_reported is an estimate and is labelled one.
+    tokens_source: str = "heuristic"
 
 
 @dataclass(frozen=True)
@@ -85,7 +87,8 @@ class ExecResult:
 
 @dataclass(frozen=True)
 class Dispatch:
-    kind: str                 # "initial", "retry" (model error), "reask" (artifact rejected)
+    kind: str                 # "initial", "retry" (model error), "reask" (artifact rejected),
+                              # "result_return" (a local result sent back to the model, A3)
     bytes_out: int
     tokens_in: int | None
     tokens_out: int | None
