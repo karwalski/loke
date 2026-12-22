@@ -27,6 +27,18 @@ t=$nerscan{
   nerhits:@$piientity
 };
 
+(* MK6.17. A text folded for the loose search, and what place answers; see place below. *)
+t=$nerfolded{
+  codes:@i64;
+  starts:@i64;
+  size:i64
+};
+
+t=$nerplaced{
+  hits:@$piientity;
+  unplaced:i64
+};
+
 f=new(ollamaurl:str;modelid:str):$nerclient{
   <$nerclient{ollamaurl:ollamaurl;modelid:modelid}
 };
@@ -202,3 +214,169 @@ f=detectentities(client:$nerclient;text:str):@$piientity!$lokeerr{
   <$err($networkerr("ner detect_entities: no usable answer from Ollama /api/chat"))
 };
 
+
+(* ── MK6.17: placing what the model reported ──────────────────────────────────────
+
+   The model reports VALUES only (start and end 0), and core.privacy.placeholder.applytotext
+   replaces a value wherever it occurs verbatim. A value that is not in the text character for
+   character (whitespace collapsed or a line break where the text has a space, a curly quote
+   straightened, an accented name in the other Unicode normal form, another case) replaced
+   nothing and was counted nowhere, so the run went on as if the layer had found nothing there
+   while the entity was still in the clear. Measured 2026-12-22 with the recorder's NER reply
+   ("Jane Citizen") against "Jane  Citizen called" (two spaces): the run was forwarded with
+   "Jane  Citizen" in it (tests/unit/privacy/test_ner_placement.tk).
+
+   Decided 2026-12-22: a value not found verbatim is searched for again, loosely, and the text
+   it matches is masked; a value still not found is UNPLACED, and an unplaced span refuses the
+   run, as the Presidio and privacy-filter layers' do (F3b.3, MK6.16). The loose comparison
+   folds both sides the same way, byte by byte:
+     - any run of whitespace (space, tab, CR, LF, no-break space) is one space, and leading or
+       trailing whitespace of the value is dropped
+     - the curly quotes U+2018/U+2019 are ' and U+201C/U+201D are "
+     - ASCII letters are lower case, and the accented Latin-1 letters (U+00C0 to U+00FF) are
+       their base letter, lower case
+     - a combining mark (U+0300 to U+036F) is dropped, so a decomposed "é" (e and U+0301) folds
+       as the precomposed one does
+   Every match in the text is masked, each by the exact text it spans, so a placeholder
+   restores what the user wrote. A value found verbatim is masked verbatim, as before, and not
+   searched for loosely: a case-folded search for a short value would mask ordinary words
+   (an "US" mask in "tell us"), which is a cost a value the model did copy exactly does not
+   need to pay. *)
+
+f=iswhitespace(c:i64):bool{
+  <c==32 || c==9 || c==10 || c==13
+};
+
+(* The base letter of a Latin-1 Supplement letter, from its second UTF-8 byte (the first is
+   0xC3), lower case; 0 for the few with no single base letter (multiplication and division
+   signs, thorn, eszett), which are then kept as they are. *)
+f=latinbase(b:i64):i64{
+  let lo=if(b>=160){b-32}el{b};
+  if(lo>=128 && lo<=133){ <97 }el{};
+  if(lo==134){ <97 }el{};
+  if(lo==135){ <99 }el{};
+  if(lo>=136 && lo<=139){ <101 }el{};
+  if(lo>=140 && lo<=143){ <105 }el{};
+  if(lo==144){ <100 }el{};
+  if(lo==145){ <110 }el{};
+  if(lo>=146 && lo<=150){ <111 }el{};
+  if(lo==152){ <111 }el{};
+  if(lo>=153 && lo<=156){ <117 }el{};
+  if(lo==157 || b==191){ <121 }el{};
+  <0
+};
+
+(* The folded form of s: one code per folded character and the byte offset in s where it
+   starts. A character's text runs to the next one's start (or the end of s), so a dropped
+   combining mark and the rest of a collapsed run of whitespace belong to the one before. *)
+f=fold(s:str):$nerfolded{
+  let n=str.len(s) as i64;
+  let codes=mut.@();
+  let starts=mut.@();
+  let b=mut.0;
+  lp(let k=0;b<n;k=k+1){
+    let c=str.charat(s;b);
+    let c1=if(b+1<n){str.charat(s;b+1)}el{0};
+    let c2=if(b+2<n){str.charat(s;b+2)}el{0};
+    let code=mut.c;
+    let width=mut.1;
+    let nbsp=c==194 && c1==160;
+    if(nbsp){ width=2 }el{};
+    if(c>=65 && c<=90){ code=c+32 }el{};
+    if(c==195 && c1>=128 && c1<=191){
+      width=2;
+      let base=latinbase(c1);
+      code=if(base>0){base}el{195*256+c1}
+    }el{};
+    if(c==226 && c1==128 && (c2==152 || c2==153)){ code=39; width=3 }el{};
+    if(c==226 && c1==128 && (c2==156 || c2==157)){ code=34; width=3 }el{};
+    let combining=(c==204 && c1>=128) || (c==205 && c1>=128 && c1<=175);
+    if(combining){ width=2 }el{};
+    if(iswhitespace(c) || nbsp){ code=32 }el{};
+    if(!combining && !(code==32 && codes.len>0 && codes.get(codes.len-1)==32)){
+      codes=codes.push(code);
+      starts=starts.push(b)
+    }el{};
+    b=b+width
+  };
+  <$nerfolded{codes:codes;starts:starts;size:n}
+};
+
+(* Where folded character i's text ends in the folded string's source. *)
+f=endof(f:$nerfolded;i:i64):i64{
+  if(i+1<f.starts.len){ <f.starts.get(i+1) }el{};
+  <f.size
+};
+
+(* The folded value with a leading and trailing space removed. *)
+f=trimmed(codes:@i64):@i64{
+  let from=mut.0;
+  let to=mut.codes.len;
+  if(to>0 && codes.get(0)==32){ from=1 }el{};
+  if(to>from && codes.get(to-1)==32){ to=to-1 }el{};
+  <codes.slice(from;to)
+};
+
+f=matchesat(hay:@i64;at:i64;needle:@i64):bool{
+  if(at+needle.len>hay.len){ <false }el{};
+  let ok=mut.true;
+  lp(let j=0;j<needle.len && ok;j=j+1){
+    if(hay.get(at+j)!=needle.get(j)){ ok=false }el{}
+  };
+  <ok
+};
+
+(* acc with one entity added for every distinct span of text whose folded form is e's value,
+   each with the text it spans as its value. *)
+f=loosehits(text:str;e:$piientity;acc:@$piientity):@$piientity{
+  let hay=fold(text);
+  let needle=trimmed(fold(e.value).codes);
+  let out=mut.acc;
+  let spans=mut.@();
+  if(needle.len==0){ <out }el{};
+  let i=mut.0;
+  lp(let k=0;i+needle.len<=hay.codes.len;k=k+1){
+    if(matchesat(hay.codes;i;needle)){
+      let span=mt str.slice(text;hay.starts.get(i);endof(hay;i+needle.len-1)){$ok:v v;$err:x ""};
+      if(str.len(span)>0 && !contains(spans;span)){
+        spans=spans.push(span);
+        out=out.push(withvalue(e;span))
+      }el{};
+      i=i+needle.len
+    }el{
+      i=i+1
+    }
+  };
+  <out
+};
+
+f=contains(xs:@str;x:str):bool{
+  let seen=mut.false;
+  lp(let i=0;i<xs.len;i=i+1){
+    if(str.eq(xs.get(i);x)){ seen=true }el{}
+  };
+  <seen
+};
+
+f=withvalue(e:$piientity;value:str):$piientity{
+  <$piientity{entitytype:e.entitytype;value:value;start:0;end:0;confidence:e.confidence;placeholder:e.placeholder}
+};
+
+(* The model's entities placed in the text: each found verbatim is kept; each found only
+   loosely is kept once per distinct text it matched, with that text as its value; each found
+   nowhere is counted unplaced. *)
+f=place(hits:@$piientity;text:str):$nerplaced{
+  let out=mut.@($piientity);
+  let unplaced=mut.0;
+  lp(let i=0;i<hits.len;i=i+1){
+    let e:$piientity=hits.get(i);
+    if(str.contains(text;e.value)){
+      out=out.push(e)
+    }el{
+      let before=out.len;
+      out=loosehits(text;e;out);
+      if(out.len==before){ unplaced=unplaced+1 }el{}
+    }
+  };
+  <$nerplaced{hits:out;unplaced:unplaced}
+};

@@ -1,0 +1,117 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=test.privacy.nerplacement;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=process:std.process;
+i=ner:core.privacy.ner;
+i=pl:core.privacy.pipeline;
+i=reach:shared.reachability;
+i=sh:shared.types;
+
+(* MK6.17 — a value the NER model reports that is not in the text verbatim is searched for
+   again loosely (whitespace, curly quotes, case, accents and Unicode normal form) and the
+   text it matches is masked; a value still not found is UNPLACED and the run is refused, as
+   the Presidio and privacy-filter layers' unplaced spans refuse it (F3b.3, MK6.16).
+
+   The pipeline half is driven against scripts/lib/http_recorder.py in its default mode,
+   whose NER reply is always "Jane Citizen" (the recorder's NER constant). Measured
+   2026-12-22 before the change, with this test: "Jane  Citizen called" (two spaces) was
+   forwarded with the name in the clear, and "Nobody called" was forwarded as if the layer
+   had found nothing. *)
+
+f=readfile(p:str):str{
+  <mt file.read(p) { $ok:v v; $err:e "" }
+};
+
+f=pause():i64{
+  let hd=mt process.spawn(@("sleep";"0.1")) { $ok:h h; $err:e 0 };
+  if(hd==0){}el{ process.wait(hd); };
+  <0
+};
+
+f=waitport(portfile:str):str{
+  let p=mut."";
+  lp(let k=0;k<100 && str.len(p)==0;k=k+1){
+    p=readfile(portfile);
+    if(str.len(p)==0){ pause() }el{}
+  };
+  <p
+};
+
+f=person(value:str):$piientity{
+  <$piientity{entitytype:"PERSON";value:value;start:0;end:0;confidence:0.85;placeholder:""}
+};
+
+f=placed(value:str;text:str):$nerplaced{
+  <ner.place(@(person(value));text)
+};
+
+f=valueof(p:$nerplaced;i:i64):str{
+  if(i<p.hits.len){
+    let e:$piientity=p.hits.get(i);
+    <e.value
+  }el{};
+  <""
+};
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+
+  (* ── ner.place ──────────────────────────────────────────────────────────── *)
+  let v=placed("Jane Citizen";"Jane Citizen called");
+  if(t.assert(v.hits.len==1 && v.unplaced==0 && str.eq(valueof(v;0);"Jane Citizen");"a verbatim value is kept as it is")){pass=pass+1}el{fail=fail+1};
+
+  let ws=placed("Jane Citizen";"Then Jane  Citizen called");
+  if(t.assert(ws.unplaced==0 && str.eq(valueof(ws;0);"Jane  Citizen");"two spaces where the value has one: the text's span is masked")){pass=pass+1}el{fail=fail+1};
+  let nl=placed("Jane Citizen";"Then Jane\nCitizen called");
+  if(t.assert(nl.unplaced==0 && str.eq(valueof(nl;0);"Jane\nCitizen");"a line break where the value has a space")){pass=pass+1}el{fail=fail+1};
+  let lead=placed(" Jane Citizen ";"Jane Citizen, called");
+  if(t.assert(lead.unplaced==0 && str.eq(valueof(lead;0);"Jane Citizen");"leading and trailing whitespace of the value is dropped")){pass=pass+1}el{fail=fail+1};
+  let q=placed("Siobhan D'Souza";"Ask Siobhan D\xe2\x80\x99Souza today");
+  if(t.assert(q.unplaced==0 && str.eq(valueof(q;0);"Siobhan D\xe2\x80\x99Souza");"a curly apostrophe in the text, a straight one in the value")){pass=pass+1}el{fail=fail+1};
+  let c=placed("Jane Citizen";"then JANE CITIZEN called");
+  if(t.assert(c.unplaced==0 && str.eq(valueof(c;0);"JANE CITIZEN");"another case")){pass=pass+1}el{fail=fail+1};
+  let nfd=placed("Jos\xc3\xa9 Mu\xc3\xb1oz";"Write to Jose\xcc\x81 Mun\xcc\x83oz soon");
+  if(t.assert(nfd.unplaced==0 && str.eq(valueof(nfd;0);"Jose\xcc\x81 Mun\xcc\x83oz");"a precomposed value matches the decomposed text, combining marks included in the span")){pass=pass+1}el{fail=fail+1};
+  let nfc=placed("Jose\xcc\x81";"Write to Jos\xc3\xa9 soon");
+  if(t.assert(nfc.unplaced==0 && str.eq(valueof(nfc;0);"Jos\xc3\xa9");"and a decomposed value the precomposed text")){pass=pass+1}el{fail=fail+1};
+  let two=placed("Jane Citizen";"Jane  Citizen met jane citizen");
+  if(t.assert(two.unplaced==0 && two.hits.len==2;"each distinct span the value matches loosely is masked (got \(two.hits.len))")){pass=pass+1}el{fail=fail+1};
+  let none=placed("Mary Smith";"Jane Citizen called");
+  if(t.assert(none.unplaced==1 && none.hits.len==0;"a value found nowhere is unplaced")){pass=pass+1}el{fail=fail+1};
+  let some=ner.place(@(person("Jane Citizen");person("Mary Smith"));"Jane Citizen called");
+  if(t.assert(some.hits.len==1 && some.unplaced==1;"one placed and one not are counted apart")){pass=pass+1}el{fail=fail+1};
+
+  (* ── The pipeline, with the recorder as the NER model ─────────────────────── *)
+  let hex:str=str.randhex(8);
+  let base="/tmp/loke_nerplace_\(hex)";
+  let logp="\(base).log";
+  let rec=mt process.spawn(@("python3";"scripts/lib/http_recorder.py";logp;"\(base).port")) { $ok:h h; $err:e 0 };
+  let port=waitport("\(base).port");
+  if(t.assert(rec!=0 && str.len(port)>0;"the recorder came up")){pass=pass+1}el{fail=fail+1};
+  let url="http://127.0.0.1:\(port)";
+  let cfgner=pl.newconfig(reach.deadurl();url);
+
+  let spaced=pl.runforward("Then Jane  Citizen called back";"";cfgner);
+  if(t.assert(str.contains(readfile(logp);"POST /api/chat");"the NER request arrived")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(pl.issafetoforward(spaced);"a run whose NER value matches loosely is forwarded")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!str.contains(spaced.result.anonymised;"Jane") && !str.contains(spaced.result.anonymised;"Citizen");"with the name masked (got: \(spaced.result.anonymised))")){pass=pass+1}el{fail=fail+1};
+
+  let invented=pl.runforward("Nobody called back";"";cfgner);
+  if(t.assert(invented.unplaced==1 as u32;"a NER value in no form in the text is counted unplaced")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!pl.issafetoforward(invented);"and the run is refused")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(pl.refusalreason(invented);"could not be located");"saying why (got: \(pl.refusalreason(invented)))")){pass=pass+1}el{fail=fail+1};
+
+  let exact=pl.runforward("Jane Citizen called back";"";cfgner);
+  if(t.assert(pl.issafetoforward(exact) && !str.contains(exact.result.anonymised;"Jane Citizen");"control: a verbatim value is masked and forwarded as before")){pass=pass+1}el{fail=fail+1};
+
+  if(rec!=0){ process.kill(rec); process.wait(rec); }el{};
+  file.delete(logp);
+  file.delete("\(base).port");
+  <fail
+};
