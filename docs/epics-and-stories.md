@@ -1108,7 +1108,7 @@ hand-edit produced a set of numbers that disagreed with them.*
 
 | Layer | Epics | Stories | Done | Partial | Reopened | Blocked | Queued | Superseded | On hold | Not started |
 |---|---|---|---|---|---|---|---|---|---|---|
-| FOUNDATION LAYER | 10 | 96 | 83 | 8 | 4 | — | — | — | — | 1 |
+| FOUNDATION LAYER | 10 | 96 | 83 | 10 | 2 | — | — | — | — | 1 |
 | PLATFORM LAYER | 6 | 32 | 32 | — | — | — | — | — | — | — |
 | APPLICATION LAYER | 6 | 27 | 27 | — | — | — | — | — | — | — |
 | ACCOUNTABLE AI SYSTEMS LAYER | 3 | 11 | 10 | 1 | — | — | — | — | — | — |
@@ -1119,12 +1119,12 @@ hand-edit produced a set of numbers that disagreed with them.*
 | DEMO LAYER — moke | 7 | 82 | 82 | — | — | — | — | — | — | — |
 | Epic T: Test Suite | 14 | 67 | 46 | 1 | — | 19 | — | — | — | 1 |
 | SUMMARY | 2 | 20 | 20 | — | — | — | — | — | — | — |
-| TOOLCHAIN | 1 | 74 | 60 | 3 | — | 4 | — | 1 | — | 6 |
-| DEMO LAYER — moke: DATASETS AND PERSONAL USE | 3 | 43 | 26 | 11 | — | — | — | — | — | 6 |
+| TOOLCHAIN | 1 | 74 | 60 | 4 | — | 4 | — | 1 | — | 5 |
+| DEMO LAYER — moke: DATASETS AND PERSONAL USE | 3 | 43 | 27 | 11 | — | — | — | — | — | 5 |
 | AUDIT-DRIVEN GAPS | 5 | 47 | 44 | 2 | 1 | — | — | — | — | — |
-| NO-CUSTODY ARCHITECTURE | 4 | 41 | 35 | 1 | — | — | — | — | — | 5 |
-| VERIFICATION PROGRAMME | 14 | 164 | 142 | 9 | — | 7 | — | — | — | 6 |
-| **Total** | **88** | **823** | **722** | **34** | **6** | **33** | — | **1** | — | **27** |
+| NO-CUSTODY ARCHITECTURE | 4 | 41 | 35 | 4 | — | — | — | — | — | 2 |
+| VERIFICATION PROGRAMME | 14 | 164 | 142 | 13 | — | 7 | — | — | — | 2 |
+| **Total** | **88** | **823** | **725** | **48** | **3** | **30** | — | **1** | — | **16** |
 
 **By epic — every epic in the document, so none can be absent**
 
@@ -1191,10 +1191,10 @@ hand-edit produced a set of numbers that disagreed with them.*
 | T14 | 1 | 3 | 3 | — | — | — | — | — | — | — |
 | MK8 | 1 | 10 | 10 | — | — | — | — | — | — | — |
 | MK9 | 1 | 10 | 10 | — | — | — | — | — | — | — |
-| F10 | 1 | 74 | 60 | 3 | — | 4 | — | 1 | — | 6 |
+| F10 | 1 | 74 | 60 | 4 | — | 4 | — | 1 | — | 5 |
 | MK19 | 1 | 11 | 9 | 1 | — | — | — | — | — | 1 |
 | MK20 | 1 | 7 | 7 | — | — | — | — | — | — | — |
-| MK21 | 1 | 25 | 10 | 10 | — | — | — | — | — | 5 |
+| MK21 | 1 | 25 | 11 | 10 | — | — | — | — | — | 4 |
 | GA1 | 1 | 17 | 16 | 1 | — | — | — | — | — | — |
 | GA2 | 1 | 7 | 5 | 1 | 1 | — | — | — | — | — |
 | GA3 | 1 | 7 | 7 | — | — | — | — | — | — | — |
@@ -1202,11 +1202,11 @@ hand-edit produced a set of numbers that disagreed with them.*
 | T15 | 1 | 10 | 10 | — | — | — | — | — | — | — |
 | NC1 | 1 | 14 | 13 | 1 | — | — | — | — | — | — |
 | DA1 | 1 | 10 | 10 | — | — | — | — | — | — | — |
-| EM1 | 1 | 5 | 2 | — | — | — | — | — | — | 3 |
-| PL1 | 1 | 12 | 10 | 1 | — | — | — | — | — | 1 |
+| EM1 | 1 | 5 | 2 | 1 | — | — | — | — | — | 2 |
+| PL1 | 1 | 12 | 10 | 2 | — | — | — | — | — | — |
 | VM1 | 1 | 19 | 17 | 2 | — | — | — | — | — | — |
 | CB1 | 1 | 7 | 2 | 4 | — | — | — | — | — | 1 |
-| AD1 | 1 | 8 | 6 | 1 | — | — | — | — | — | 1 |
+| AD1 | 1 | 8 | 6 | 2 | — | — | — | — | — | — |
 | GA5 | 1 | 30 | 28 | — | — | 2 | — | — | — | — |
 | RG1 | 1 | 13 | 11 | 2 | — | — | — | — | — | — |
 | RS | 1 | 4 | 4 | — | — | — | — | — | — | — |
@@ -1218,7 +1218,7 @@ hand-edit produced a set of numbers that disagreed with them.*
 | BG1 | 1 | 6 | 6 | — | — | — | — | — | — | — |
 | LS1 | 1 | 34 | 31 | 3 | — | — | — | — | — | — |
 | RV1 | 1 | 10 | 10 | — | — | — | — | — | — | — |
-| **Total** | **88** | **823** | **722** | **34** | **6** | **33** | — | **1** | — | **27** |
+| **Total** | **88** | **823** | **725** | **48** | **3** | **30** | — | **1** | — | **16** |
 
 Rows parsed: **823**, across **88** epics and **16** level-1 headings.
 
