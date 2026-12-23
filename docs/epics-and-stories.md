@@ -1109,7 +1109,7 @@ hand-edit produced a set of numbers that disagreed with them.*
 
 | Layer | Epics | Stories | Done | Partial | Reopened | Blocked | Queued | Superseded | On hold | Not started |
 |---|---|---|---|---|---|---|---|---|---|---|
-| FOUNDATION LAYER | 10 | 96 | 83 | 10 | 2 | — | — | — | — | 1 |
+| FOUNDATION LAYER | 10 | 97 | 83 | 11 | 2 | — | — | — | — | 1 |
 | PLATFORM LAYER | 6 | 32 | 32 | — | — | — | — | — | — | — |
 | APPLICATION LAYER | 6 | 27 | 27 | — | — | — | — | — | — | — |
 | ACCOUNTABLE AI SYSTEMS LAYER | 3 | 11 | 10 | 1 | — | — | — | — | — | — |
@@ -1125,7 +1125,7 @@ hand-edit produced a set of numbers that disagreed with them.*
 | AUDIT-DRIVEN GAPS | 5 | 47 | 44 | 2 | 1 | — | — | — | — | — |
 | NO-CUSTODY ARCHITECTURE | 4 | 41 | 35 | 4 | — | — | — | — | — | 2 |
 | VERIFICATION PROGRAMME | 14 | 164 | 142 | 13 | — | 7 | — | — | — | 2 |
-| **Total** | **88** | **823** | **725** | **48** | **3** | **30** | — | **1** | — | **16** |
+| **Total** | **88** | **824** | **725** | **49** | **3** | **30** | — | **1** | — | **16** |
 
 **By epic — every epic in the document, so none can be absent**
 
@@ -1219,7 +1219,7 @@ hand-edit produced a set of numbers that disagreed with them.*
 | BG1 | 1 | 6 | 6 | — | — | — | — | — | — | — |
 | LS1 | 1 | 34 | 31 | 3 | — | — | — | — | — | — |
 | RV1 | 1 | 10 | 10 | — | — | — | — | — | — | — |
-| **Total** | **88** | **823** | **725** | **48** | **3** | **30** | — | **1** | — | **16** |
+| **Total** | **88** | **824** | **725** | **49** | **3** | **30** | — | **1** | — | **16** |
 
 Rows parsed: **824**, across **88** epics and **16** level-1 headings.
 
