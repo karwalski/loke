@@ -8,36 +8,35 @@ loke is a locally-run intelligence layer between users and external LLMs. It int
 
 - **Language:** toke (compiles to native binary via ooke)
 - **Framework:** ooke ([github.com/karwalski/ooke](https://github.com/karwalski/ooke)) — lightweight CMS and web application framework, compiles to a single native binary with no external runtime dependencies
-- **Build System:** ooke (`ooke.toml`) — replaces pnpm/TypeScript monorepo
+- **Build:** `scripts/build_loke.sh` and `scripts/build_trees.sh`, at the versions pinned in `TOOLCHAIN.lock`
 - **App Shell:** ooke native binary with web view (browser mode) — replaces Electron
 - **Platform:** macOS first, Windows planned
 - **License:** Apache 2.0
 
-> **Note:** ooke is in Phase 1 development. Foundation layer work is on hold pending ooke readiness. See `docs/epics-and-stories.md` Foundation layer for detail.
-
 ## Project Structure
 
 ```
-src/                   # toke source files
-├── core/              # Shared engine: privacy, router, optimizer, cache, storage, audit,
-│                      #   governance gateway, agent framework, memory palace
-├── browser/           # Browser mode (ooke web view shell)
-├── cli/               # Terminal mode and coding LLM proxy
+packages/
+├── core/              # Shared engine: privacy, router, optimiser, cache, storage, audit,
+│                      #   governance, agents, memory
+├── browser/           # loke server and browser mode (port 11430)
+├── cli/               # Command line and proxy (port 11431)
+├── moke/              # Demo application (port 11432)
 ├── mcp-toke/          # toke MCP server
-├── mcp-broker/        # MCP broker for intermediary routing
-└── shared/            # Shared types, utilities, configuration
-ooke.toml              # ooke project configuration
+├── mcp-broker/        # MCP broker
+├── privacy-filter/    # Optional Python sidecar
+└── shared/            # Shared types, configuration, logging
+src/                   # Legacy tree: type-checked, not shipped (F10.12)
 ```
 
 ## Key Commands
 
-*(Will be confirmed once ooke build system is stable)*
-
 ```bash
-ooke dev               # Start development server
-ooke build             # Production build — single native binary output
-ooke test              # Run toke test suite
-ooke lint              # Lint toke source
+export TOKE_DIR=... OOKE_DIR=...          # checkouts at the TOOLCHAIN.lock pins
+scripts/build_loke.sh                     # server
+scripts/build_trees.sh <loke-cli|moke>    # command line, demo
+scripts/run_tests.sh                      # test suite
+scripts/quality-gate.sh                   # full gate; --step checks for static checks only
 ```
 
 ## Code Conventions
@@ -54,8 +53,8 @@ The core engine (privacy, router, optimiser, MCP) is mode-agnostic — shared be
 
 Two data paths, and the distinction matters when writing code:
 
-1. **No-custody (intended primary, epic NC1, not yet built):** schema profile + intent out → the model returns an executable artifact → loke validates it and executes it locally against data that never leaves the device.
-2. **Redact and forward (what runs today):** privacy filter → token optimiser → router → provider → response restoration.
+1. **No-custody (intended primary, epic NC1, partly built):** schema profile + intent out → the model returns an executable artifact → loke validates it and executes it locally against data that never leaves the device. Dispatch and local execution exist; no page yet runs a returned artifact.
+2. **Redact and forward (carries most requests today):** privacy filter → token optimiser → router → provider → response restoration.
 
 Path 2 is a fallback, not the destination. Do not describe it as loke's architecture in user-facing
 text, and do not present the no-custody flow as novel — it is standard practice in text-to-SQL and
@@ -82,6 +81,6 @@ External integrations (Ollama, Presidio, LLMLingua, RouteLLM) are all called via
 ## Key Documents
 
 - `docs/design-principles.md` — Human-centred design principles
-- `docs/epics-and-stories.md` — Full epic and story breakdown (Foundation on hold pending ooke)
+- `docs/epics-and-stories.md` — Full epic and story breakdown; finished stories link to `docs/archive/story-evidence/`
 - `docs/architecture.md` — Layered architecture, runtime modes, pipeline data flow
 - `CONTRIBUTING.md` — Development setup and coding standards

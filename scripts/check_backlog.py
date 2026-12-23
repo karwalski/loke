@@ -737,6 +737,33 @@ def check_refs(rows, headings, errors, notes, verbose):
 # Check 7 — figures answerable to the build
 # ---------------------------------------------------------------------------
 
+EVIDENCE_LINK = re.compile(r"\[Evidence\]\(([\w./-]+\.md)#([\w-]+)\)")
+
+
+def evidence_of(row, root, errors):
+    """The row's text in docs/archive/story-evidence/, or "" when it links to none.
+
+    A Done row's evidence was moved there on 2026-12-24, so a check that reads what a row
+    records must read it there too. A link to a missing file or row is an error: the row's
+    evidence would be gone.
+    """
+    m = EVIDENCE_LINK.search(row.summary)
+    if m is None:
+        return ""
+    path = os.path.join(root, os.path.dirname(BACKLOG), m.group(1))
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        begin, end = f"<!-- begin {row.sid} -->", f"<!-- end {row.sid} -->"
+        if begin in text and end in text:
+            return text.split(begin, 1)[1].split(end, 1)[0]
+    errors.append(
+        f"{BACKLOG}:{row.lineno}: row {row.sid} links to evidence in {m.group(1)}, "
+        f"which does not hold it."
+    )
+    return ""
+
+
 def check_ladders(rows, root, errors, warnings, notes, verbose):
     """Errors on contradictions; warnings on discontinuities.
 
@@ -758,7 +785,7 @@ def check_ladders(rows, root, errors, warnings, notes, verbose):
     """
     ladders = collections.defaultdict(list)   # (epic, unit) -> [(a, b, lineno, sid)]
     for r in rows:
-        cell = r.status + " " + r.summary
+        cell = r.status + " " + r.summary + " " + evidence_of(r, root, errors)
         seen_spans = set()
         for which, pat in enumerate(TRANSITION_RES):
           for m in pat.finditer(cell):

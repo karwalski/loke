@@ -11,6 +11,9 @@ says what superseded it.
 | `toke-migrate-issues.md` | [`UPSTREAM.md`](../../UPSTREAM.md) |
 | `progress.json.retired-2026-09-19` | [`epics-and-stories.md`](../epics-and-stories.md) — see below |
 
+`story-evidence/` is different: it holds the full text of Done stories, linked from
+[`epics-and-stories.md`](../epics-and-stories.md), and is still added to.
+
 **Do not file anything from an archived gap document.** All four were re-verified before archiving and
 their gaps had closed; filing them as written would report already-fixed problems upstream.
 
