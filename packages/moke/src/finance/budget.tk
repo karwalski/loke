@@ -25,8 +25,10 @@ i=fc:moke.finance.category;
    The rules, stated once:
    - A month is "YYYY-MM". Coverage is a list of inclusive ISO date periods the statements
      cover; a month is FULL when every day of it is inside some period, PARTIAL when some are,
-     NONE otherwise. coverageof gives the single period from the earliest to the latest
-     transaction, which is what a caller without stated statement periods should pass.
+     NONE otherwise. coverageof gives each statement's period from its earliest to its latest
+     transaction, which is all the transactions alone can show: a gap between two statements is
+     not covered, and nor are days before a statement's first transaction or after its last,
+     unless the caller adds the period the statement states.
    - Spend is the sum of DEBITS (amountcents below 0) as positive cents; a credit is never
      spend, so refunds and income do not net it down. Because of that, known spend can only
      grow as missing data arrives, which is what lets an unresolved month still be called
@@ -161,9 +163,57 @@ f=monthof(iso:str):str{
 
 (* ── Coverage ──────────────────────────────────────────────────────────────────────── *)
 
-(* The single period from the earliest to the latest dated transaction; empty when none has a
-   readable date. *)
+(* cover with one more period, joined to any it overlaps or adjoins. *)
+f=withperiod(cover:@$period;added:$period):@$period{
+  let from=mut.added.from;
+  let to=mut.added.to;
+  let out=mut.@();
+  lp(let i=0;i<cover.len;i=i+1){
+    let p:$period=cover.get(i);
+    if(dayno(p.from)<=dayno(to)+1 && dayno(p.to)>=dayno(from)-1){
+      if(dayno(p.from)<dayno(from)){from=p.from}el{};
+      if(dayno(p.to)>dayno(to)){to=p.to}el{}
+    }el{out=out.push(p)}
+  };
+  <out.push($period{from:from;to:to})
+};
+
+(* Each import's period from its earliest to its latest dated transaction, overlapping and
+   adjoining ones joined; empty when no date is readable. Imports are told apart by
+   ft.importsof. Pass every imported transaction, those deduplication hid included (a
+   moke.finance.dedup $session's all): without them a statement's period is understated. *)
 f=coverageof(txs:@$transaction):@$period{
+  <coverageofimports(txs;ft.importsof(txs))
+};
+
+(* The same, with each transaction's import number given, index-aligned with txs. Numbers that
+   do not cover txs are not used. *)
+f=coverageofimports(txs:@$transaction;given:@i64):@$period{
+  let imports:@i64=if(given.len==txs.len){given}el{ft.importsof(txs)};
+  let cover:@$period=mut.@();
+  let done:@i64=mut.@();
+  lp(let i=0;i<imports.len;i=i+1){
+    let id=imports.get(i);
+    let seen=mut.false;
+    lp(let k=0;k<done.len;k=k+1){
+      if(done.get(k)==id){seen=true}el{}
+    };
+    if(!seen){
+      done=done.push(id);
+      let mine=mut.@();
+      lp(let j=i;j<txs.len;j=j+1){
+        if(imports.get(j)==id){mine=mine.push(txs.get(j))}el{}
+      };
+      let span=spanof(mine);
+      if(span.len==1){cover=withperiod(cover;span.get(0))}el{}
+    }el{}
+  };
+  <cover
+};
+
+(* One import's period from its earliest to its latest dated transaction; empty when none has a
+   readable date. *)
+f=spanof(txs:@$transaction):@$period{
   let lo=mut.0-1;
   let hi=mut.0-1;
   let lod=mut."";
@@ -549,21 +599,61 @@ f=findrecurring(txs:@$transaction):@$recurring{
 
 (* ── Projection ────────────────────────────────────────────────────────────────────── *)
 
-(* The balance after the latest-dated transaction (the last in list order on that date):
-   resolved when it states one, unresolved when the statement has no balance column, no-data
+(* The last transaction of the latest day of one import, as an index into day (that day's rows,
+   in statement order); -1 when it cannot be known. The day's running balances decide when they
+   follow in one direction only; otherwise the order the import's dates run in. *)
+f=lastofday(all:@$transaction;day:@$transaction):i64{
+  if(day.len<2){<(day.len as i64)-1}el{};
+  let down=ft.chainbreaks(day;false);
+  let up=ft.chainbreaks(day;true);
+  let order=mut.ft.dateorder(all);
+  if(down==0 && up>0){order="oldest"}el{};
+  if(up==0 && down>0){order="newest"}el{};
+  if(str.eq(order;"oldest")){<(day.len as i64)-1}el{};
+  if(str.eq(order;"newest")){<0}el{};
+  <0-1
+};
+
+(* The balance after the last transaction of the latest date, whether the statement lists the
+   oldest or the newest first. Unresolved when that row states no balance, when the order of the
+   day's rows cannot be known, or when two statements end that day on different balances; no-data
    when there are no dated transactions. *)
 f=latestbalance(txs:@$transaction):$financefigure{
+  let label="latest balance";
   let best=mut.0-1;
-  let at=mut.0-1;
   lp(let i=0;i<txs.len;i=i+1){
-    let tx:$transaction=txs.get(i);
-    let d=dayno(tx.date);
-    if(d>=0 && d>=best){best=d;at=i}el{}
+    let d=dayno(txs.get(i).date);
+    if(d>best){best=d}el{}
   };
-  if(at<0){<fc.nodatafigure("latest balance";"no dated transactions")}el{};
-  let tx:$transaction=txs.get(at);
-  if(!tx.hasbalance){<fc.unresolvedfigure("latest balance";"the statement states no running balance")}el{};
-  <fc.resolvedfigure("latest balance";tx.balancecents;"the running balance after the latest transaction")
+  if(best<0){<fc.nodatafigure(label;"no dated transactions")}el{};
+  let imports=ft.importsof(txs);
+  let lastid=mut.0;
+  lp(let i=0;i<imports.len;i=i+1){
+    if(imports.get(i)>lastid){lastid=imports.get(i)}el{}
+  };
+  let ends=mut.0;
+  let cents=mut.0;
+  lp(let id=0;id<=lastid;id=id+1){
+    let mine=mut.@();
+    let day=mut.@();
+    lp(let j=0;j<txs.len;j=j+1){
+      if(imports.get(j)==id){
+        let tx:$transaction=txs.get(j);
+        mine=mine.push(tx);
+        if(dayno(tx.date)==best){day=day.push(tx)}el{}
+      }el{}
+    };
+    if(day.len>0){
+      let at=lastofday(mine;day);
+      if(at<0){<fc.unresolvedfigure(label;"the order of the latest day's transactions cannot be known")}el{};
+      let end:$transaction=day.get(at);
+      if(!end.hasbalance){<fc.unresolvedfigure(label;"the statement states no running balance")}el{};
+      if(ends>0 && end.balancecents!=cents){<fc.unresolvedfigure(label;"two statements end on the latest day with different balances")}el{};
+      ends=ends+1;
+      cents=end.balancecents
+    }el{}
+  };
+  <fc.resolvedfigure(label;cents;"the running balance after the latest transaction")
 };
 
 (* n divided by d (d above 0), rounded half away from zero. *)
