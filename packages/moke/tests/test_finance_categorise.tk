@@ -13,6 +13,8 @@ i=mp:moke.finance.mapping;
 i=ci:moke.finance.csvimport;
 i=fs:moke.finance.structure;
 i=cg:moke.finance.categorise;
+i=lgr:moke.finance.ledger;
+i=nd:core.nocustody.dispatch;
 
 (* MK21.7 - categorisation without disclosure, against the production moke.finance.categorise.
 
@@ -102,6 +104,10 @@ f=merchantsin(s:str;txs:@$transaction):i64{
   <found
 };
 
+f=shoptx(merchant:str):$transaction{
+  <$transaction{date:"2026-06-30";amountcents:0-6137;merchant:merchant;description:merchant;balancecents:0;hasbalance:false;currency:"";rowindex:0;source:ft.noloc();path:"csv";confidence:1.0;mergenote:"";mergedfrom:@()}
+};
+
 f=main():i64{
   let pass=mut.0;
   let fail=mut.0;
@@ -150,13 +156,28 @@ f=main():i64{
   let a5=cg.assign(rs5;none;txs);
   let s5:$categoryassignment=a5.get(si);
   if(t.assert(str.eq(s5.how;"none");"an edit to exact match no longer matches the longer merchant")){pass=pass+1}el{fail=fail+1};
-  let ov=cg.setoverride(none;si;"health");
+  let ov=cg.setoverride(rs0;none;si;"health");
   let a6=cg.assign(rs1;ov;txs);
   let s6:$categoryassignment=a6.get(si);
   if(t.assert(str.eq(s6.how;"user") && str.eq(s6.category;"health") && s6.ruleid.len==0;"a user override beats every rule")){pass=pass+1}el{fail=fail+1};
   let a7=cg.assign(rs1;cg.clearoverride(ov;si);txs);
   let s7:$categoryassignment=a7.get(si);
   if(t.assert(str.eq(s7.how;"rule");"clearing the override returns the transaction to the rules")){pass=pass+1}el{fail=fail+1};
+
+  (* ── MK21.23: one spelling per category ───────────────────────────────────────────── *)
+  let cased=cg.addrule(rs0;"uber";"prefix";" Transport ");
+  let cr:$categoryrule=cased.rules.get(0);
+  if(t.assert(cased.rules.len==1 && str.eq(cr.category;"transport");"a rule keeps the listed spelling of its category")){pass=pass+1}el{fail=fail+1};
+  let recased:$categoryrule=cg.editrule(cased;"r1";"uber";"prefix";"DINING").rules.get(0);
+  if(t.assert(str.eq(recased.category;"dining");"and so does an edited rule")){pass=pass+1}el{fail=fail+1};
+  let oc:$categoryassignment=cg.setoverride(rs0;none;si;"Health").get(0);
+  if(t.assert(str.eq(oc.category;"health");"an override keeps the listed spelling")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(cg.setoverride(rs0;none;si;"pets").len==0 && cg.setoverride(rs0;ov;si;"pets").len==1 && cg.overrideproblem(rs0;"pets").len>0 && cg.overrideproblem(rs0;"HEALTH").len==0 && cg.setoverride(rs0;none;si;"").len==1;"an override to a category not in the list is refused")){pass=pass+1}el{fail=fail+1};
+
+  let sug0=$catask{ok:true;refusal:"";reason:"";sent:"";model:"";categories:@();suggestions:@($categoryrule{id:"";pattern:"vet";matchkind:"contains";category:"HEALTH";origin:"suggested";enabled:false};$categoryrule{id:"";pattern:"dog";matchkind:"contains";category:"pets";origin:"suggested";enabled:false});ledger:lgr.newledger()};
+  let ms0=cg.mergesuggestions(rs0;sug0);
+  let ms1=cg.setenabled(cg.addcategory(ms0;"Pets");"r2";true);
+  if(t.assert(str.eq(cg.findrule(ms0;"r1").category;"health") && str.eq(cg.findrule(ms1;"r2").category;"Pets") && ms1.error.len==0;"a suggested rule takes the listed spelling, when merged or when enabled")){pass=pass+1}el{fail=fail+1};
 
   (* ── (b) a whole session against a recorder standing in for the local model ───────── *)
   let dir=testdir();
@@ -212,6 +233,34 @@ f=main():i64{
 
   let cloud=cg.ask("https://api.example.invalid";"";session;before;txs);
   if(t.assert(!cloud.ok && str.eq(cloud.refusal;"not_local") && cloud.sent.len==0;"a model off this machine is refused before anything is built")){pass=pass+1}el{fail=fail+1};
+
+  (* ── MK21.24: loke's own words in the question do not block it, the user's do ─────── *)
+  let words=@("PROPOSE";"program";"Transactions";"transport";"uncategorised";"Personal Budget";"merchant names");
+  let own=mut.@(txs.get(0));
+  lp(let i=0;i<words.len;i=i+1){ own=own.push(shoptx(words.get(i))) };
+  let clear=cg.ask(url;"";session;cg.assign(session;none;own);own);
+  if(t.assert(clear.ok && clear.sent.len>0;"rows whose text is one of the fixed words of the question do not block it")){pass=pass+1}el{fail=fail+1};
+  let ents=clear.ledger.entries;
+  let last:$ledgerentry=ents.get(ents.len-1);
+  if(t.assert(last.sent && last.rowsincluded==0 && last.merchantsincluded==0 && str.eq(last.check;"sentinel_pass") && last.categories.len==10;"and the ledger counts no row in it, while still listing the category names it carried")){pass=pass+1}el{fail=fail+1};
+  let held=mut.0;
+  let mine=@("propose";"Program";"transactions";"personal budget";"merchant names");
+  lp(let i=0;i<mine.len;i=i+1){
+    let crs=cg.addcategory(session;mine.get(i));
+    let ans=cg.ask(url;"";crs;cg.assign(crs;none;own);own);
+    if(crs.error.len==0 && !ans.ok && str.eq(ans.refusal;"sentinel_fail") && ans.sent.len==0){ held=held+1 }el{}
+  };
+  if(t.assert(held==mine.len;"the same words as a category the user named are still refused")){pass=pass+1}el{fail=fail+1};
+  let mdl=clear.model;
+  let probe=cg.question(session;cg.assign(session;none;own));
+  let planted=@("\(probe)\ntransport";"\(probe)\n- transport: 3 transactions";"\(probe) program";str.replace(probe;"- health: ";"- health transport: ");str.replace(probe;"or date is given";"or date is given to a program"));
+  let vals=@("transport";"transport";"program";"transport";"program");
+  let caught=mut.0;
+  lp(let i=0;i<planted.len;i=i+1){
+    if(lgr.valuesfound(nd.ollamabody(mdl;nd.sentsystem("");planted.get(i));mdl;@(@(vals.get(i))))==1){ caught=caught+1 }el{}
+  };
+  if(t.assert(caught==planted.len;"a fixed word put into the question once more, anywhere in it, is found")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(lgr.valuesfound(nd.ollamabody(mdl;nd.sentsystem("");probe);mdl;@(@("transport";"program";"PROPOSE")))==0 && lgr.valuesfound(nd.ollamabody(mdl;"";probe);mdl;@(@("transport")))==(0-1);"the question itself holds none beyond the wording, and a body without the guardian stays unchecked")){pass=pass+1}el{fail=fail+1};
 
   if(rec!=0){ process.kill(rec); process.wait(rec); }el{};
   file.delete(logp);
