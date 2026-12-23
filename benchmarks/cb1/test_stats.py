@@ -45,6 +45,14 @@ class IntervalTest(unittest.TestCase):
         self.assertEqual(lo, 0.0)
         self.assertAlmostEqual(hi, z * z / (10 + z * z), places=12)
 
+    def test_wilson_bounds_are_exact_at_none_and_all(self):
+        # Exactly 0 at k = 0 and 1 at k = n. Z95's last bit differs between Python builds, and
+        # computing the bound leaves about 1e-17 for some n under each, so try its neighbours too.
+        for z in (math.nextafter(stats.Z95, 0), stats.Z95, math.nextafter(stats.Z95, 9)):
+            for n in range(1, 301):
+                self.assertEqual(stats.wilson(0, n, z)[0], 0.0, (n, z))
+                self.assertEqual(stats.wilson(n, n, z)[1], 1.0, (n, z))
+
     def test_newcombe_contains_the_difference_and_negates_on_swap(self):
         lo, hi = stats.newcombe_paired(50, 14, 6, 30)
         self.assertLess(lo, (14 - 6) / 100)

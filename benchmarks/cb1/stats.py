@@ -41,7 +41,10 @@ def wilson(k: int, n: int, z: float = Z95) -> tuple[float, float]:
     centre = p + z * z / (2 * n)
     half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))
     den = 1 + z * z / n
-    return max(0.0, (centre - half) / den), min(1.0, (centre + half) / den)
+    # At k = 0 and k = n one bound is exactly 0 or 1; computed, it can be off in its last bits.
+    lo = 0.0 if k == 0 else max(0.0, (centre - half) / den)
+    hi = 1.0 if k == n else min(1.0, (centre + half) / den)
+    return lo, hi
 
 
 def mcnemar_exact(b: int, c: int) -> float:
