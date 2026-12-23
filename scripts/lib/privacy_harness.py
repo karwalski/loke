@@ -656,9 +656,12 @@ def proxy_phase(T, a, templates, every_value):
                        "messages": [{"role": "user", "content": clean}]}, value, ptype, cell, False)
             syscells.append(cell)
 
-        # F3.9: every tax file number cell was refused for approval, as `loke ask` refuses it, with
-        # its decision trace; and no trace the proxy wrote says not_evaluated.
-        tfn = [c for c in cells + syscells if c.get("detector") == "au_tfn"]
+        # F3.9: every tax file number matrix cell was refused for approval, as `loke ask` refuses
+        # it, with its decision trace; and no trace the proxy wrote says not_evaluated. The
+        # system-prompt cells are not required to be: the proxy drops the request's `system`
+        # (F3.9e (3)), so the value is neither scanned nor sent, and the run is PUBLIC.
+        tfn = [c for c in cells if c.get("detector") == "au_tfn"]
+        held = sum(1 for c in cells + syscells if c.get("held"))
         T.check(len(tfn) > 0 and all(c.get("held") for c in tfn),
                 "proxy: every tax file number cell (%d) was refused for approval" % len(tfn))
         T.check(len(C.rows("SELECT d.request_id FROM decision_trace d JOIN audit_log a ON a.correlation_id=d.request_id "
@@ -666,7 +669,7 @@ def proxy_phase(T, a, templates, every_value):
                 "proxy: no decision trace the proxy wrote says not_evaluated")
         T.check(len(C.rows("SELECT DISTINCT d.request_id FROM decision_trace d JOIN audit_log a ON a.correlation_id=d.request_id "
                            "WHERE a.use_case='cli-proxy' AND a.event_type='policy_require_approval' AND d.outcome='policy_require_approval' "
-                           "AND d.policy_decision='require_approval' AND d.approval_outcome='refused_no_approval_on_cli'")) == len(tfn),
+                           "AND d.policy_decision='require_approval' AND d.approval_outcome='refused_no_approval_on_cli'")) == held,
                 "proxy: each refusal has its decision trace, require_approval, refused with no approval")
 
         # F3.9: a cross-origin request, a web page's simple POST (text/plain, no preflight) from a
