@@ -88,6 +88,20 @@ run_step() {
   exit 1
 }
 
+# Run a test command: its last three lines when it passes, everything it printed when it fails,
+# so the log names the failing test. Returns the command's own status.
+brief_on_pass() {
+  local out rc
+  out=$("$@" 2>&1)
+  rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    tail -3 <<<"$out" >&2
+  else
+    printf '%s\n' "$out" >&2
+  fi
+  return "$rc"
+}
+
 # --- Steps ---------------------------------------------------------------
 
 step_toolchain() {
@@ -106,16 +120,16 @@ step_checks() {
     # installed), the exhaustive bootstrap, and the rule that a timed or model measurement
     # is never recorded from one run.
     echo "  BCa interval and repetition rule (benchmarks/lib/test_result.py)"
-    python3 -m unittest -q benchmarks.lib.test_result 2>&1 | tail -3 >&2
-    [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "  benchmarks/lib/test_result.py failed" >&2; failed=1; }
+    brief_on_pass python3 -m unittest -q benchmarks.lib.test_result \
+      || { echo "  benchmarks/lib/test_result.py failed" >&2; failed=1; }
   fi
 
   # VM1.3b: benchmarks/ad13/run.py --record, end to end on stubbed services: every row carries
   # the BCa interval of the kept runs, unwidened, and one whose mean falls outside it is refused.
   if [[ -f benchmarks/ad13/test_run.py ]]; then
     echo "  AD1.3 recording path (benchmarks/ad13/test_run.py)"
-    python3 -m unittest -q benchmarks.ad13.test_run 2>&1 | tail -3 >&2
-    [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "  benchmarks/ad13/test_run.py failed" >&2; failed=1; }
+    brief_on_pass python3 -m unittest -q benchmarks.ad13.test_run \
+      || { echo "  benchmarks/ad13/test_run.py failed" >&2; failed=1; }
   fi
 
   # CB1.2-CB1.5: the correctness-benchmark harness (benchmarks/cb1/), on synthetic fixture items
@@ -123,8 +137,8 @@ step_checks() {
   # McNemar statistics. No model runs and nothing leaves the machine.
   if [[ -d benchmarks/cb1 ]]; then
     echo "  CB1 correctness-benchmark harness (benchmarks/cb1/test_*.py)"
-    python3 -m unittest discover -q -s benchmarks/cb1 -t . 2>&1 | tail -3 >&2
-    [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "  benchmarks/cb1 tests failed" >&2; failed=1; }
+    brief_on_pass python3 -m unittest discover -q -s benchmarks/cb1 -t . \
+      || { echo "  benchmarks/cb1 tests failed" >&2; failed=1; }
   fi
 
   # EM1.2 and PL1.4: Anonymeter's estimator (Eq. 1 and 3, read from the paper) and the low-FPR
@@ -133,8 +147,8 @@ step_checks() {
   for t in benchmarks.lib.test_attack_stats benchmarks.exposure.test_run benchmarks.linkage.test_run; do
     if [[ -f "$(echo "$t" | tr . /).py" ]]; then
       echo "  $t"
-      python3 -m unittest -q "$t" 2>&1 | tail -3 >&2
-      [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "  $t failed" >&2; failed=1; }
+      brief_on_pass python3 -m unittest -q "$t" \
+        || { echo "  $t failed" >&2; failed=1; }
     fi
   done
 
@@ -144,8 +158,8 @@ step_checks() {
   # stubbed: no model is loaded.
   if [[ -f packages/privacy-filter/test_server.py ]]; then
     echo "  privacy-filter sidecar listens without a name lookup (packages/privacy-filter/test_server.py)"
-    python3 packages/privacy-filter/test_server.py 2>&1 | tail -3 >&2
-    [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "  packages/privacy-filter/test_server.py failed" >&2; failed=1; }
+    brief_on_pass python3 packages/privacy-filter/test_server.py \
+      || { echo "  packages/privacy-filter/test_server.py failed" >&2; failed=1; }
   fi
 
   if [[ -x ./scripts/check_claims.py ]] || [[ -f ./scripts/check_claims.py ]]; then
@@ -159,8 +173,8 @@ step_checks() {
   if [[ -f ./scripts/check_figure_evidence.py ]]; then
     echo "  every published figure cites a recorded row"
     python3 ./scripts/check_figure_evidence.py || failed=1
-    python3 -m unittest -q benchmarks.lib.test_evidence 2>&1 | tail -3 >&2
-    [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "  benchmarks/lib/test_evidence.py failed" >&2; failed=1; }
+    brief_on_pass python3 -m unittest -q benchmarks.lib.test_evidence \
+      || { echo "  benchmarks/lib/test_evidence.py failed" >&2; failed=1; }
   fi
 
   # The register's own arithmetic. check_claims.py verifies that a verified claim carries an
@@ -466,8 +480,8 @@ step_checks() {
   # this corpus its figures equal test_detection_recall.tk's.
   if [[ -f tests/fixtures/pii-corpus/test_score_patterns.py ]]; then
     echo "  the Python corpus scorer agrees with the compiled regex layer"
-    python3 tests/fixtures/pii-corpus/test_score_patterns.py 2>&1 | tail -3 >&2
-    [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "  tests/fixtures/pii-corpus/test_score_patterns.py failed" >&2; failed=1; }
+    brief_on_pass python3 tests/fixtures/pii-corpus/test_score_patterns.py \
+      || { echo "  tests/fixtures/pii-corpus/test_score_patterns.py failed" >&2; failed=1; }
   fi
 
   # T15.8: the browser test runner for the nine MK9 JS utilities, run in headless Chrome.
@@ -580,8 +594,8 @@ step_checks() {
   # loke's PII patterns or the stricter BSB/account/card checks would flag.
   if [[ -f tests/fixtures/bank-statements/test_fixtures.py ]]; then
     echo "  bank statement fixtures regenerate identically and name no real person"
-    python3 tests/fixtures/bank-statements/test_fixtures.py 2>&1 | tail -3 >&2
-    [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "  tests/fixtures/bank-statements/test_fixtures.py failed" >&2; failed=1; }
+    brief_on_pass python3 tests/fixtures/bank-statements/test_fixtures.py \
+      || { echo "  tests/fixtures/bank-statements/test_fixtures.py failed" >&2; failed=1; }
   fi
 
   if [[ -f packages/moke/static/js/tests/test-moke-data.js ]] && command -v node >/dev/null; then
