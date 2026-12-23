@@ -21,12 +21,19 @@ i=sdb:core.storage.db;
 i=str:std.str;
 i=hr:core.audit.hoprecord;
 i=fb:core.router.fallback;
+i=org:shared.origin;
 
 t=$proxyconfig{
   port:i32;
   targettool:str;
   verbose:bool;
   dryrun:bool
+};
+
+(* An answer: the HTTP status and the body. *)
+t=$proxyanswer{
+  status:i64;
+  body:str
 };
 
 t=$proxysession{
@@ -121,12 +128,21 @@ f=refusedbyswitch(store:i64;provider:str):str{
 };
 
 f=handlerequestwith(reqbody:str;cfg:$proxyconfig;pipecfg:$pipelineconfig;store:i64;d:$dispatcher):str{
+  let a=answerwith(reqbody;cfg;pipecfg;store;d);
+  <a.body
+};
+
+f=ok(body:str):$proxyanswer{
+  <$proxyanswer{status:200;body:body}
+};
+
+f=answerwith(reqbody:str;cfg:$proxyconfig;pipecfg:$pipelineconfig;store:i64;d:$dispatcher):$proxyanswer{
   let cid=log.newcorrelationid();
   let provider:$provider=router.providerfromstr(cfg.targettool);
   let pname=router.providerstr(provider);
   if(ks.isblocked(store;pname;"cli-proxy")){
     log.warn("proxy: refused by the kill switch, nothing sent";"proxy";cid);
-    <refusedbyswitch(store;pname)
+    <ok(refusedbyswitch(store;pname))
   }el{};
   let parsed=mt json.dec(reqbody) {
     $ok:j j;
@@ -135,7 +151,7 @@ f=handlerequestwith(reqbody:str;cfg:$proxyconfig;pipecfg:$pipelineconfig;store:i
   let text=promptfrom(parsed);
   if(str.len(text)>0){}el{
     log.error("proxy: request body carried no prompt";"proxy";cid);
-    <"{\"error\":\"invalid request body\"}"
+    <ok("{\"error\":\"invalid request body\"}")
   };
 
   let piperun=pipe.run(text;"";pipecfg);
@@ -161,7 +177,7 @@ f=handlerequestwith(reqbody:str;cfg:$proxyconfig;pipecfg:$pipelineconfig;store:i
   }el{};
 
   if(cfg.dryrun){
-    <"{\"content\":\"[dry-run: would send to LLM]\"}"
+    <ok("{\"content\":\"[dry-run: would send to LLM]\"}")
   }el{};
 
   (* Fail closed. The gate is the only thing between a confidential prompt and a
@@ -176,10 +192,24 @@ f=handlerequestwith(reqbody:str;cfg:$proxyconfig;pipecfg:$pipelineconfig;store:i
        values, never text. *)
     if(str.len(piperun.policyerror)>0){
       let why="blocked: \(piperun.policyerror)";
-      <"{\"error\":\(jx.escape(why))}"
+      <ok("{\"error\":\(jx.escape(why))}")
     }el{};
-    <"{\"error\":\"blocked: sensitivity exceeds forwarding policy\"}"
+    <ok("{\"error\":\"blocked: sensitivity exceeds forwarding policy\"}")
   };
+
+  (* F3.9. The organisation policy, decided as `loke ask` decides it (F5.3c), between the
+     privacy gate and the send: a deny is refused, and so is a decision requiring approval,
+     because the proxy, like the terminal, has no approval page (decided 2026-12-22). Either is
+     audited, policy_deny or policy_require_approval under use case cli-proxy, with its decision
+     trace, answered 403, and nothing is sent. The hop that does send carries the decision in its
+     trace (hr.withpolicy), where it used to say not_evaluated. *)
+  let decision=hr.decide(piperun;"cli-proxy");
+  let decided=hr.withpolicy(facts;decision);
+  let refusal=policyrefusal(store;decided;decision);
+  if(str.len(refusal)>0){
+    log.warn("proxy: refused by the organisation policy, nothing sent";"proxy";cid);
+    <$proxyanswer{status:403;body:refusal}
+  }el{};
 
   let request=$completionrequest{
     modelid:cfg.targettool;
@@ -196,18 +226,37 @@ f=handlerequestwith(reqbody:str;cfg:$proxyconfig;pipecfg:$pipelineconfig;store:i
      refuses a local model whose providers.ollama_url is not on this machine (MK6.21). It
      replaces disp.trydispatch, which sent with no record (LS1.1j: trydispatch and isdispatched,
      because `mt disp.dispatch(...)` could not see a failure, T-18). *)
-  let response=fb.sendhop(store;d;facts;hr.hopid(facts;0);request;provider;pname);
+  let response=fb.sendhop(store;d;decided;hr.hopid(decided;0);request;provider;pname);
   if(disp.isdispatched(response)){}el{
     log.error("proxy: dispatch failed — \(disp.dispatcherror(response))";"proxy";cid);
-    <"{\"error\":\"upstream failure\"}"
+    <ok("{\"error\":\"upstream failure\"}")
   };
   let raw=response.content;
   if(str.len(raw)>0){}el{
     log.error("proxy: dispatch returned no content";"proxy";cid);
-    <"{\"error\":\"upstream failure\"}"
+    <ok("{\"error\":\"upstream failure\"}")
   };
 
-  <ph.restore(raw;ph.mapfromentities(detected.entities))
+  <ok(ph.restore(raw;ph.mapfromentities(detected.entities)))
+};
+
+(* F3.9. The organisation policy's refusal for a decision: "" when the request may proceed (allow,
+   allow with a warning), else the JSON error to answer, after the refusal's audit row and decision
+   trace are written on the request id, as `loke ask` writes them. `decided` carries the decision
+   (hr.withpolicy). *)
+f=policyrefusal(store:i64;decided:$hopfacts;decision:$policydecision):str{
+  let why=hr.policymessage(decision);
+  if(hr.isdeny(decision)){
+    hr.policyrefused(store;decided;"policy_deny");
+    let msg="blocked by policy: \(why). Nothing was sent.";
+    <"{\"error\":\"policy_deny\",\"message\":\(jx.escape(msg))}"
+  }el{};
+  if(hr.isrequireapproval(decision)){
+    hr.policyrefused(store;decided;"policy_require_approval");
+    let msg="refused: \(why). loke proxy cannot take an approval, so this request was not processed and nothing was sent. Send it from the browser, where it is held for your approval.";
+    <"{\"error\":\"policy_require_approval\",\"message\":\(jx.escape(msg))}"
+  }el{};
+  <""
 };
 
 (* LS1.1w: jx.strvalue and json.arr over a typed $jsonval, where json.getstr and json.getarray
@@ -286,7 +335,7 @@ f=start(cfg:$proxyconfig;lokecfg:$lokeconfig):i64{
          "invalid request body", and with no status line. *)
       let reqbody=readrequest(conn);
       if(str.len(reqbody)>0){
-        net.write(conn;httpreply(handlerequest(httpbody(reqbody);cfg;pipecfg;store;lokecfg.ollamaurl)));
+        net.write(conn;httpanswer(answerraw(reqbody;cfg;pipecfg;store;disp.new(disp.getapikeys();lokecfg.ollamaurl))));
         intercepted=intercepted+1
       }el{};
       net.close(conn)
@@ -320,16 +369,21 @@ f=sliced(s:str;from:i64;to:i64):str{
   <mt str.slice(s;from;to){$ok:v v;$err:e ""}
 };
 
-(* The Content-Length header's value in `head` (the request line and headers), or 0. *)
-f=contentlength(head:str):i64{
+(* The value of header `name` (lower case) in `head` (the request line and headers), lower-cased
+   and trimmed, or "" when it is absent. The first occurrence counts. *)
+f=headerof(head:str;name:str):str{
   let lower=str.lower(head);
-  let at=str.indexof(lower;"\r\ncontent-length:");
-  if(at<0){ <0 }el{};
-  let rest=sliced(lower;at+17;str.len(lower) as i64);
+  let at=str.indexof(lower;"\r\n\(name):");
+  if(at<0){ <"" }el{};
+  let rest=sliced(lower;at+3+(str.len(name) as i64);str.len(lower) as i64);
   let eol=str.indexof(rest;"\r\n");
-  let num=mut.rest;
-  if(eol>=0){ num=sliced(rest;0;eol) }el{};
-  <mt str.toint(str.trim(num)){$ok:n n;$err:e 0}
+  if(eol>=0){ <str.trim(sliced(rest;0;eol)) }el{};
+  <str.trim(rest)
+};
+
+(* The Content-Length header's value in `head`, or 0. *)
+f=contentlength(head:str):i64{
+  <mt str.toint(headerof(head;"content-length")){$ok:n n;$err:e 0}
 };
 
 (* Whether more of the request is still to come: no blank line yet, or fewer body octets than
@@ -365,11 +419,45 @@ f=httpbody(raw:str):str{
   <sliced(raw;at+4;str.len(raw) as i64)
 };
 
-(* Every answer is 200 with the text handlerequestwith returned: the model's reply restored, or
+(* The request line and headers of an HTTP request, everything before the blank line; "" for
+   bytes with no blank line (a bare JSON body). *)
+f=httphead(raw:str):str{
+  let at=str.indexof(raw;"\r\n\r\n");
+  if(at<0){ <"" }el{};
+  <sliced(raw;0;at)
+};
+
+(* F3.9. The check every loke loopback API handler makes first (shared.origin.requestrefused),
+   over the proxy's raw request: a Host that is not loopback (DNS rebinding, GA2.7) or an Origin
+   that is not a loopback page (a web page's simple POST, GA2.6) is refused. An absent header is
+   allowed, as it is there: a request with neither is curl, a coding tool or a test, not a page. *)
+f=refusedrequest(raw:str):bool{
+  let head=httphead(raw);
+  <org.hostrefused(headerof(head;"host")) || org.originrefused(headerof(head;"origin"))
+};
+
+(* F3.9. A raw request answered: refused 403 with shared.origin's refusal body before anything is
+   read, scanned, recorded or sent when refusedrequest says so; otherwise its body through
+   answerwith. *)
+f=answerraw(raw:str;cfg:$proxyconfig;pipecfg:$pipelineconfig;store:i64;d:$dispatcher):$proxyanswer{
+  if(refusedrequest(raw)){
+    <$proxyanswer{status:403;body:org.refusalbody()}
+  }el{};
+  <answerwith(httpbody(raw);cfg;pipecfg;store;d)
+};
+
+f=httpanswer(a:$proxyanswer):str{
+  let reason=mut."OK";
+  if(a.status==403){ reason="Forbidden" }el{};
+  <"HTTP/1.1 \(a.status) \(reason)\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(str.len(a.body) as i64)\r\nConnection: close\r\n\r\n\(a.body)"
+};
+
+(* Every answer but a refusal (403: shared.origin's, or the organisation policy's) is 200 with the
+   text handlerequestwith returned: the model's reply restored, or
    a JSON error object. What a coding tool expects back (the Anthropic Messages shape, status
    codes, streaming) is not built: F3.9e. *)
 f=httpreply(body:str):str{
-  <"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(str.len(body) as i64)\r\nConnection: close\r\n\r\n\(body)"
+  <httpanswer(ok(body))
 };
 
 f=usage():str{

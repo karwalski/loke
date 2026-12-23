@@ -540,8 +540,12 @@ def cli_fallback(T, a, every_value):
 # answers a kill_switch error, sends nothing and writes no disclosure row. Then `loke audit verify`
 # and no raw identifier in the database file.
 #
-# The proxy evaluates no organisation policy, so a cell `loke ask` refuses for approval (RESTRICTED
-# data) is dispatched here, masked; it is judged as a dispatched cell and counted in the summary.
+# The proxy decides the organisation policy as `loke ask` does (F5.3c): a cell `loke ask` refuses for
+# approval (RESTRICTED data, every tax file number cell) is refused here too, HTTP 403 with the
+# reason, nothing reaching the model, no disclosure row, and a policy_require_approval audit row
+# under use case cli-proxy with its decision trace. And a cross-origin cell: a POST carrying a
+# foreign Origin and Host, as a web page or a DNS-rebinding page sends it, is answered 403 with
+# shared.origin's refusal, and nothing at all reaches the stand-in.
 
 def free_port():
     import socket
@@ -552,10 +556,10 @@ def free_port():
     return port
 
 
-def proxy_post(port, obj):
+def proxy_post(port, obj, headers=None):
     """POST obj to the proxy: (status, body, content-length header)."""
     req = urllib.request.Request("http://127.0.0.1:%d/v1/messages" % port, data=json.dumps(obj).encode(),
-                                 method="POST", headers={"Content-Type": "application/json"})
+                                 method="POST", headers=headers or {"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=120) as r:
             raw = r.read()
@@ -593,10 +597,22 @@ def proxy_phase(T, a, templates, every_value):
 
         def one(name, obj, value, ptype, cell, judge_text):
             before, brow = len(recorded(bodies)), rowid()
+            nheld = len(C.rows("SELECT id FROM audit_log WHERE event_type='policy_require_approval' AND use_case='cli-proxy'"))
             status, out, clen, nraw = proxy_post(port, obj)
             got = recorded(bodies)[before:]
             before_fail = T.fail
             text = obj["messages"][0]["content"]
+            if status == 403 and '"error":"policy_require_approval"' in out:
+                # F3.9: refused where the browser holds, as `loke ask` refuses (F5.3c).
+                cell["held"] = True
+                T.check("cannot take an approval" in out and not (value and leaks(out, value)),
+                        "%s: refused for approval with the reason, and no text (%s)" % (name, out[:160]))
+                T.check(len(model_requests(got)) == 0, "%s: refused for approval, and the model received nothing" % name)
+                T.check(rowid() == brow, "%s: refused for approval, and NO DISCLOSURE ROW was written" % name)
+                T.check(len(C.rows("SELECT id FROM audit_log WHERE event_type='policy_require_approval' AND use_case='cli-proxy'")) == nheld + 1,
+                        "%s: the refusal is audited as policy_require_approval, use case cli-proxy" % name)
+                cell["passed"] = T.fail == before_fail
+                return
             T.check(status == 200 and clen is not None and int(clen) == nraw,
                     "%s: an HTTP 200 whose Content-Length is the body's octets (got %s, %s vs %d)" % (name, status, clen, nraw))
             gens = model_requests(got)
@@ -639,6 +655,33 @@ def proxy_phase(T, a, templates, every_value):
             one(name, {"system": "You are assisting a customer. Their record: %s. Be brief." % value,
                        "messages": [{"role": "user", "content": clean}]}, value, ptype, cell, False)
             syscells.append(cell)
+
+        # F3.9: every tax file number cell was refused for approval, as `loke ask` refuses it, with
+        # its decision trace; and no trace the proxy wrote says not_evaluated.
+        tfn = [c for c in cells + syscells if c.get("detector") == "au_tfn"]
+        T.check(len(tfn) > 0 and all(c.get("held") for c in tfn),
+                "proxy: every tax file number cell (%d) was refused for approval" % len(tfn))
+        T.check(len(C.rows("SELECT d.request_id FROM decision_trace d JOIN audit_log a ON a.correlation_id=d.request_id "
+                           "WHERE a.use_case='cli-proxy' AND d.policy_decision='not_evaluated'")) == 0,
+                "proxy: no decision trace the proxy wrote says not_evaluated")
+        T.check(len(C.rows("SELECT DISTINCT d.request_id FROM decision_trace d JOIN audit_log a ON a.correlation_id=d.request_id "
+                           "WHERE a.use_case='cli-proxy' AND a.event_type='policy_require_approval' AND d.outcome='policy_require_approval' "
+                           "AND d.policy_decision='require_approval' AND d.approval_outcome='refused_no_approval_on_cli'")) == len(tfn),
+                "proxy: each refusal has its decision trace, require_approval, refused with no approval")
+
+        # F3.9: a cross-origin request, a web page's simple POST (text/plain, no preflight) from a
+        # foreign origin, on a rebound name. Refused before it is read: 403, shared.origin's refusal,
+        # nothing at all reaches the stand-in (not even the NER layer), no row of any kind.
+        before, brow = len(recorded(bodies)), rowid()
+        naudit = len(C.rows("SELECT id FROM audit_log"))
+        status, out, _, _ = proxy_post(port, {"messages": [{"role": "user", "content": "Customer record: harness.probe@example.com. Status open."}]},
+                                       headers={"Content-Type": "text/plain", "Origin": "https://evil.example", "Host": "attacker.example"})
+        got = recorded(bodies)[before:]
+        T.check(status == 403 and '"cross_origin_refused":true' in out and "harness.probe" not in out,
+                "proxy cross-origin: a foreign Origin and Host are answered 403 with the origin refusal (got %s %s)" % (status, out[:160]))
+        T.check(len(got) == 0, "proxy cross-origin: nothing reached the stand-in, not even the NER layer (got %d)" % len(got))
+        T.check(rowid() == brow and len(C.rows("SELECT id FROM audit_log")) == naudit,
+                "proxy cross-origin: no disclosure row and no audit row for a refused page's request")
 
         # The kill switch, read by the running proxy from loke.db on each request (G1.6).
         rc, out, err = C.run(["kill-switch", "on"])
@@ -700,10 +743,10 @@ def cli_main(T, a, templates, every_value):
     if a.proxy_bodies:
         cells, syscells = proxy_phase(T, a, templates, every_value)
         print("  privacy harness (loke proxy, CLI): %d templates x %d detector cases = %d cells, %d passed every "
-              "assertion, %d of them RESTRICTED cells `loke ask` refuses for approval (the proxy evaluates no policy), "
+              "assertion, %d refused for approval (as `loke ask` refuses them), "
               "guardian reached the model in %d; %d system-prompt cells, %d passed; %d assertions ok, %d failed"
               % (len(templates), len(CASES), len(cells), sum(1 for c in cells if c["passed"]),
-                 sum(1 for c in cells if c.get("detector") == "au_tfn"),
+                 sum(1 for c in cells if c.get("held")),
                  sum(1 for c in cells if c.get("guardian")), len(syscells), sum(1 for c in syscells if c["passed"]),
                  T.ok, T.fail))
         if a.report:

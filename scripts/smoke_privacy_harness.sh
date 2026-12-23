@@ -64,7 +64,9 @@
 # Then the CLI proxy, `loke proxy claude-code` (F3.9, F3b.19), over the same binary and HOME:
 # one proxy process, one HTTP request per cell of the same matrix and system-prompt cells,
 # judged on what its own stand-in received and on the disclosure and audit rows (use case
-# cli-proxy); the kill switch; `loke audit verify`; no raw identifier in loke.db.
+# cli-proxy); every tax file number cell refused for approval, as `loke ask` refuses it, with its
+# policy_require_approval row; a cross-origin request (foreign Origin and Host) answered 403 with
+# nothing reaching the stand-in; the kill switch; `loke audit verify`; no raw identifier in loke.db.
 #
 # What it does NOT cover: the Anthropic route (its endpoint is fixed to the real provider, so
 # no stand-in can take its place in the binary; tests/integration/test_system_prompt_disclosure.tk

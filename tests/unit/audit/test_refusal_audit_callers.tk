@@ -17,6 +17,8 @@ i=disp:core.providers.dispatcher;
 i=px:cli.proxy;
 i=bproxy:mcpbroker.proxy;
 i=reg:mcpbroker.registry;
+i=org:shared.origin;
+i=hr:core.audit.hoprecord;
 
 (* F3b.18, against the production callers, the real migrations and the real audit chain,
    under the throwaway HOME's loke directory with no loke.policy.json.
@@ -154,6 +156,52 @@ f=main():i64{
   if(t.asserteq(textof("SELECT state||'|'||provider||'|'||custody||'|'||fallback_reason||'|'||fallback_selected_by AS v FROM disclosure_log WHERE correlation_id=?";@(fcid));"failed|ollama|redacted-data|user_choice|user";"F3b.19: the CLI proxy's forwarded request has a disclosure record, completed failed")){pass=pass+1}el{fail=fail+1};
   if(t.asserteq(textof("SELECT group_concat(event_type||':'||use_case||':'||(COALESCE(disclosure_digest,'')<>''), ',') AS v FROM (SELECT event_type, use_case, disclosure_digest FROM audit_log WHERE correlation_id=? AND event_type LIKE 'llm%' ORDER BY rowid)";@(fcid));"llm_dispatch:cli-proxy:1,llm_request_failed:cli-proxy:1";"F3b.19: and its llm_dispatch and llm_request_failed rows, each bound to the record")){pass=pass+1}el{fail=fail+1};
   if(t.assert(sdb.scalari64("SELECT COUNT() AS n FROM disclosure_log WHERE correlation_id=?";@(pcid);"n";0-1)==0;"F3b.19: the vetoed request, which sent nothing, has no disclosure record")){pass=pass+1}el{fail=fail+1};
+
+  if(t.assert(!str.eq(textof("SELECT COALESCE(group_concat(policy_decision),'') AS v FROM decision_trace WHERE request_id=?";@(fcid));"not_evaluated") && str.len(textof("SELECT COALESCE(group_concat(policy_decision),'') AS v FROM decision_trace WHERE request_id=?";@(fcid)))>0;"F3.9: the forwarded hop's decision trace carries the policy's decision, not not_evaluated")){pass=pass+1}el{fail=fail+1};
+
+  (* ── F3.9: the CLI proxy refuses a foreign Origin or Host, before anything ────── *)
+  (* cli.proxy.answerraw, the function the accept loop answers with. RED BEFORE THE FIX: a POST
+     carrying Origin: https://evil.example (or Host: attacker.example) was scanned, recorded as a
+     user_choice send and forwarded. *)
+  let d0=sdb.scalari64("SELECT COUNT() AS n FROM disclosure_log";@();"n";0-1);
+  let a0=sdb.scalari64("SELECT COUNT() AS n FROM audit_log";@();"n";0-1);
+  let n6=runs();
+  let jbody="{\"prompt\":\"please write to \(mail) today\"}";
+  let clen=str.len(jbody) as i64;
+  let fromevil=px.answerraw("POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:11431\r\nOrigin: https://evil.example\r\nContent-Type: text/plain\r\nContent-Length: \(clen)\r\n\r\n\(jbody)";pcfg;regexonly();store;none);
+  if(t.assert(fromevil.status==403 && str.eq(fromevil.body;org.refusalbody());"a foreign Origin is answered 403 with shared.origin's refusal (\(fromevil.status))")){pass=pass+1}el{fail=fail+1};
+  let rebound=px.answerraw("POST /v1/messages HTTP/1.1\r\nHost: attacker.example:11431\r\nContent-Length: \(clen)\r\n\r\n\(jbody)";pcfg;regexonly();store;none);
+  if(t.assert(rebound.status==403 && str.eq(rebound.body;org.refusalbody());"a foreign Host is answered 403 with shared.origin's refusal (\(rebound.status))")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(runs()==n6 && sdb.scalari64("SELECT COUNT() AS n FROM disclosure_log";@();"n";0-1)==d0 && sdb.scalari64("SELECT COUNT() AS n FROM audit_log";@();"n";0-1)==a0;"neither is scanned, recorded or sent: no metrics, no disclosure record, no audit row")){pass=pass+1}el{fail=fail+1};
+  let local=px.answerraw("POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:11431\r\nOrigin: http://127.0.0.1:11430\r\nContent-Length: \(clen)\r\n\r\n\(jbody)";pcfg;regexonly();store;none);
+  if(t.assert(local.status==200 && str.eq(local.body;"{\"error\":\"upstream failure\"}") && runs()==n6+1;"a loopback Host and Origin are served: forwarded, and the dead upstream fails it")){pass=pass+1}el{fail=fail+1};
+  let noorigin=px.answerraw("POST /v1/messages HTTP/1.1\r\nHost: localhost:11431\r\nContent-Length: \(clen)\r\n\r\n\(jbody)";pcfg;regexonly();store;none);
+  if(t.assert(noorigin.status==200 && runs()==n6+2;"a request with no Origin (a coding tool) is served")){pass=pass+1}el{fail=fail+1};
+
+  (* ── F3.9: the CLI proxy decides the organisation policy, as `loke ask` does ───── *)
+  (* A tax file number is RESTRICTED, HIGH risk: the browser holds it for approval (GA5.26),
+     `loke ask` refuses it (F5.3c), and so does the proxy, which has no approval page either.
+     RED BEFORE THE FIX: the proxy evaluated no policy and sent it, masked. *)
+  let ra=rows("policy_require_approval");
+  let d1=sdb.scalari64("SELECT COUNT() AS n FROM disclosure_log";@();"n";0-1);
+  let tfn=px.answerwith("{\"prompt\":\"Our tax file number is 123 456 782. Please summarise the attached letter.\"}";pcfg;regexonly();store;none);
+  if(t.assert(tfn.status==403 && str.contains(tfn.body;"\"error\":\"policy_require_approval\"") && str.contains(tfn.body;"cannot take an approval") && !str.contains(tfn.body;"123 456 782");"the proxy refuses a request the policy requires approval for, 403, with the reason and no text (\(tfn.status) \(tfn.body))")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(sdb.scalari64("SELECT COUNT() AS n FROM audit_log WHERE event_type=? AND use_case=?";@("policy_require_approval";"cli-proxy");"n";0-1)==ra+1;"the refusal is audited as policy_require_approval, use case cli-proxy")){pass=pass+1}el{fail=fail+1};
+  let tcid=lastrun();
+  if(t.asserteq(textof("SELECT policy_decision||'|'||approval_outcome AS v FROM decision_trace WHERE request_id=? AND outcome='policy_require_approval'";@(tcid));"require_approval|refused_no_approval_on_cli";"its decision trace records require_approval, refused with no approval")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(sdb.scalari64("SELECT COUNT() AS n FROM disclosure_log";@();"n";0-1)==d1;"and nothing was sent: no disclosure record")){pass=pass+1}el{fail=fail+1};
+
+  (* A deny, which core.governance.policy.evaluate does not produce today, refused by the same
+     function the proxy refuses with. *)
+  let dfacts=hr.factsof(pl.run("Summarise the weather report for today.";"";regexonly());"cli-proxy";"user_choice";"user");
+  let deny=$policydecision{$deny:"organisation rule"};
+  let rd=rows("policy_deny");
+  let denied=px.policyrefusal(store;hr.withpolicy(dfacts;deny);deny);
+  if(t.assert(str.contains(denied;"\"error\":\"policy_deny\"") && str.contains(denied;"organisation rule") && str.contains(denied;"Nothing was sent");"a deny is refused, with the policy's reason (\(denied))")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(sdb.scalari64("SELECT COUNT() AS n FROM audit_log WHERE event_type=? AND use_case=?";@("policy_deny";"cli-proxy");"n";0-1)==rd+1;"and audited as policy_deny, use case cli-proxy")){pass=pass+1}el{fail=fail+1};
+  let allow=$policydecision{$allow:""};
+  let a1=sdb.scalari64("SELECT COUNT() AS n FROM audit_log";@();"n";0-1);
+  if(t.assert(str.len(px.policyrefusal(store;hr.withpolicy(dfacts;allow);allow))==0 && sdb.scalari64("SELECT COUNT() AS n FROM audit_log";@();"n";0-1)==a1;"an allow is not refused, and writes no row")){pass=pass+1}el{fail=fail+1};
 
   (* ── the MCP broker: a veto ───────────────────────────────────────────────────── *)
   let r2=rows("privacy_refused");
