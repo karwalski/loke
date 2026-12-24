@@ -174,6 +174,7 @@ rather than kept as an unused value. Reinstating it means adding it here and to 
 | F3b.20 | M |  | **A name written a second way is forwarded in clear** — Filed 2026-12-24 by the local review, read in the code, not reproduced. `ner.place` keeps a value found verbatim and only searches loosely when it is not. With "Jane Citizen" and "Jane  Citizen" (two spaces) in one prompt, only the first is masked, and the second is neither masked nor counted unplaced. To do: mask every loose match as well as the verbatim ones, and check the other layers' placement for the same rule. |
 | F3b.21 | M |  | **Two detected values that partly overlap leave a piece in clear** — Filed 2026-12-24 while fixing the local review's findings (F3b.20), measured on the production functions. With PERSON "Jane Citizen" and ORGANIZATION "Citizen Bank Ltd" in "Jane Citizen Bank Ltd called", the text sent is "Jane [ORGANIZATION_…] called": the first name is forwarded, PERSON is counted as masked, and the run is not refused. To do: mask the union of overlapping spans. |
 | F3b.22 | S |  | **Masking can replace text inside a placeholder it has just written** — Filed 2026-12-24 while fixing the local review's findings (F3b.20), measured. An entity whose value is the word PERSON rewrites another person's placeholder, and a short value replaces the middle of other words. To do: substitute by position in the original text, not by repeated replacement. |
+| F3b.23 | S |  | **Log redaction leaves a piece of a value that two patterns match in part** — Filed 2026-12-24 from the local review's second round. `logsanitiser.sanitise` ran each pattern over the output of the one before, so a card number holding a phone number's shape kept its outer digits in the log line. To do: match every pattern on the original text and mask in one pass. |
 
 ## Epic F4: Token Optimisation Pipeline
 
@@ -1120,7 +1121,7 @@ hand-edit produced a set of numbers that disagreed with them.*
 
 | Layer | Epics | Stories | Done | Partial | Reopened | Blocked | Queued | Superseded | On hold | Not started |
 |---|---|---|---|---|---|---|---|---|---|---|
-| FOUNDATION LAYER | 10 | 102 | 83 | 11 | 2 | — | — | — | — | 6 |
+| FOUNDATION LAYER | 10 | 103 | 83 | 11 | 2 | — | — | — | — | 7 |
 | PLATFORM LAYER | 6 | 32 | 32 | — | — | — | — | — | — | — |
 | APPLICATION LAYER | 6 | 27 | 27 | — | — | — | — | — | — | — |
 | ACCOUNTABLE AI SYSTEMS LAYER | 3 | 12 | 10 | 1 | — | — | — | — | — | 1 |
@@ -1135,8 +1136,8 @@ hand-edit produced a set of numbers that disagreed with them.*
 | DEMO LAYER — moke: DATASETS AND PERSONAL USE | 3 | 54 | 27 | 11 | — | — | — | — | — | 16 |
 | AUDIT-DRIVEN GAPS | 5 | 47 | 44 | 2 | 1 | — | — | — | — | — |
 | NO-CUSTODY ARCHITECTURE | 4 | 41 | 35 | 4 | — | — | — | — | — | 2 |
-| VERIFICATION PROGRAMME | 14 | 167 | 142 | 13 | — | 7 | — | — | — | 5 |
-| **Total** | **88** | **850** | **725** | **49** | **3** | **31** | — | **1** | — | **41** |
+| VERIFICATION PROGRAMME | 14 | 168 | 142 | 13 | — | 7 | — | — | — | 6 |
+| **Total** | **88** | **852** | **725** | **49** | **3** | **31** | — | **1** | — | **43** |
 
 **By epic — every epic in the document, so none can be absent**
 
@@ -1145,7 +1146,7 @@ hand-edit produced a set of numbers that disagreed with them.*
 | F1 | 1 | 7 | 7 | — | — | — | — | — | — | — |
 | F2 | 1 | 12 | 12 | — | — | — | — | — | — | — |
 | F3 | 1 | 18 | 13 | 2 | — | — | — | — | — | 3 |
-| F3b | 1 | 22 | 13 | 6 | — | — | — | — | — | 3 |
+| F3b | 1 | 23 | 13 | 6 | — | — | — | — | — | 4 |
 | F4 | 1 | 5 | 5 | — | — | — | — | — | — | — |
 | F5 | 1 | 18 | 17 | 1 | — | — | — | — | — | — |
 | F6 | 1 | 8 | 8 | — | — | — | — | — | — | — |
@@ -1219,7 +1220,7 @@ hand-edit produced a set of numbers that disagreed with them.*
 | VM1 | 1 | 19 | 17 | 2 | — | — | — | — | — | — |
 | CB1 | 1 | 7 | 2 | 4 | — | — | — | — | — | 1 |
 | AD1 | 1 | 8 | 6 | 2 | — | — | — | — | — | — |
-| GA5 | 1 | 33 | 28 | — | — | 2 | — | — | — | 3 |
+| GA5 | 1 | 34 | 28 | — | — | 2 | — | — | — | 4 |
 | RG1 | 1 | 13 | 11 | 2 | — | — | — | — | — | — |
 | RS | 1 | 4 | 4 | — | — | — | — | — | — | — |
 | X6 | 1 | 5 | 5 | — | — | — | — | — | — | — |
@@ -1230,9 +1231,9 @@ hand-edit produced a set of numbers that disagreed with them.*
 | BG1 | 1 | 6 | 6 | — | — | — | — | — | — | — |
 | LS1 | 1 | 34 | 31 | 3 | — | — | — | — | — | — |
 | RV1 | 1 | 10 | 10 | — | — | — | — | — | — | — |
-| **Total** | **88** | **850** | **725** | **49** | **3** | **31** | — | **1** | — | **41** |
+| **Total** | **88** | **852** | **725** | **49** | **3** | **31** | — | **1** | — | **43** |
 
-Rows parsed: **850**, across **88** epics and **16** level-1 headings.
+Rows parsed: **852**, across **88** epics and **16** level-1 headings.
 
 Filed under the `# SUMMARY` heading rather than a layer: MK8, MK9. That is where those epics physically sit in the document; the grouping above reports it rather than hiding it.
 
@@ -1806,6 +1807,7 @@ never leaves, not even for categorisation.
 | GA5.33 | M |  | **Spending quotas are enforced nowhere, and read a database error as no limit** — Filed 2026-12-24 by the local review, read in the code, not reproduced. `core.governance.quota` has no importer, no code creates a rule, and `findrule` and `check` turn a database error into no rule or no usage. To do: fail closed on an error, ask `wouldexceed` before every provider send, record usage after it, and give the user a way to set, list and see a quota. No rule stays unlimited (GA5.23). |
 | GA5.34 | S |  | **The OAuth authorise URL, with its `state`, is written to the log, and form values are not URL-encoded** — Filed 2026-12-24 by the local audit, read in the code, not reproduced. `core.auth.oauth` logs the whole URL. Token requests go to loopback only today. To do: log the adapter only, and encode the query and form values. |
 | GA5.35 | M |  | **Two processes writing audit rows at once break the audit chain** — Filed 2026-12-24 while fixing the local review's findings (F3.9f), measured: `insertbound` reads the newest hash and inserts in two steps, so concurrent refusals share a `prev_hash` and `loke audit verify` reports tampering that never happened. To do: read and insert in one write transaction, on every path that appends. |
+| GA5.36 | S |  | **A clock stepped backwards breaks the audit chain** — Filed 2026-12-24 from the local review's second round. The chain's tail and the verifier's order both came from `created_at`, so after the clock went back two rows followed the same one and `loke audit verify` reported tampering. To do: order the chain by insertion. |
 
 ## Epic RG1: Regulatory Alignment — ANZ First
 
