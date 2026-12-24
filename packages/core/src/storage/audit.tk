@@ -311,14 +311,50 @@ f=eventdigestlayered(prevhash:str;id:str;event:$auditevent;created:i64;disclosur
     layers)
 };
 
+f=sqlok(sql:str):bool{
+  <mt db.exec(sql;@()) {
+    $ok:v true;
+    $err:e false
+  }
+};
+
+(* Takes the write lock now, waiting for it as long as core.storage.db.busytimeoutms. False when
+   it cannot be taken, or when this connection already holds a transaction. *)
+f=begintx():bool{
+  <sqlok("BEGIN IMMEDIATE")
+};
+
+(* Commits when every write succeeded, and otherwise rolls back. False unless committed. *)
+f=endtx(written:bool):bool{
+  if(written){
+    if(sqlok("COMMIT")){ <true }el{}
+  }el{};
+  sqlok("ROLLBACK");
+  <false
+};
+
+f=appendattempts():i64{
+  <3
+};
+
+(* GA5.35. One row appended in a transaction of its own. The tail was read and the row inserted in
+   two steps, so two processes (loke proxy's workers, the server's) read the same tail, wrote the
+   same prev_hash, and `loke audit verify` reported tampering. Tried again when the lock was not
+   had in time, so that a refusal's row is not lost to a busy database. A caller that already
+   holds a transaction uses insertbound: here its BEGIN fails, and nothing is written. *)
 f=insertevent(store:i64;event:$auditevent):bool{
-  <insertbound(store;event;"")
+  let done=mut.false;
+  lp(let i=0;i<appendattempts() && !done;i=i+1){
+    if(begintx()){ done=endtx(insertbound(store;event;"")) }el{}
+  };
+  <done
 };
 
 (* DA1.10. The row for a dispatch or its outcome, with the digest of its disclosure row
    (disclosuredigest above) stored and hashed. `disclosure` is "" for an event with no
-   disclosure record. The caller holds the transaction that wrote the disclosure row, so the
-   digest is of the row as it is committed. *)
+   disclosure record. The caller holds the transaction (begintx) that wrote the disclosure row, so
+   the digest is of the row as it is committed, and no other process can append between the read
+   of the tail and the insert (GA5.35). *)
 f=insertbound(store:i64;event:$auditevent;disclosure:str):bool{
   let id=str.randhex(16);
   let created=db.nowms();
