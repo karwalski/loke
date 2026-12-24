@@ -196,7 +196,7 @@ and skipped, approval outcome and kill-switch state. Input, prompt, response and
 
 **Monitoring** (`core/governance/monitoring.tk`, `core/governance/incidents.tk`): an incident register with P0–P3 severity levels, open/investigating/resolved status and a post-incident review template, and a per-model thumbs-up trend over a window of days. No incident types are defined, and nothing calls either module.
 
-**Quotas** (`core/governance/quota.tk`): one global token limit, cost limit or both, per UTC day, ISO week, calendar month or all time, set with `loke quota set` and shown with `loke quota status`. `core/governance/spend_gate.tk` asks it before every send on the browser route, `loke ask`, `loke proxy` and no-custody dispatch; a refusal is audited as `quota_exceeded`, and a quota that cannot be read refuses. No quota set means unlimited. The estimate asked about is the input only, so one reply, or several sent at once, can pass the limit before the next request is refused. Costs are list prices, not billed amounts. Local models cost nothing, but their tokens count. Model calls loke makes for itself (entity detection, intent classification, embeddings) are not counted.
+**Quotas** (`core/governance/quota.tk`): one global token limit, cost limit or both, per UTC day, ISO week, calendar month or all time, set with `loke quota set` and shown with `loke quota status`. `core/governance/spend_gate.tk` asks it before every send on the browser route, `loke ask`, `loke proxy` and no-custody dispatch; a refusal is audited as `quota_exceeded`, and a quota that cannot be read refuses. No quota set means unlimited. The estimate asked about is the input only, so one reply, or several sent at once, can pass the limit before the next request is refused. Costs are list prices, not billed amounts. Local models cost nothing, but their tokens count. Not limited and not counted: moke's finance categorisation, which asks the local model directly, and the calls loke makes for itself (entity detection, intent classification, embeddings). A reply with usage but no text counts what the provider reported. Setting or removing the quota is audited (`quota_set`, `quota_removed`), in one transaction with the change.
 
 **Scorecard** (`core/governance/scorecard.tk`, `core/governance/dashboard.tk`): a per-provider scorecard (requests, latency, error rate, cost) and a governance scorecard over a period (privacy coverage, local routing ratio, cost, open incidents, audit chain integrity), both derived from the audit trail. Compliance violations, a risk tier breakdown, ownership coverage, trend charts and drill-down are not built.
 
@@ -305,7 +305,7 @@ ooke native binary with web view. Tab management, history, bookmarks. Chat inter
 
 ### Terminal Mode (CLI)
 
-**CLI Proxy** (`cli/src/proxy.tk`): Port 11431. HTTP proxy that filters, checks against policy, sends and records each request, then restores the reply. It refuses a foreign Origin or Host (403), an incomplete request (400), a body over 1 MiB (413) and a client that stalls (408), and serves four connections at once.
+**CLI Proxy** (`cli/src/proxy.tk`): Port 11431. HTTP proxy that filters, checks against policy, sends and records each request, then restores the reply. It refuses a foreign Origin or Host (403), an incomplete request (400), a body over 1 MiB (413), a client that stalls (408) and a request over the spending quota (429, with the reason), and serves four connections at once. Closing its terminal stops it; under `nohup` it stays.
 
 > **A coding tool cannot use it yet (F3.9e).** Any tool name that is not a provider, including `claude-code`, routes
 > to the local Ollama with that name as the model id. Replies are plain text, with status 200 for everything
@@ -322,7 +322,7 @@ ooke native binary with web view. Tab management, history, bookmarks. Chat inter
 
 **MCP Server** (`mcp-toke/src/server.tk`): Port 11460. Tools: compress, decompress, template, analyse.
 
-**MCP Broker** (`mcp-broker/src/server.tk`): Port 11436. Connects local MCP servers. Per-server permissions (tool allowlist/denylist, max-cost, require-approval). Privacy pipeline on all tool call data. A default server that starts after the broker is listed at the first `tools/list` at least ten seconds after its last probe.
+**MCP Broker** (`mcp-broker/src/server.tk`): Port 11436, POST only, four connections at once. A foreign Origin or Host is refused (403), and a stalled, incomplete or oversized request does not hold the others. Connects local MCP servers. Per-server permissions (tool allowlist/denylist, max-cost, require-approval). Privacy pipeline on all tool call data. A default server that starts after the broker is listed at the first `tools/list` at least ten seconds after its last probe.
 
 **Limits.** There is no audit trail on every invocation: the broker records refusals, not forwarded calls
 (**F3b.19**). An outbound privacy failure stops the call; an inbound restore failure passes the reply on with a

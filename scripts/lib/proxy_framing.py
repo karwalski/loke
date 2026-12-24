@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Copyright 2026 loke contributors
 # SPDX-License-Identifier: Apache-2.0
-"""`loke proxy` against clients that stall, stop short or send too much. (F3.9f, F3.9g)
+"""`loke proxy` against clients that stall, stop short or send too much (F3.9f, F3.9g), that are
+refused all at once (GA5.35), and against a switch, a quota (GA5.33, G1.6a) and a closed terminal.
 
 Usage: proxy_framing.py <loke-cli binary> <http_recorder.py> <work dir>
 
@@ -11,10 +12,14 @@ nothing, not even the NER layer's scan. It also reads the banner the proxy print
 """
 import json
 import os
+import pty
 import re
+import signal
 import socket
+import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 BIN, RECORDER, WORK = sys.argv[1:4]
@@ -105,6 +110,27 @@ def refused(name, answer, want, before):
     check(recorded() == before, "%s: nothing was scanned or sent (%d requests)" % (name, recorded() - before))
 
 
+def cli(*args):
+    r = subprocess.run([BIN] + list(args), env=env, capture_output=True, text=True, timeout=120)
+    return r.returncode, r.stdout + r.stderr
+
+
+def audit(sql, *params):
+    c = sqlite3.connect(os.path.join(home, ".loke", "loke.db"), timeout=30)
+    try:
+        return c.execute(sql, params).fetchone()[0]
+    finally:
+        c.close()
+
+
+def listening(p):
+    try:
+        socket.create_connection(("127.0.0.1", p), timeout=0.5).close()
+        return True
+    except OSError:
+        return False
+
+
 home = os.path.join(WORK, "home")
 os.makedirs(os.path.join(home, ".loke"))
 log = os.path.join(WORK, "rec.log")
@@ -193,6 +219,81 @@ try:
     check(status(a) == 200, "six silent clients: another is still answered (%.1fs, got %r)" % (time.time() - t0, a[:80]))
     for s in stalled:
         s.close()
+
+    # GA5.35. Refusals from several worker processes at once. Each appends one audit row, and the
+    # chain must have no fork. RED BEFORE THE FIX: the tail was read and the row inserted in two
+    # steps, so two workers took the same prev_hash and verify reported tampering.
+    n, clients = 400, 4
+    tfn = json.dumps({"prompt": "my tax file number is 123 456 782"}).encode()
+    before = audit("SELECT COUNT(*) FROM audit_log WHERE event_type='policy_require_approval'")
+    refusals = []
+
+    def client():
+        for _ in range(n // clients):
+            refusals.append(status(send(request(tfn), timeout=60)) == 403)
+    threads = [threading.Thread(target=client) for _ in range(clients)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    check(refusals.count(True) == n, "concurrent refusals: all %d are refused (%d)" % (n, refusals.count(True)))
+    rows = audit("SELECT COUNT(*) FROM audit_log WHERE event_type='policy_require_approval'") - before
+    check(rows == n, "concurrent refusals: each has its audit row (%d of %d)" % (rows, n))
+    total = audit("SELECT COUNT(*) FROM audit_log")
+    distinct = audit("SELECT COUNT(DISTINCT prev_hash) FROM audit_log")
+    check(distinct == total, "concurrent refusals: no two rows share a prev_hash (%d distinct of %d)" % (distinct, total))
+    rc, out = cli("audit", "verify")
+    check(rc == 0 and "audit chain intact" in out, "concurrent refusals: loke audit verify passes (rc %d, %r)" % (rc, out[:300]))
+
+    # G1.6a. The proxy asks about `local`; switching off `ollama` stops it too.
+    rc, out = cli("kill-switch", "on", "--provider", "ollama")
+    check(rc == 0, "kill switch: ollama is switched off (%r)" % out[:200])
+    before = recorded()
+    a = send(request(good))
+    check('"error":"kill_switch"' in a, "kill switch on ollama: the proxy refuses (got %r)" % a[-300:])
+    check(recorded() == before, "kill switch on ollama: nothing was scanned or sent")
+    cli("kill-switch", "off", "--provider", "ollama")
+    a = send(request(good))
+    check(status(a) == 200 and "Status of the harness record." in a, "kill switch off: answered again (got %r)" % a[:160])
+
+    # GA5.33. The quota's refusal says it is the quota's.
+    cli("quota", "set", "--period", "daily", "--tokens", "5")
+    a = send(request(good))
+    check(status(a) == 429 and '"error":"quota_exceeded"' in a and "daily spending quota (0 of 5 tokens used)" in a,
+          "quota: the proxy answers 429 with the quota's reason (got %r)" % a[-300:])
+    cli("quota", "remove")
+    check(status(send(request(good))) == 200, "quota removed: answered again")
+    changes = audit("SELECT COUNT(*) FROM audit_log WHERE event_type IN ('quota_set','quota_removed')")
+    check(changes == 2, "quota: setting and removing it are audited (%d rows)" % changes)
+    rc, out = cli("audit", "verify")
+    check(rc == 0, "the audit chain is intact after all of it (%r)" % out[:300])
+
+    # Closing the terminal stops the proxy. RED BEFORE THE FIX: std.http's server takes a hangup
+    # as "reload", so it kept serving with no terminal. The master side of a real pty is closed.
+    hport = free_port()
+    pid, master = pty.fork()
+    if pid == 0:
+        os.execve("/bin/sh", ["sh", "-c", '"$0" proxy claude-code --port "$1"; :', BIN, str(hport)], env)
+    check(wait_for(lambda: listening(hport)), "hangup: a proxy listens in its own terminal")
+    os.close(master)
+    check(wait_for(lambda: not listening(hport)), "hangup: closing the terminal stops it")
+    time.sleep(3)
+    check(not listening(hport), "hangup: and it does not come back")
+    try:
+        os.killpg(pid, signal.SIGTERM)  # a proxy that outlived its terminal is not left running
+    except (ProcessLookupError, PermissionError):
+        pass
+    os.waitpid(pid, 0)
+
+    # Under nohup, which asks for the opposite, it stays.
+    nport = free_port()
+    kept = subprocess.Popen(["nohup", BIN, "proxy", "claude-code", "--port", str(nport)], env=env, start_new_session=True,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    procs.append(kept)
+    check(wait_for(lambda: listening(nport)), "nohup: a proxy listens")
+    os.killpg(kept.pid, signal.SIGHUP)
+    time.sleep(4)
+    check(listening(nport), "nohup: a hangup leaves it serving")
 
     # F3.9g. What the banner says is what runs. Read once the proxy has stopped, which is when its
     # buffered output reaches the file.

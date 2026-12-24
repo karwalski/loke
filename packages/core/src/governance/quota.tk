@@ -8,6 +8,7 @@ i=db:std.db;
 i=str:std.str;
 i=time:std.time;
 i=s:core.storage.db;
+i=au:core.storage.audit;
 
 t=$quotarule{
   id:str;
@@ -272,7 +273,7 @@ f=recordusage(store:i64;scope:str;tokens:i64;cost:f32):bool{
 
 (* The limit is written as whole cents: str.fromfloat keeps six significant digits, which
    would round a limit of $12345.67. *)
-f=setrule(store:i64;rule:$quotarule):bool{
+f=writerule(rule:$quotarule):bool{
   <mt db.exec("INSERT INTO quota_rules (id,scope,limit_tokens,limit_cost_usd,period)
      VALUES (?,?,?,CAST(? AS INTEGER)/100.0,?)
      ON CONFLICT(id) DO UPDATE SET
@@ -286,11 +287,32 @@ f=setrule(store:i64;rule:$quotarule):bool{
 };
 
 
-f=removerule(store:i64;id:str):bool{
+f=deleterule(id:str):bool{
   <mt db.exec("DELETE FROM quota_rules WHERE id=?";@(id)) {
     $ok:v true;
     $err:e false
   }
+};
+
+(* GA5.33. A change of the quota is audited, as a kill-switch change is: quota_set or
+   quota_removed, with what it was set to in correlation_id. The change and its row are one
+   transaction, so a quota is not changed without a record of it. *)
+f=changerow(store:i64;eventtype:str;what:str):bool{
+  <au.insertbound(store;$auditevent{eventtype:eventtype;usecase:"";modelid:"";provider:"";sensitivity:"";risktier:"";tokensin:0 as u32;tokensout:0 as u32;costusd:0.0;durationms:0 as u32;correlationid:what};"")
+};
+
+f=setrule(store:i64;rule:$quotarule):bool{
+  if(!au.begintx()){ <false }el{};
+  if(!writerule(rule)){ <au.endtx(false) }el{};
+  <au.endtx(changerow(store;"quota_set";"quota:\(rule.id):\(rule.period):tokens=\(rule.limittokens):cents=\(centsof(rule.limitcostusd))"))
+};
+
+(* Removing a rule that is not there changes nothing, so it writes no row. *)
+f=removerule(store:i64;id:str):bool{
+  if(!au.begintx()){ <false }el{};
+  if(!deleterule(id)){ <au.endtx(false) }el{};
+  if(s.scalari64("SELECT changes() AS n";@();"n";0)==0){ <au.endtx(true) }el{};
+  <au.endtx(changerow(store;"quota_removed";"quota:\(id)"))
 };
 
 f=listrules(store:i64):@$quotarule{

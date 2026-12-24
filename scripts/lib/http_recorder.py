@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """A local HTTP server that records EVERY request it receives, whatever the method. (VM1.6e)
 
-Usage: http_recorder.py <log-file> <port-file> [answer|garbage|silent|echo|mcpecho|analyzepast|harness|financecat] [<cert.pem> <key.pem>]
+Usage: http_recorder.py <log-file> <port-file> [answer|garbage|silent|echo|mcpecho|analyzepast|harness|financecat|emptyusage] [<cert.pem> <key.pem>]
 
 It binds a port the OS hands out on 127.0.0.1 and writes the number to <port-file> once it
 is listening, so a test needs no fixed port and two runs cannot collide. Each request is
@@ -333,6 +333,10 @@ class H(http.server.BaseHTTPRequestHandler):
             self._send({"models": [{"name": m, "size": 7} for m in MODELS]})
         elif p == "/api/version":
             self._send({"version": "0.0.0-recorder"})
+        elif p == "/api/chat" and MODE == "emptyusage":
+            # GA5.33: a model that used its whole allowance and wrote no text.
+            self._send({"model": "fake", "message": {"role": "assistant", "content": ""}, "done": True,
+                        "prompt_eval_count": 1000, "eval_count": 2048})
         elif p == "/api/chat" and MODE == "harness" and "Classify the intent" in body:
             # F3.9: no task named, so the classifier keeps its keyword result, as
             # scripts/lib/fake_ollama.py answers it for smoke_e2e.sh.
