@@ -172,6 +172,8 @@ rather than kept as an unused value. Reinstating it means adding it here and to 
 | F3b.18 | S | **Done** — 2026-11-09 | **The CLI proxy and the MCP broker audit no privacy refusal and record no per-layer metrics** [Evidence](archive/story-evidence/F3b.md#f3b18) |
 | F3b.19 | M | **Partial** — 2026-12-23 | **A request the CLI proxy or the MCP broker forwards has no audit row or disclosure record** — Filed 2026-11-09 by F3b.18 (W114), read, not measured over a binary. `POST /api/pipeline` and `loke ask` reserve a disclosure record and its `llm_dispatch` audit row before a request leaves the process and complete it after (`core.audit.disclosure`, `core.audit.hoprecord.reserve`/`outcome`, DA1.7, F5.3); `cli.proxy.handlerequestwith` (`disp.trydispatch`) and `mcpbroker.proxy.proxysendrequest` (`reach.localpost` to the upstream MCP server) send with neither, so what they disclose is absent from the disclosure log and the audit trail, and the per-layer metrics F3b.18 records for a forwarded run are bound by no audit row (claims E4 already notes that these paths record no request). To do: reserve before send and complete after, as `loke ask` does through `core.audit.hoprecord`, refusing to send when the reservation cannot be written; decide the custody and provider class of an upstream MCP server; a test per caller against a recorder.<br><br>**Partial 2026-12-23 (W140): the CLI proxy half.** `cli.proxy.handlerequestwith` now sends through `core.router.fallback.sendhop`, the hop `loke ask` sends with, in place of `disp.trydispatch`: the disclosure record and its `llm_dispatch` audit row are reserved (`core.audit.hoprecord.reserve`) before the body leaves the process; when they cannot be written the hop is refused (`llm_request_refused`, code `unrecorded`) and nothing is sent; after the send the record is completed with `llm_request` or `llm_request_failed`. One hop, on the run's request id. A non-loopback `providers.ollama_url` is refused as it is for `loke ask` (MK6.21). The redact-and-forward selection the record names is `user_choice`, selected by `user`, as `loke ask` records it. The proxy passed `"none"`/`"none"`, which is outside NC1.8's closed vocabulary, so the reserve would have refused every request. **That selection was chosen by analogy with `loke ask` and is open for the user to confirm.** (Since the F3.9 update of 2026-12-23 a request carrying a foreign Origin or Host is refused 403 before anything is recorded, so a foreign web page's request can no longer be recorded as the user's `user_choice` send.) Evidence: `tests/unit/audit/test_refusal_audit_callers.tk` checks a forwarded request to a dead upstream. It has a disclosure row (failed, ollama, redacted-data, user_choice by user) and its `llm_dispatch` and `llm_request_failed` rows, each bound to the record, under use case `cli-proxy`. The vetoed request has none. Over the built binary, the proxy phase of `scripts/smoke_privacy_harness.sh` (F3.9) checks every cell: one completed row whose `bytes_body` is the octets the stand-in received, its audit rows bound to it, and `loke audit verify` passing. **Mutants killed** (source saved outside the tree, restored, checked with `cmp`): `disp.trydispatch` in place of `sendhop` fails the unit test's two record assertions and every harness cell ("one disclosure row per hop that sent: rows 0"); the facts' selection put back to `"none"` fails the same two assertions and every cell (nothing reaches the model: the reserve refuses). **Not done:** (1) the MCP broker half (`mcpbroker.proxy.proxysendrequest`), which needs the custody and provider class of an upstream MCP server decided; ~~(2) the proxy evaluates no organisation policy, so its hops' decision trace says `not_evaluated` (filed in F3.9e)~~: closed by the F3.9 update of 2026-12-23, the proxy decides it as `loke ask` does and its hops' trace carries the decision. |
 | F3b.20 | M |  | **A name written a second way is forwarded in clear** — Filed 2026-12-24 by the local review, read in the code, not reproduced. `ner.place` keeps a value found verbatim and only searches loosely when it is not. With "Jane Citizen" and "Jane  Citizen" (two spaces) in one prompt, only the first is masked, and the second is neither masked nor counted unplaced. To do: mask every loose match as well as the verbatim ones, and check the other layers' placement for the same rule. |
+| F3b.21 | M |  | **Two detected values that partly overlap leave a piece in clear** — Filed 2026-12-24 while fixing the local review's findings (F3b.20), measured on the production functions. With PERSON "Jane Citizen" and ORGANIZATION "Citizen Bank Ltd" in "Jane Citizen Bank Ltd called", the text sent is "Jane [ORGANIZATION_…] called": the first name is forwarded, PERSON is counted as masked, and the run is not refused. To do: mask the union of overlapping spans. |
+| F3b.22 | S |  | **Masking can replace text inside a placeholder it has just written** — Filed 2026-12-24 while fixing the local review's findings (F3b.20), measured. An entity whose value is the word PERSON rewrites another person's placeholder, and a short value replaces the middle of other words. To do: substitute by position in the original text, not by repeated replacement. |
 
 ## Epic F4: Token Optimisation Pipeline
 
@@ -588,6 +590,7 @@ rather than kept as an unused value. Reinstating it means adding it here and to 
 | X4.12 | S | **Done** — 2026-09-24 | **Interpolating a `std.str` result printed a pointer, and the privacy pipeline's summary did it three times** [Evidence](archive/story-evidence/X4.md#x412) |
 | X4.13 | S |  | **CI is red on `foundation/reset`: one of 70 `benchmarks/cb1` tests fails on Linux, and the gate does not name it** — Filed 2026-12-24 by the local review, from CI runs 51227063704 and 51217288138. The tests pass on macOS. The gate pipes their output through `tail -3`, which drops the name. To do: print the failing test in every such step, then find and fix the cause. |
 | X4.14 | S | Blocked — merging `foundation/reset` into `main` is the owner's decision | **CI is red on `main`: the link step finds no `_main`** — Filed 2026-12-24 by the local review, from CI run 51172096440. That workflow clones the default branches of toke and ooke with no pin, which is the likely cause and is not proven. The workflow on `foundation/reset` pins both, and its Build & Test job passes. |
+| X4.15 | S |  | **Some gate steps still hide why they failed** — Filed 2026-12-24 while fixing the local review's findings (X4.13). Several python3 and node steps in `scripts/quality-gate.sh` send their output to /dev/null and print a fixed message. To do: show the output on failure. |
 
 ## Epic X4a: Module-Aware API Handler Compilation
 
@@ -928,6 +931,8 @@ loke is local-first and single-user by design. The companion device support (F8)
 | MK6.20 | S | **Done** — 2026-12-23 | **No loke process serves the memory MCP server, yet the broker and moke's panel list it as healthy** [Evidence](archive/story-evidence/MK6.md#mk620) |
 | MK6.21 | S | **Done** — 2026-12-22 | **`shared.reachability.localpost` posts to any host, and the `ollama_url` callers do not check it is local** [Evidence](archive/story-evidence/MK6.md#mk621) |
 | MK6.22 | S |  | **An MCP server that starts after the broker is never listed** — Filed 2026-12-24 by the local review, read in the code, not reproduced. `seedregistry` probes the default servers once, and `aggregateall` skips an unhealthy one for the life of the process. To do: probe again when tools are listed or called, at a bounded rate, in both directions. |
+| MK6.23 | M |  | **One client can hold the MCP broker** — Filed 2026-12-24 while fixing the local review's findings (F3.9f). `std.net` has no read timeout and the accept loop is single-threaded, so a stalled client, or a body holding a NUL octet, blocks every other client. To do: bound it as `loke proxy` is bounded. |
+| MK6.24 | S |  | **The MCP broker checks neither Origin nor Host** — Filed 2026-12-24 while fixing the local review's findings (F3.9f), read, not reproduced. A web page could post a tools/call to the broker on loopback. To do: refuse as `loke proxy` and the API handlers do, with `shared.origin`. |
 
 ## Epic MK7: Demo Readiness
 
@@ -1115,23 +1120,23 @@ hand-edit produced a set of numbers that disagreed with them.*
 
 | Layer | Epics | Stories | Done | Partial | Reopened | Blocked | Queued | Superseded | On hold | Not started |
 |---|---|---|---|---|---|---|---|---|---|---|
-| FOUNDATION LAYER | 10 | 100 | 83 | 11 | 2 | — | — | — | — | 4 |
+| FOUNDATION LAYER | 10 | 102 | 83 | 11 | 2 | — | — | — | — | 6 |
 | PLATFORM LAYER | 6 | 32 | 32 | — | — | — | — | — | — | — |
 | APPLICATION LAYER | 6 | 27 | 27 | — | — | — | — | — | — | — |
 | ACCOUNTABLE AI SYSTEMS LAYER | 3 | 12 | 10 | 1 | — | — | — | — | — | 1 |
 | VALUE AND GOVERNANCE METRICS | 1 | 6 | 5 | 1 | — | — | — | — | — | — |
 | AGENTIC AI | 1 | 10 | 10 | — | — | — | — | — | — | — |
 | MEMORY PALACE AND AAAK SHORTHAND | 2 | 20 | 19 | 1 | — | — | — | — | — | — |
-| CROSS-CUTTING | 9 | 85 | 83 | — | — | 1 | — | — | — | 1 |
-| DEMO LAYER — moke | 7 | 83 | 82 | — | — | — | — | — | — | 1 |
+| CROSS-CUTTING | 9 | 86 | 83 | — | — | 1 | — | — | — | 2 |
+| DEMO LAYER — moke | 7 | 85 | 82 | — | — | — | — | — | — | 3 |
 | Epic T: Test Suite | 14 | 67 | 46 | 1 | — | 19 | — | — | — | 1 |
 | SUMMARY | 2 | 20 | 20 | — | — | — | — | — | — | — |
 | TOOLCHAIN | 1 | 74 | 60 | 4 | — | 4 | — | 1 | — | 5 |
-| DEMO LAYER — moke: DATASETS AND PERSONAL USE | 3 | 52 | 27 | 11 | — | — | — | — | — | 14 |
+| DEMO LAYER — moke: DATASETS AND PERSONAL USE | 3 | 54 | 27 | 11 | — | — | — | — | — | 16 |
 | AUDIT-DRIVEN GAPS | 5 | 47 | 44 | 2 | 1 | — | — | — | — | — |
 | NO-CUSTODY ARCHITECTURE | 4 | 41 | 35 | 4 | — | — | — | — | — | 2 |
-| VERIFICATION PROGRAMME | 14 | 166 | 142 | 13 | — | 7 | — | — | — | 4 |
-| **Total** | **88** | **842** | **725** | **49** | **3** | **31** | — | **1** | — | **33** |
+| VERIFICATION PROGRAMME | 14 | 167 | 142 | 13 | — | 7 | — | — | — | 5 |
+| **Total** | **88** | **850** | **725** | **49** | **3** | **31** | — | **1** | — | **41** |
 
 **By epic — every epic in the document, so none can be absent**
 
@@ -1140,7 +1145,7 @@ hand-edit produced a set of numbers that disagreed with them.*
 | F1 | 1 | 7 | 7 | — | — | — | — | — | — | — |
 | F2 | 1 | 12 | 12 | — | — | — | — | — | — | — |
 | F3 | 1 | 18 | 13 | 2 | — | — | — | — | — | 3 |
-| F3b | 1 | 20 | 13 | 6 | — | — | — | — | — | 1 |
+| F3b | 1 | 22 | 13 | 6 | — | — | — | — | — | 3 |
 | F4 | 1 | 5 | 5 | — | — | — | — | — | — | — |
 | F5 | 1 | 18 | 17 | 1 | — | — | — | — | — | — |
 | F6 | 1 | 8 | 8 | — | — | — | — | — | — | — |
@@ -1169,7 +1174,7 @@ hand-edit produced a set of numbers that disagreed with them.*
 | X1 | 1 | 6 | 6 | — | — | — | — | — | — | — |
 | X2 | 1 | 3 | 3 | — | — | — | — | — | — | — |
 | X3 | 1 | 6 | 6 | — | — | — | — | — | — | — |
-| X4 | 1 | 14 | 12 | — | — | 1 | — | — | — | 1 |
+| X4 | 1 | 15 | 12 | — | — | 1 | — | — | — | 2 |
 | X4a | 1 | 21 | 21 | — | — | — | — | — | — | — |
 | X4b | 1 | 18 | 18 | — | — | — | — | — | — | — |
 | X4c | 1 | 7 | 7 | — | — | — | — | — | — | — |
@@ -1180,7 +1185,7 @@ hand-edit produced a set of numbers that disagreed with them.*
 | MK3 | 1 | 4 | 4 | — | — | — | — | — | — | — |
 | MK4 | 1 | 37 | 37 | — | — | — | — | — | — | — |
 | MK5 | 1 | 4 | 4 | — | — | — | — | — | — | — |
-| MK6 | 1 | 22 | 21 | — | — | — | — | — | — | 1 |
+| MK6 | 1 | 24 | 21 | — | — | — | — | — | — | 3 |
 | MK7 | 1 | 4 | 4 | — | — | — | — | — | — | — |
 | T1 | 1 | 8 | 8 | — | — | — | — | — | — | — |
 | T2 | 1 | 5 | 5 | — | — | — | — | — | — | — |
@@ -1201,7 +1206,7 @@ hand-edit produced a set of numbers that disagreed with them.*
 | F10 | 1 | 74 | 60 | 4 | — | 4 | — | 1 | — | 5 |
 | MK19 | 1 | 11 | 9 | 1 | — | — | — | — | — | 1 |
 | MK20 | 1 | 7 | 7 | — | — | — | — | — | — | — |
-| MK21 | 1 | 34 | 11 | 10 | — | — | — | — | — | 13 |
+| MK21 | 1 | 36 | 11 | 10 | — | — | — | — | — | 15 |
 | GA1 | 1 | 17 | 16 | 1 | — | — | — | — | — | — |
 | GA2 | 1 | 7 | 5 | 1 | 1 | — | — | — | — | — |
 | GA3 | 1 | 7 | 7 | — | — | — | — | — | — | — |
@@ -1214,7 +1219,7 @@ hand-edit produced a set of numbers that disagreed with them.*
 | VM1 | 1 | 19 | 17 | 2 | — | — | — | — | — | — |
 | CB1 | 1 | 7 | 2 | 4 | — | — | — | — | — | 1 |
 | AD1 | 1 | 8 | 6 | 2 | — | — | — | — | — | — |
-| GA5 | 1 | 32 | 28 | — | — | 2 | — | — | — | 2 |
+| GA5 | 1 | 33 | 28 | — | — | 2 | — | — | — | 3 |
 | RG1 | 1 | 13 | 11 | 2 | — | — | — | — | — | — |
 | RS | 1 | 4 | 4 | — | — | — | — | — | — | — |
 | X6 | 1 | 5 | 5 | — | — | — | — | — | — | — |
@@ -1225,9 +1230,9 @@ hand-edit produced a set of numbers that disagreed with them.*
 | BG1 | 1 | 6 | 6 | — | — | — | — | — | — | — |
 | LS1 | 1 | 34 | 31 | 3 | — | — | — | — | — | — |
 | RV1 | 1 | 10 | 10 | — | — | — | — | — | — | — |
-| **Total** | **88** | **842** | **725** | **49** | **3** | **31** | — | **1** | — | **33** |
+| **Total** | **88** | **850** | **725** | **49** | **3** | **31** | — | **1** | — | **41** |
 
-Rows parsed: **842**, across **88** epics and **16** level-1 headings.
+Rows parsed: **850**, across **88** epics and **16** level-1 headings.
 
 Filed under the `# SUMMARY` heading rather than a layer: MK8, MK9. That is where those epics physically sit in the document; the grouping above reports it rather than hiding it.
 
@@ -1498,6 +1503,8 @@ never leaves, not even for categorisation.
 | MK21.26 | S |  | **Footer text is joined to the last transaction of a PDF statement** — Filed 2026-12-24 by the local review, read in the code, not reproduced. `layout` appends any undated text line to the open row with no check on the gap. To do: stop at a gap larger than the table's own line spacing, or outside the description column. |
 | MK21.27 | S |  | **Reviewing a row never clears the tax worksheet's low-confidence flag** — Filed 2026-12-24 by the local review, read in the code, not reproduced. `tax.worksheet` takes no review state. To do: take MK21.5's reviewed rows into account and keep unreviewed ones flagged. |
 | MK21.28 | S |  | **A CSV with a title line above its header cannot be imported** — Filed 2026-12-24 by the local review, read in the code, not reproduced. `csvimport` takes its expected width from the first record, so every real row is rejected as ragged. To do: find the header below a preamble, and report the lines skipped. |
+| MK21.29 | S |  | **Reviewing a row in one import clears the same-numbered row of another** — Filed 2026-12-24 while fixing the local review's findings (MK21.20). `confidence.txunreviewed`, and so `confidence.totals`, matches by row index only. To do: match by import and row. |
+| MK21.30 | S |  | **A Total row stops the date format being proposed, and a negative credit is read two ways** — Filed 2026-12-24 while fixing the local review's findings (MK21.25), read. `mapping.guessdateformat` gives up on one non-date value. `mapping.signedcents` keeps a credit's sign while `structure.pickamount` drops it. To do: tolerate a few non-dates without guessing between day-first and month-first, and use one rule for credits. |
 ---
 
 # AUDIT-DRIVEN GAPS
@@ -1798,6 +1805,7 @@ never leaves, not even for categorisation.
 | GA5.32 | S | **Done** — 2026-10-07 | **`kill_switch_refused` means two things in the audit trail** [Evidence](archive/story-evidence/GA5.md#ga532) |
 | GA5.33 | M |  | **Spending quotas are enforced nowhere, and read a database error as no limit** — Filed 2026-12-24 by the local review, read in the code, not reproduced. `core.governance.quota` has no importer, no code creates a rule, and `findrule` and `check` turn a database error into no rule or no usage. To do: fail closed on an error, ask `wouldexceed` before every provider send, record usage after it, and give the user a way to set, list and see a quota. No rule stays unlimited (GA5.23). |
 | GA5.34 | S |  | **The OAuth authorise URL, with its `state`, is written to the log, and form values are not URL-encoded** — Filed 2026-12-24 by the local audit, read in the code, not reproduced. `core.auth.oauth` logs the whole URL. Token requests go to loopback only today. To do: log the adapter only, and encode the query and form values. |
+| GA5.35 | M |  | **Two processes writing audit rows at once break the audit chain** — Filed 2026-12-24 while fixing the local review's findings (F3.9f), measured: `insertbound` reads the newest hash and inserts in two steps, so concurrent refusals share a `prev_hash` and `loke audit verify` reports tampering that never happened. To do: read and insert in one write transaction, on every path that appends. |
 
 ## Epic RG1: Regulatory Alignment — ANZ First
 
