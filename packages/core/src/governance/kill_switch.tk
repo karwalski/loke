@@ -111,6 +111,35 @@ f=isknownprovider(provider:str):bool{
   <found
 };
 
+(* G1.6a. The names of the provider `provider` is: ollama and local are two names for the one
+   Ollama server, so a switch on either is a switch on both, here and in the organisation
+   policy. Any other provider has its own name only. *)
+f=providernames(provider:str):@str{
+  if(str.eq(provider;"ollama") || str.eq(provider;"local")){ <@("ollama";"local") }el{};
+  <@(provider)
+};
+
+(* Whether the provider is switched off under any of its names, for a status display: a flag
+   that cannot be read is off. *)
+f=providerengaged(store:i64;provider:str):bool{
+  let names=providernames(provider);
+  let on=mut.false;
+  lp(let i=0;i<names.len;i=i+1){
+    if(set.getboolor(store;providerkey(names.get(i));false)){ on=true }el{}
+  };
+  <on
+};
+
+(* The same for a gate: a flag that cannot be read is engaged. *)
+f=providerblocked(provider:str):bool{
+  let names=providernames(provider);
+  let on=mut.false;
+  lp(let i=0;i<names.len;i=i+1){
+    if(flagfailclosed(providerkey(names.get(i)))){ on=true }el{}
+  };
+  <on
+};
+
 (* Refuses a provider name it does not know, so a typo cannot leave the real provider open
    while reporting it blocked. Success is the flag reading back as set. *)
 f=engageprovider(store:i64;provider:str;reason:str):bool{
@@ -122,13 +151,25 @@ f=engageprovider(store:i64;provider:str;reason:str):bool{
   <set.getboolor(store;providerkey(provider);false)
 };
 
+(* Releases the provider under every name it has, with an audit row for each name that was
+   engaged, so neither the switch nor the trail is left showing one of them on. Success is
+   every flag reading back as clear. *)
 f=releaseprovider(store:i64;provider:str):bool{
   if(store==0 || !isknownprovider(provider)){ <refusechange(store;"provider") }el{};
-  set.setbool(store;providerkey(provider);false;"governance");
-  set.setstr(store;str.concat(providerkey(provider);".reason");"";"governance");
-  log.info(str.concat("Kill switch released for provider ";provider);"kill-switch";"system");
-  auditscoped(store;"kill_switch_released";"provider";provider);
-  <!set.getboolor(store;providerkey(provider);true)
+  let names=providernames(provider);
+  let ok=mut.true;
+  lp(let i=0;i<names.len;i=i+1){
+    let name:str=names.get(i);
+    let was=set.getboolor(store;providerkey(name);false);
+    set.setbool(store;providerkey(name);false;"governance");
+    set.setstr(store;str.concat(providerkey(name);".reason");"";"governance");
+    if(was || str.eq(name;provider)){
+      log.info(str.concat("Kill switch released for provider ";name);"kill-switch";"system");
+      auditscoped(store;"kill_switch_released";"provider";name)
+    }el{};
+    if(set.getboolor(store;providerkey(name);true)){ ok=false }el{}
+  };
+  <ok
 };
 
 (* ── G1.6: per-use-case and per-agent scope ───────────────────────────────────────
@@ -254,12 +295,22 @@ f=policyentries(store:i64):@str{
   <entries
 };
 
+(* Whether the policy switches the provider off under any of its names (G1.6a). *)
+f=policyprovider(entries:@str;provider:str):bool{
+  let names=providernames(provider);
+  let on=mut.false;
+  lp(let i=0;i<names.len;i=i+1){
+    if(listed(entries;"provider:\(names.get(i))")){ on=true }el{}
+  };
+  <on
+};
+
 (* Which of the policy's switches blocks this request, or "": "policy_unreadable",
    "policy_global", "policy_provider" or "policy_use_case". *)
 f=policyscope(entries:@str;provider:str;usecase:str):str{
   if(listed(entries;"global:unreadable")){ <"policy_unreadable" }el{};
   if(listed(entries;"global:all")){ <"policy_global" }el{};
-  if(listed(entries;"provider:\(provider)")){ <"policy_provider" }el{};
+  if(policyprovider(entries;provider)){ <"policy_provider" }el{};
   if(listed(entries;"use_case:\(usecase)")){ <"policy_use_case" }el{};
   <""
 };
@@ -274,6 +325,7 @@ f=policyglobal(entries:@str):bool{
 f=policyholds(scope:str;target:str):bool{
   let entries=op.killswitchentries(op.load(op.policypath()));
   if(policyglobal(entries)){ <true }el{};
+  if(str.eq(scope;"provider")){ <policyprovider(entries;target) }el{};
   <listed(entries;"\(scope):\(target)")
 };
 
@@ -427,7 +479,7 @@ f=blockedscope(store:i64;provider:str;usecase:str):str{
   let fromorg=policyscope(policyentries(store);provider;usecase);
   if(str.len(fromorg)>0){ <fromorg }el{};
   if(localglobalblocked(store)){ <"global" }el{};
-  if(flagfailclosed(providerkey(provider))){ <"provider" }el{};
+  if(providerblocked(provider)){ <"provider" }el{};
   if(isusecaseblocked(store;usecase)){ <"use_case" }el{};
   <""
 };
@@ -471,15 +523,15 @@ f=blockedagents(store:i64):@str{
 };
 
 (* Every active entry: "global" when the global switch is engaged, then each blocked
-   provider by name, then "use_case:<id>" per blocked use case and "agent:<id>" per
-   blocked agent. The organisation policy's are policyactive's. *)
+   provider by name (both names of the local Ollama server, whichever was switched off),
+   then "use_case:<id>" per blocked use case and "agent:<id>" per blocked agent. The organisation policy's are policyactive's. *)
 f=listactive(store:i64):@str{
   let out=mut.@();
   if(isengaged(store)){ out=out.push("global") }el{};
   let all=providers();
   lp(let i=0;i<all.len;i=i+1){
     let p=all.get(i);
-    if(set.getboolor(store;providerkey(p);false)){ out=out.push(p) }el{}
+    if(providerengaged(store;p)){ out=out.push(p) }el{}
   };
   let ucs=usecases();
   lp(let j=0;j<ucs.len;j=j+1){
@@ -495,13 +547,34 @@ f=listactive(store:i64):@str{
 
 f=policyitem(entry:str):str{ <"policy:\(entry)" };
 
+f=providerentry(name:str):str{ <"provider:\(name)" };
+
+(* A policy entry under each name of the provider it switches off; any other entry alone. *)
+f=entrynames(entry:str):@str{
+  if(!str.startswith(entry;"provider:")){ <@(entry) }el{};
+  <providernames(str.trimprefix(entry;"provider:")).map(&providerentry)
+};
+
 (* G1.6. The organisation policy's switches, as "policy:<scope>:<target>", for
-   `loke kill-switch status` beside listactive. *)
+   `loke kill-switch status` beside listactive. A provider switched off under one of its names
+   is listed under each, as listactive lists it. *)
 f=policyactive(store:i64):@str{
-  <policyentries(store).map(&policyitem)
+  let entries=policyentries(store);
+  let out=mut.@();
+  lp(let i=0;i<entries.len;i=i+1){
+    let names=entrynames(entries.get(i));
+    lp(let j=0;j<names.len;j=j+1){
+      let item=policyitem(names.get(j));
+      if(!listed(out;item)){ out=out.push(item) }el{}
+    }
+  };
+  <out
 };
 
 f=fallbackmessage(provider:str):str{
+  if(providernames(provider).len>1){
+    <"\(provider) is switched off by the kill switch, so this request was not sent. ollama and local are one provider, the local Ollama server. An administrator can release it with: loke kill-switch off --provider \(provider)"
+  }el{};
   <"\(provider) is switched off by the kill switch, so this request was not sent. A local model can still answer, or an administrator can release the switch."
 };
 
