@@ -1,7 +1,7 @@
 # loke — Epics & Stories
 
 **License:** Apache 2.0
-**Revised:** 2026-12-24. Current totals are in the generated [summary](#summary).
+**Revised:** 2026-12-25. Current totals are in the generated [summary](#summary).
 
 ---
 
@@ -590,7 +590,7 @@ rather than kept as an unused value. Reinstating it means adding it here and to 
 | X4.11 | S | **Done** — 2026-09-24 | **T-27 was documented for weeks with nothing detecting it, and it cost two build cycles in ten minutes** [Evidence](archive/story-evidence/X4.md#x411) |
 | X4.12 | S | **Done** — 2026-09-24 | **Interpolating a `std.str` result printed a pointer, and the privacy pipeline's summary did it three times** [Evidence](archive/story-evidence/X4.md#x412) |
 | X4.13 | S | **Done** — 2026-12-24 | **CI is red on `foundation/reset`: one of 70 `benchmarks/cb1` tests fails on Linux, and the gate does not name it** — A rounding error in the Wilson interval, fixed, and the gate names a failing test. CI run 51555865056 on `92891fa8` is green. [Evidence](archive/story-evidence/X4.md#x413) |
-| X4.14 | S | Blocked — merging `foundation/reset` into `main` is the owner's decision | **CI is red on `main`: the link step finds no `_main`** — Filed 2026-12-24 by the local review, from CI run 51172096440. That workflow clones the default branches of toke and ooke with no pin, which is the likely cause and is not proven. The workflow on `foundation/reset` pins both, and its Build & Test job passes. |
+| X4.14 | S | **Done** — 2026-12-25 | **CI is red on `main`: the link step finds no `_main`** — `foundation/reset` was merged into `main` (`4a88f54a`), which brings the pinned toolchain. CI run 51633753193 on `dff11209` of `main` is green. [Evidence](archive/story-evidence/X4.md#x414) |
 | X4.15 | S | **Done** — 2026-12-24 | **Some gate steps still hide why they failed** — Every check in `scripts/quality-gate.sh` runs once and prints all its output when it fails. Forced failures of the result-sink self-test, the MK9 browser check and the dashboard validator now show their cause. [Evidence](archive/story-evidence/X4.md#x415) |
 
 ## Epic X4a: Module-Aware API Handler Compilation
@@ -1128,7 +1128,7 @@ hand-edit produced a set of numbers that disagreed with them.*
 | VALUE AND GOVERNANCE METRICS | 1 | 6 | 5 | 1 | — | — | — | — | — | — |
 | AGENTIC AI | 1 | 10 | 10 | — | — | — | — | — | — | — |
 | MEMORY PALACE AND AAAK SHORTHAND | 2 | 20 | 19 | 1 | — | — | — | — | — | — |
-| CROSS-CUTTING | 9 | 86 | 85 | — | — | 1 | — | — | — | — |
+| CROSS-CUTTING | 9 | 86 | 86 | — | — | — | — | — | — | — |
 | DEMO LAYER — moke | 7 | 85 | 85 | — | — | — | — | — | — | — |
 | Epic T: Test Suite | 14 | 67 | 46 | 1 | — | 19 | — | — | — | 1 |
 | SUMMARY | 2 | 20 | 20 | — | — | — | — | — | — | — |
@@ -1137,7 +1137,7 @@ hand-edit produced a set of numbers that disagreed with them.*
 | AUDIT-DRIVEN GAPS | 5 | 47 | 44 | 2 | 1 | — | — | — | — | — |
 | NO-CUSTODY ARCHITECTURE | 4 | 41 | 35 | 4 | — | — | — | — | — | 2 |
 | VERIFICATION PROGRAMME | 14 | 170 | 148 | 13 | — | 7 | — | — | — | 2 |
-| **Total** | **88** | **854** | **754** | **50** | **3** | **31** | — | **1** | — | **15** |
+| **Total** | **88** | **854** | **755** | **50** | **3** | **30** | — | **1** | — | **15** |
 
 **By epic — every epic in the document, so none can be absent**
 
@@ -1175,7 +1175,7 @@ hand-edit produced a set of numbers that disagreed with them.*
 | X1 | 1 | 6 | 6 | — | — | — | — | — | — | — |
 | X2 | 1 | 3 | 3 | — | — | — | — | — | — | — |
 | X3 | 1 | 6 | 6 | — | — | — | — | — | — | — |
-| X4 | 1 | 15 | 14 | — | — | 1 | — | — | — | — |
+| X4 | 1 | 15 | 15 | — | — | — | — | — | — | — |
 | X4a | 1 | 21 | 21 | — | — | — | — | — | — | — |
 | X4b | 1 | 18 | 18 | — | — | — | — | — | — | — |
 | X4c | 1 | 7 | 7 | — | — | — | — | — | — | — |
@@ -1231,7 +1231,7 @@ hand-edit produced a set of numbers that disagreed with them.*
 | BG1 | 1 | 6 | 6 | — | — | — | — | — | — | — |
 | LS1 | 1 | 34 | 31 | 3 | — | — | — | — | — | — |
 | RV1 | 1 | 10 | 10 | — | — | — | — | — | — | — |
-| **Total** | **88** | **854** | **754** | **50** | **3** | **31** | — | **1** | — | **15** |
+| **Total** | **88** | **854** | **755** | **50** | **3** | **30** | — | **1** | — | **15** |
 
 Rows parsed: **854**, across **88** epics and **16** level-1 headings.
 
