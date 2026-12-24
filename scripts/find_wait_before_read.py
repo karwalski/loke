@@ -16,7 +16,7 @@ module, moke's sysmon page, the installer, and the CLI's updater and signer. Mos
 outputs today, which is luck rather than safety.
 
 It flags a `process.wait(h)` followed, within the next few hundred characters, by
-`process.stdout(h)` or `process.stderr(h)` on the same handle.
+`process.stdout(h)` or `process.stderr(h)` on the same handle in the same function.
 
     python3 scripts/find_wait_before_read.py --check packages
 """
@@ -33,6 +33,8 @@ from find_sql_literal_now import comment_mask  # noqa: E402
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 WAIT = re.compile(r"process\.wait\((\w+)\)")
+# A handle of the same name in the next function is another handle.
+FUNCTION_END = re.compile(r"^\};", re.M)
 
 
 def scan(raw: str) -> list[tuple[int, str]]:
@@ -43,6 +45,9 @@ def scan(raw: str) -> list[tuple[int, str]]:
             continue
         h = m.group(1)
         after = raw[m.end():m.end() + 800]
+        end = FUNCTION_END.search(after)
+        if end:
+            after = after[:end.start()]
         r = re.search(r"process\.std(out|err)\(" + re.escape(h) + r"\)", after)
         if r and not incomment[m.end() + r.start()]:
             hits.append((raw.count("\n", 0, m.start()) + 1, h))
