@@ -341,11 +341,14 @@ GUARDED=0
 # 2026-10-01 on the development machine: the file changed within two minutes of watching,
 # with no loke process involved), so a change during a test's run is only a suspicion. The
 # runner snapshots the metadata immediately before and after each test binary; on a change
-# it runs that test ONCE more under a fresh HOME and fails it only if the metadata changes
-# AGAIN during the second run. A test that writes to the keychain writes on every run; a
-# coincidence with another process does not repeat on demand. A test whose second run is
-# clean is reported (KEYCHAIN? line) but not failed. The cost, accepted: a test that really
-# does write to the keychain is run twice, so it writes twice before it is failed.
+# it runs that test again under a fresh HOME, up to KC_RERUNS times, and fails it only if the
+# metadata changes during EVERY one. A test that writes to the keychain writes on every run; a
+# coincidence with another process does not repeat on demand. The first clean re-run ends it:
+# the test is reported (KEYCHAIN? line) but not failed. One re-run was not enough (X8.14):
+# on 2026-12-24 another process wrote about every 90 s, and two gate runs each failed a
+# different test, neither of them again. The cost, accepted: a test that really does write to
+# the keychain writes 1+KC_RERUNS times before it is failed.
+KC_RERUNS=4
 #
 # The exemption (X8.10, the user's decision 2026-12-22). The re-run is a coincidence filter,
 # and it only works for tests much shorter than the interval between other processes' writes:
@@ -532,24 +535,28 @@ for SRC in $(find "$DIR" -name 'test_*.tk' -not -path '*/_archived-tests/*' -not
     echo "KEYCHAIN~    $SRC (the watched keychain file changed during its run; not counted and not re-run: the binary imports no keychain symbol — X8.10)"
     KC_SUSPECTS="$KC_SUSPECTS $NAME(exempt)"
   elif [ "$KC_BEFORE" != "$KC_AFTER" ]; then
-    # Suspicion only: confirm with a second run (KEYCHAIN GUARD, above). The re-run's
-    # own result is discarded; only whether the keychain changed again counts.
-    rm -rf "$TESTHOME"; mkdir -p "$TESTHOME"
-    KC_BEFORE2=$(kcstat)
-    HOME="$TESTHOME" LOKE_GUARD_PREFIX="$GUARD_PREFIX" LOKE_GUARD_LOG="$GUARD_LOG" \
-      run_bounded "$BUILDDIR/$NAME.rerun.timedout" "$BUILDDIR/$NAME" >/dev/null 2>&1
-    KC_AFTER2=$(kcstat)
-    if [ "$KC_BEFORE2" != "$KC_AFTER2" ]; then
-      KC_TOUCHED=1
-    else
-      echo "KEYCHAIN?    $SRC (the watched keychain file changed during its run but not during a re-run: another process, not counted)"
+    # Suspicion only: confirm with more runs (KEYCHAIN GUARD, above). A re-run's own result
+    # is discarded; only whether the keychain changed again counts.
+    KC_TOUCHED=1
+    KC_RUN=0
+    while [ "$KC_RUN" -lt "$KC_RERUNS" ]; do
+      KC_RUN=$((KC_RUN+1))
+      rm -rf "$TESTHOME"; mkdir -p "$TESTHOME"
+      KC_BEFORE2=$(kcstat)
+      HOME="$TESTHOME" LOKE_GUARD_PREFIX="$GUARD_PREFIX" LOKE_GUARD_LOG="$GUARD_LOG" \
+        run_bounded "$BUILDDIR/$NAME.rerun.timedout" "$BUILDDIR/$NAME" >/dev/null 2>&1
+      KC_AFTER2=$(kcstat)
+      if [ "$KC_BEFORE2" = "$KC_AFTER2" ]; then KC_TOUCHED=""; break; fi
+    done
+    if [ -z "$KC_TOUCHED" ]; then
+      echo "KEYCHAIN?    $SRC (the watched keychain file changed during its run but not during re-run $KC_RUN: another process, not counted)"
       KC_SUSPECTS="$KC_SUSPECTS $NAME"
     fi
   fi
   if [ -n "$KC_TOUCHED" ]; then
     # Judged first, like REAL_HOME: a test that passed by writing to the user's keychain
     # has not passed.
-    echo "KEYCHAIN     $SRC (the watched keychain file,$KC_GUARD_LIVE, changed during this test and again during a re-run; the test's own exit was $EXIT)"
+    echo "KEYCHAIN     $SRC (the watched keychain file,$KC_GUARD_LIVE, changed during this test and during each of $KC_RERUNS re-runs; the test's own exit was $EXIT)"
     FAIL=$((FAIL+1))
     ERRORS="$ERRORS\n  $SRC (wrote to the user's login keychain — X8.7 keychain guard)"
   elif [ -s "$GUARD_LOG" ]; then

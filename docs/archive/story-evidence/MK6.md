@@ -173,3 +173,39 @@ Status: **Done** — 2026-12-22
 <!-- begin MK6.21 -->
 **`shared.reachability.localpost` posts to any host, and the `ollama_url` callers do not check it is local** — Found 2026-11-15 by MK6.12, by reading at 3d122d0f, not measured over a binary. `localpost`, `localget` and `localdelete` are documented as LOCAL calls, but each checks only `localserviceup`, which answers TRUE for a URL that is not on this machine (it cannot probe a remote port), and then sends. The privacy layers (`presidio`, `ner`, `sidecarclient`, the model registry), `llmlingua`, `intent`, `exo`, the MCP client, the broker, the alert and external webhooks, `policy.loader` and moke's relay check `isloopbackurl` themselves first. These do not: `core.providers.dispatcher.sendbody` for the local provider (POST `/api/chat` to `providers.ollama_url`), `core.models.ollama` (chat, generate, pull, delete), `core.router.routellm`, `core.installer.updater`, `core.mcp.discovery` (host and port given) and `core.feedback.draft`. `providers.ollama_url` and `privacy.presidio_url` in config.toml accept any host; the detection layers fail closed on a non-loopback one (degraded), but the local-provider path sends to it. Decide whether a non-loopback Ollama is a supported configuration; if not, make `localpost`/`localget`/`localdelete` refuse a non-loopback URL (checking every caller above) and validate the settings; if it is, rename those calls and decide what text the local provider may be sent off this machine. Not changed by MK6.12. **Done 2026-12-22.** Decided by the user 2026-12-22: a non-loopback Ollama is NOT a supported configuration. **Built:** `shared.reachability.localserviceup` answers false for any URL whose host is not exactly 127.0.0.1, localhost or [::1] (`isloopbackurl`), so `localpost`, `localget`, `localdelete` and `localanswers` send nothing to one; every caller named above (`core.providers.dispatcher.sendbody` for the local provider, `core.models.ollama` healthcheck/chat/generate/pull/delete, `core.router.routellm`, `core.installer.updater`, `core.mcp.discovery`, `core.feedback.draft`) is now fail-closed on a remote URL with no check of its own. `core.router.fallback.sendhop` refuses a local hop when `providers.ollama_url` is not loopback BEFORE a disclosure row is reserved (audited `llm_request_refused`, reason named), rather than recording a dispatch that could not happen. `shared.config.addresserror`/`urlerror`: a non-loopback `providers.ollama_url` or `privacy.presidio_url` in config.toml is a config error, returned by `core.privacy.layerconfig.resolve`, so every run made with it is refused naming the key (browser, `loke ask`, CLI proxy, broker) and the privacy settings page will not save it. `POST /api/settings` refuses a non-loopback `ollama_url`/`presidio_url` with 400. **Evidence:** `tests/integration/test_loopback_only.tk` (production modules against `scripts/lib/http_recorder.py`; the "remote" address is `http://0.0.0.0:<port>`, which `isloopbackurl` rejects and which, measured with curl 2026-12-22, reaches the recorder on 127.0.0.1, so "nothing sent" is judged on the recorder's log). Mutants killed: the `localserviceup` loopback check removed (18 assertions fail: every local call and every caller sent, e.g. `generate` answered `generated-by-recorder`, the dispatcher got the recorder's chat answer, the log grew; this is also the measurement of the old behaviour); the fallback refusal removed (a disclosure row reserved, no `llm_request_refused`); the `layerconfig` address check removed (the run was forwarded); the settings check removed (400 not returned, value written). **Not done:** `privacy.llmlingua_url` and `privacy.privacy_filter_url` are not validated in config (both clients already refuse a non-loopback host themselves); `http://[::ffff:127.0.0.1]` and `0.0.0.0` reach this machine but are refused as not loopback, which errs the safe way.
 <!-- end MK6.21 -->
+
+## MK6.22
+
+Status: **Done** — 2026-12-24
+
+<!-- begin MK6.22 -->
+**An MCP server that starts after the broker is never listed** — Filed 2026-12-24 by the local review, read in the code, not reproduced. `seedregistry` probes the default servers once, and `aggregateall` skips an unhealthy one for the life of the process. To do: probe again when tools are listed or called, at a bounded rate, in both directions.
+
+**Done 2026-12-24.** The broker probes again when tools are listed, at most every ten seconds, in both directions. `tests/integration/test_broker_late_server.tk`.
+
+**Limits.** A late server can take ten seconds to be listed if a `tools/list` has just probed.
+<!-- end MK6.22 -->
+
+## MK6.23
+
+Status: **Done** — 2026-12-24
+
+<!-- begin MK6.23 -->
+**One client can hold the MCP broker** — Filed 2026-12-24 while fixing the local review's findings (F3.9f). `std.net` has no read timeout and the accept loop is single-threaded, so a stalled client, or a body holding a NUL octet, blocks every other client. To do: bound it as `loke proxy` is bounded.
+
+**Done 2026-12-24.** The broker is served by `http.serveworkerson` with four workers, and probe results are kept in the settings table. `tests/integration/test_broker_late_server.tk`: two stalled clients do not hold a third, and a body with a NUL octet gets 400.
+
+**Limits.** Four stalled at once still make others wait: measured 9.1 s for stalled clients and 28.2 s for four hung upstream calls. The broker's `main` is linked into no shipped binary, so this is proved through the test process.
+<!-- end MK6.23 -->
+
+## MK6.24
+
+Status: **Done** — 2026-12-24
+
+<!-- begin MK6.24 -->
+**The MCP broker checks neither Origin nor Host** — Filed 2026-12-24 while fixing the local review's findings (F3.9f), read, not reproduced. A web page could post a tools/call to the broker on loopback. To do: refuse as `loke proxy` and the API handlers do, with `shared.origin`.
+
+**Done 2026-12-24.** `shared.origin.requestrefused` is asked before anything else. `tests/integration/test_broker_late_server.tk`: a foreign Origin and a foreign Host get 403.
+
+**Limits.** Proved through the test process, as for MK6.23.
+<!-- end MK6.24 -->

@@ -251,3 +251,51 @@ Status: **Done** — 2026-10-07
 
 **Done 2026-10-07.** **The premise was half wrong, and GA5.30's colon rule with it.** No code has ever audited a refused switch CHANGE (`git log -S kill_switch_refused` / `-S recordrefusal` over `packages/`: `engageusecase` and the rest returned false before `auditscoped`). The `<scope>:<target>` `kill_switch_refused` rows were `killswitch.recordrefusal`, called by the browser route's use-case gate (`pipeline.tk` `post`, `use_case:browser-chat`, the same id for every refused request) and by `core.agents.executor` (`agent:<id>`, an agent run). So `reportengine.requestoutcomepredicate`'s colon test dropped real refused browser requests from `compliance_summary`, and would have collapsed them to one if kept. **Built:** one event type per meaning at the writers (`kill_switch.tk`): `kill_switch_refused` is a request the switch stopped, keyed on its own request id (`recordrefusedrequest`; the gate now mints the id its decision trace already had, `pipeline.tk` `refusedbyswitch`, so trace and audit row share it); `kill_switch_agent_refused` an agent run (`recordrefusedagent`, executor); `kill_switch_change_refused` a refused change, now audited for the first time by `engage*`/`release*` of a provider, use case or agent, under `<scope>:unrecognised` only, never the text typed. `recordrefusal` is gone. The global-switch gate in `pipeline.tk` `post` wrote a decision trace and NO audit row; it now writes the same `kill_switch_refused` row (found here, fixed in the same writer). **Engine:** `requestoutcomepredicate` classifies by event type, no colon. Old rows are read, not migrated (audit_log takes INSERT only and each hash covers `event_type`): `kill_switch_refused` + `use_case:%` is a request keyed on its rowid; `kill_switch_refused` + `agent:%` is an agent run and left out. No current writer produces either shape, so the legacy rule cannot touch a new row. **Evidence:** `test_report_events.tk` seeds two legacy use-case refusals, a legacy agent refusal and the three new types (compliance_summary: 11 requests, 3 stopped by the switch); `testmixedtrailchainverifies` writes two legacy rows exactly as the old `auditscoped` did plus the new writers through `audit.insertevent`, and `audit.verifychain` is ok over all six; `testmixedtrailclassified` reports them (2 requests, 1 control change). `test_kill_switch.tk`: each refused change is a `kill_switch_change_refused` row by scope, no row carries the typed target, none is written as `kill_switch_refused`; `test_executor_killswitch.tk`: an agent refusal is `kill_switch_agent_refused`. Over the binary: `smoke_report.sh` runs `loke kill-switch on --use-case no-such-use-case` (exit 1, one `kill_switch_change_refused` row, counted by no template); `smoke_e2e.sh` asserts the use-case refusal is one `kill_switch_refused` row on an id its decision trace shares. Mutant: GA5.30's colon predicate and key restored: `test_report_events` failed 3 assertions by name ("compliance_summary is one row per request: eleven requests, ...", "compliance_summary holds the three requests the switch stopped ...", "over the mixed trail: two requests stopped ..."; `smoke_report.sh` passed, it seeds no legacy row); restored, `cmp` identical. On new rows alone the colon rule happens to agree with the types (every new non-request refusal carries a colon), so it is the legacy rows that kill it. **Also closed here, GA5.31's Not-done (1):** `reportexport.tojson` now carries `rows` and escapes every string through `shared.jsonobj.escape` (no new escaper); `tocsv` is RFC 4180 (a field holding a comma, quote, CR or LF is quoted, quotes doubled). `smoke_report.sh` seeds a row whose model and provider hold a quote, a comma, a newline and a backslash and parses the binary's JSON and CSV with Python's `json` and `csv`, each field back exactly; unit checks of the exact bytes in `test_report_events.tk`. Mutants: JSON escaping removed (`jx.escape` replaced by bare quoting): `smoke_report.sh` "JSON with a quote, comma, newline and backslash in its fields parses, and each comes back exact" and the unit "JSON carries the rows, with every string escaped" failed; CSV quoting removed (`csvfield` never quotes): `smoke_report.sh` "CSV with the same row parses as RFC 4180: one record of five fields, each exact" and the unit "CSV quotes a field holding a comma, quote or newline, and doubles the quote inside it" failed; each restored, `cmp` identical. The planted-value check is kept and passes. **Not done:** (1) the text format still prints a field's newline raw (it is for a terminal, not a parser). (2) `kill_switch_agent_refused` is in no template: agents send nothing to a model yet (executor, LLM stubbed); when they do, a template should say how agent runs are counted. (3) the CSV records end in LF, not RFC 4180's CRLF; Python's reader and spreadsheets accept both, and the CLI adds a final newline of its own.
 <!-- end GA5.32 -->
+
+## GA5.33
+
+Status: **Done** — 2026-12-24
+
+<!-- begin GA5.33 -->
+**Spending quotas are enforced nowhere, and read a database error as no limit** — Filed 2026-12-24 by the local review, read in the code, not reproduced. `core.governance.quota` has no importer, no code creates a rule, and `findrule` and `check` turn a database error into no rule or no usage. To do: fail closed on an error, ask `wouldexceed` before every provider send, record usage after it, and give the user a way to set, list and see a quota. No rule stays unlimited (GA5.23).
+
+**Done 2026-12-24.** `core.governance.spendgate` asks the quota before a provider send, refuses when the store cannot be read, and records usage after. `loke quota` sets, lists and removes rules, and each change is audited. `tests/unit/governance/test_quota.tk`, `tests/integration/test_quota_paths.tk`, and the 429 checks in `scripts/smoke_e2e.sh` and `scripts/smoke_proxy_framing.sh`.
+
+**Limits.** The gate estimates input only, so one reply, or several requests at once, can pass the limit before the next is refused. moke's finance categorisation and loke's own detection calls are not covered. A reply with usage but no text is tested end to end for Ollama only.
+<!-- end GA5.33 -->
+
+## GA5.34
+
+Status: **Done** — 2026-12-24
+
+<!-- begin GA5.34 -->
+**The OAuth authorise URL, with its `state`, is written to the log, and form values are not URL-encoded** — Filed 2026-12-24 by the local audit, read in the code, not reproduced. `core.auth.oauth` logs the whole URL. Token requests go to loopback only today. To do: log the adapter only, and encode the query and form values.
+
+**Done 2026-12-24.** Only the adapter is logged, and query and form values are encoded. `tests/unit/auth`, judged by the recorder and by the log file; `tests/integration/test_hosted_tls.tk`.
+
+**Limits.** `revoke()` is tested through its body builder only, because it reads its token from the keychain.
+<!-- end GA5.34 -->
+
+## GA5.35
+
+Status: **Done** — 2026-12-24
+
+<!-- begin GA5.35 -->
+**Two processes writing audit rows at once break the audit chain** — Filed 2026-12-24 while fixing the local review's findings (F3.9f), measured: `insertbound` reads the newest hash and inserts in two steps, so concurrent refusals share a `prev_hash` and `loke audit verify` reports tampering that never happened. To do: read and insert in one write transaction, on every path that appends.
+
+**Done 2026-12-24.** The tail is read and the row inserted in one `BEGIN IMMEDIATE` transaction. `tests/unit/storage/test_audit_concurrent.tk` (six processes, 600 rows) fails with the transaction removed; `scripts/smoke_proxy_framing.sh` runs `loke audit verify` after 400 concurrent refusals.
+
+**Limits.** A lock held through all three attempts loses the row, and `insertevent` answers false. That case is not tested. Chains already forked by the old code still fail to verify.
+<!-- end GA5.35 -->
+
+## GA5.36
+
+Status: **Done** — 2026-12-24
+
+<!-- begin GA5.36 -->
+**A clock stepped backwards breaks the audit chain** — Filed 2026-12-24 from the local review's second round. The chain's tail and the verifier's order both came from `created_at`, so after the clock went back two rows followed the same one and `loke audit verify` reported tampering. To do: order the chain by insertion.
+
+**Done 2026-12-24.** The tail and the verifier both use insertion order, which the append-only triggers keep. The clock assertion in `tests/unit/storage/test_audit_concurrent.tk` failed on the old code.
+
+**Limits.** `getrecent` and the reports still order and select by the recorded time. Nothing attests the host clock.
+<!-- end GA5.36 -->

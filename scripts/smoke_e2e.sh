@@ -676,9 +676,11 @@ if [ -z "$PF_PORT" ]; then echo "  FAIL the privacy-filter stand-in did not star
 elif [ -e "$WORK/lk/home/.loke/config.toml" ]; then echo "  FAIL a config.toml already exists in the throwaway HOME; this check would not own it" >&2; fail=1
 else
   printf '[privacy]\nprivacy_filter = true\nprivacy_filter_url = "http://127.0.0.1:%s"\nprivacy_filter_threshold = "0.5"\n' "$PF_PORT" > "$WORK/lk/home/.loke/config.toml"
+  # The name comes first in each prompt below because the stand-in always reports it at offsets
+  # 0 to 12, and the text at a sidecar's offsets is masked too (F3b.20).
   PFNAME="Jane Citizen"
   : > "$SEEN"; : > "$SEEN.ner"
-  pipe_post "summarise what $PFNAME asked about the invoice" ""
+  pipe_post "$PFNAME asked about the invoice, summarise what was said" ""
   judge "with the privacy filter configured, the request is answered" 200 '"ok":true'
   if grep -q '^GET /health' "$PF_LOG" && grep -q "^POST /detect .*$PFNAME.*\"threshold\":0.5" "$PF_LOG"; then
     echo "  ok   the pipeline asked the privacy filter, at the configured operating point"
@@ -715,7 +717,7 @@ else
   judge "F3b.6: and names SECRET as the entity type no answering layer masks" 200 '"uncovered_types":["SECRET"],'
   PFALERT='governance alert: privacy layer coverage: no available detection layer masks SECRET; the layers configured for them are down: openai-privacy-filter (privacy-filter sidecar unreachable)'
   ALERTS_BEFORE=$(grep -cF "$PFALERT" "$WORK/lk/home/.loke/loke.log" 2>/dev/null)
-  pipe_post "summarise what $PFNAME asked about the invoice" ""
+  pipe_post "$PFNAME asked about the invoice, summarise what was said" ""
   judge "with the privacy filter down and other layers completing, the request is still answered (degraded)" 200 '"layers_degraded":'
   judge "F3b.6: and the reply names the uncovered entity type" 200 '"uncovered_entity_types":["SECRET"]'
   ALERTS_AFTER=$(grep -cF "$PFALERT" "$WORK/lk/home/.loke/loke.log" 2>/dev/null)
@@ -738,7 +740,7 @@ else
     OPALERT='governance alert: privacy organisation policy: organisation policy loke.policy.json requires the openai-privacy-filter privacy layer'
     OPALERTS_BEFORE=$(grep -cF "$OPALERT" "$WORK/lk/home/.loke/loke.log" 2>/dev/null)
     : > "$SEEN"
-    pipe_post "summarise what $PFNAME asked about the invoice" ""
+    pipe_post "$PFNAME asked about the invoice, summarise what was said" ""
     judge "F3b.8: a policy requiring the privacy filter refuses while the sidecar is down, naming the layer and the policy" 503 '"error":"organisation policy loke.policy.json requires the openai-privacy-filter privacy layer, and it did not scan this request: privacy-filter sidecar unreachable","refused":true'
     if [ -s "$SEEN" ]; then echo "  FAIL F3b.8: the model received a request the policy refused" >&2; fail=1
     else echo "  ok   and the model received nothing"; fi
@@ -758,7 +760,7 @@ else
     # within the hour; the ledger counts it, and GET /api/layermetrics (the governance page's
     # source) shows the violations and the one alert with its occurrences.
     V_BEFORE=$(dl "SELECT COUNT() FROM audit_log WHERE event_type='org_policy_violation'")
-    pipe_post "summarise what $PFNAME asked about the invoice" ""
+    pipe_post "$PFNAME asked about the invoice, summarise what was said" ""
     judge "F3b.8: the same request again is refused again" 503 '"refused":true'
     OPALERTS_AGAIN=$(grep -cF "$OPALERT" "$WORK/lk/home/.loke/loke.log" 2>/dev/null)
     V_AFTER=$(dl "SELECT COUNT() FROM audit_log WHERE event_type='org_policy_violation'")

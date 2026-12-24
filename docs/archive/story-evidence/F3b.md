@@ -149,3 +149,51 @@ Status: **Done** — 2026-11-09
 
 **Done 2026-11-09 (W114).** `cli.proxy.handlerequestwith` and `mcpbroker.proxy.proxyhandleentrywith` now call `core.audit.hoprecord.recordlayers` right after the privacy run, before any audit row (so the `org_policy_*` rows F3b.8 writes now bind the layer digest too), and `hr.privacyrefused` on the run's request id when `pipe.issafetoforward` is false (no layer scanned, an unplaced span, a veto, a layer error, the policy's refusal), exactly as `loke ask` does. The broker also audits its own refusal of a scanned call, an entity found across two argument values, as `privacy_refused`. The rows carry labels and counts (`hr.factsof`), never a value or a hash of one. With a store of 0 nothing is written and the refusal stands. The CLI proxy now records metrics on a `--dry-run` request too (its run happened; nothing is sent). **Evidence:** `tests/unit/audit/test_refusal_audit_callers.tk` (new; production callers, real migrations and chain, throwaway HOME, regex layer in veto mode, nothing sent anywhere: the dispatcher and upstream are on port 9, `scripts/lib/http_recorder.py` stands in for Presidio for the spanning case): per caller, a vetoed request is refused with no text, a new `privacy_refused` row is on the run's request id, the metrics rows on that id record the veto (consensus `regex most-restrictive`, regex layer `completed veto 1`), the row's `layer_digest` equals `audit.layerdigest` of exactly those rows, and `verifychain` passes; a forwarded run records its metrics on its own id and writes no `privacy_refused` row; the broker's spanning refusal is audited and bound; no metrics row or audit column holds the planted address, the name or their sha256. `test_layer_metrics_audit.tk`, `test_org_policy_callers.tk` and `tests/unit/mcp_broker/` still pass. **Mutants** (each built with the full trio, restored from a copy outside the tree, `cmp`-verified): (A) CLI proxy without `privacyrefused` + broker without `recordlayers`: 9 assertions fail, first "the CLI proxy writes a privacy_refused row" and "the MCP broker records the run's per-layer metrics on the refused row's request id"; (B) CLI proxy without `recordlayers` + broker without either `privacyrefused`: 10 fail, first "the CLI proxy records the run's per-layer metrics on the refused row's request id" and "the MCP broker writes a privacy_refused row"; (C) broker without the spanning refusal's `privacyrefused`: 1 fails, "MCP broker: the spanning refusal writes a privacy_refused row on the run's request id, with its metrics". No HTTP smoke: `loke proxy` is not a command of the binary and the broker has no served binary (`scripts/smoke_privacy_harness.sh` header). `docs/privacy-filters.md` and claims E4's note updated. **Not done:** a request either caller forwards still has no audit row or disclosure record, so its metrics are recorded but bound by no row (filed **F3b.19**); a refusal before the run (an unreadable body or arguments, the kill switch) has no run and so no metrics, as on the other paths.
 <!-- end F3b.18 -->
+
+## F3b.20
+
+Status: **Done** — 2026-12-24
+
+<!-- begin F3b.20 -->
+**A name written a second way is forwarded in clear** — Filed 2026-12-24 by the local review, read in the code, not reproduced. `ner.place` keeps a value found verbatim and only searches loosely when it is not. With "Jane Citizen" and "Jane  Citizen" (two spaces) in one prompt, only the first is masked, and the second is neither masked nor counted unplaced. To do: mask every loose match as well as the verbatim ones, and check the other layers' placement for the same rule.
+
+**Done 2026-12-24.** Every spelling of a detected name is masked and counted. A one-word value in another spelling is masked only where it stands alone ("US" is not masked in "business"); a name of several words is masked even where other text runs into it. Text at a sidecar's offsets is always masked. `tests/unit/privacy/test_ner_placement.tk`, whose end-to-end case checks what a recorder standing in for the provider received; `test_privacy_filter_layer.tk`.
+
+**Limits.** A one-word name in another case inside a longer word ("CITIZENS" when "Citizen" was reported) is sent as written when "Citizen" itself is also in the text. Accents beyond Latin-1 are not folded. The verb "will" standing alone is masked for a reported "Will".
+<!-- end F3b.20 -->
+
+## F3b.21
+
+Status: **Done** — 2026-12-24
+
+<!-- begin F3b.21 -->
+**Two detected values that partly overlap leave a piece in clear** — Filed 2026-12-24 while fixing the local review's findings (F3b.20), measured on the production functions. With PERSON "Jane Citizen" and ORGANIZATION "Citizen Bank Ltd" in "Jane Citizen Bank Ltd called", the text sent is "Jane [ORGANIZATION_…] called": the first name is forwarded, PERSON is counted as masked, and the run is not refused. To do: mask the union of overlapping spans.
+
+**Done 2026-12-24.** Values are masked by position in the original text, and overlapping ones become one placeholder of the most sensitive type. `tests/unit/privacy/test_positional_masking.tk` failed 16 assertions on the old code.
+
+**Limits.** After nine rounds of merging, a contrived text gets adjacent placeholders: nothing is left in clear, but it does not restore exactly. The `privacy evaluate` report lists the detections separately, not the merged span.
+<!-- end F3b.21 -->
+
+## F3b.22
+
+Status: **Done** — 2026-12-24
+
+<!-- begin F3b.22 -->
+**Masking can replace text inside a placeholder it has just written** — Filed 2026-12-24 while fixing the local review's findings (F3b.20), measured. An entity whose value is the word PERSON rewrites another person's placeholder, and a short value replaces the middle of other words. To do: substitute by position in the original text, not by repeated replacement.
+
+**Done 2026-12-24.** The same single pass never searches inserted placeholders. `tests/unit/privacy/test_positional_masking.tk` checks the exact masked text and the exact restore.
+
+**Limits.** `restore()` is still one replacement per placeholder.
+<!-- end F3b.22 -->
+
+## F3b.23
+
+Status: **Done** — 2026-12-24
+
+<!-- begin F3b.23 -->
+**Log redaction leaves a piece of a value that two patterns match in part** — Filed 2026-12-24 from the local review's second round. `logsanitiser.sanitise` ran each pattern over the output of the one before, so a card number holding a phone number's shape kept its outer digits in the log line. To do: match every pattern on the original text and mask in one pass.
+
+**Done 2026-12-24.** Every pattern is matched against the original text and masked in one pass. The new assertion in `tests/unit/privacy/test_log_sanitiser.tk` failed on the old code.
+
+**Limits.** The patterns are unchanged: what none of them matches is still logged, such as the rest of a URL after an `@`.
+<!-- end F3b.23 -->
