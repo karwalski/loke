@@ -173,10 +173,7 @@ f=usedfrom(rows:@$dbrow):$quotaused{
 };
 
 f=usedby(rule:$quotarule):$quotaused{
-  <mt db.many("SELECT used_tokens,used_cost_usd FROM quota_usage WHERE rule_id=? AND period_key=? LIMIT 1";@(rule.id;periodkey(rule.period))) {
-    $ok:rows usedfrom(rows);
-    $err:e $quotaused{tokens:0;cost:0.0 as f32;ok:false}
-  }
+  <usedin(rule;periodkey(rule.period))
 };
 
 (* check answers "is this scope over its quota NOW?" — the reading a dashboard wants. Its
@@ -249,23 +246,99 @@ f=wouldexceed(store:i64;scope:str;tokens:i64;cost:f32):bool{
   <projectedover(rule;u.tokens;u.cost;tokens;cost)
 };
 
+(* Adds to what a rule has used in a period. Cost is in nanodollars, whole numbers, so that a
+   reservation and its settlement cancel exactly. Never below zero. *)
+f=addusage(rule:$quotarule;pk:str;tokens:i64;nanos:i64):bool{
+  let id=str.randhex(16);
+  <mt db.exec("INSERT INTO quota_usage (id,rule_id,scope,period_key,used_tokens,used_cost_usd)
+     VALUES (?,?,?,?,CAST(? AS INTEGER),CAST(? AS INTEGER)/1000000000.0)
+     ON CONFLICT(rule_id,period_key) DO UPDATE SET
+       used_tokens=MAX(0,used_tokens+excluded.used_tokens),
+       used_cost_usd=MAX(0.0,used_cost_usd+excluded.used_cost_usd)";@(id;rule.id;rule.scope;pk;str.fromint(tokens);str.fromint(nanos))) {
+    $ok:v true;
+    $err:e false
+  }
+};
+
 f=recordusage(store:i64;scope:str;tokens:i64;cost:f32):bool{
   let rule=findrule(store;scope);
-  if(rule.id=="" || isunreadable(rule)){
-    <false
-  }el{
-    let pk=periodkey(rule.period);
-    let id=str.randhex(16);
-    let tokenss=str.fromint(tokens);
-    let costs=str.fromfloat(cost);
-    <mt db.exec("INSERT INTO quota_usage (id,rule_id,scope,period_key,used_tokens,used_cost_usd)
-       VALUES (?,?,?,?,?,?)
-       ON CONFLICT(rule_id,period_key) DO UPDATE SET
-         used_tokens=used_tokens+excluded.used_tokens,
-         used_cost_usd=used_cost_usd+excluded.used_cost_usd";@(id;rule.id;scope;pk;tokenss;costs)) {
-      $ok:v true;
-      $err:e false
-    }
+  if(rule.id=="" || isunreadable(rule)){ <false }el{};
+  <addusage(rule;periodkey(rule.period);tokens;(((cost as f64)*1000000000.0)+0.5) as i64)
+};
+
+(* GA5.37. Room for a request is reserved before it is sent and settled after it, so that a long
+   reply, or several requests at once, cannot pass the limit between one check and the next.
+
+   hold reads the rule and the usage and adds the request in one write transaction. It answers:
+     ""                    no rule, so nothing is reserved (GA5.23)
+     "held:<period>|<rule>"  reserved; settle takes this back
+     "over"                it would pass a limit, or the rule or usage could not be read
+     "busy"                the write lock or the write was not had
+   settle replaces what was reserved by what was used, in the period it was reserved in. A
+   process that dies between the two leaves its reservation counted until the period ends. *)
+f=nanosused(rule:$quotarule;pk:str):i64{
+  <s.scalari64("SELECT CAST(ROUND(used_cost_usd*1000000000) AS INTEGER) AS n FROM quota_usage WHERE rule_id=? AND period_key=? LIMIT 1";@(rule.id;pk);"n";0)
+};
+
+f=usedin(rule:$quotarule;pk:str):$quotaused{
+  <mt db.many("SELECT used_tokens,used_cost_usd FROM quota_usage WHERE rule_id=? AND period_key=? LIMIT 1";@(rule.id;pk)) {
+    $ok:rows usedfrom(rows);
+    $err:e $quotaused{tokens:0;cost:0.0 as f32;ok:false}
+  }
+};
+
+f=holdover(rule:$quotarule;pk:str;tokens:i64;nanos:i64):bool{
+  if(isunreadable(rule) || blocksall(rule) || tokens<0 || nanos<0){ <true }el{};
+  let u=usedin(rule;pk);
+  if(!u.ok){ <true }el{};
+  if(rule.limittokens>0 && (u.tokens+tokens)>rule.limittokens){ <true }el{};
+  (* A request that costs nothing is not refused by a cost limit (GA5.33). *)
+  if(rule.limitcostusd>0.0 as f32 && nanos>0){
+    if((nanosused(rule;pk)+nanos)>(centsof(rule.limitcostusd)*10000000)){ <true }el{}
+  }el{};
+  <false
+};
+
+(* Inside the transaction hold opened, which it always closes. *)
+f=holdlocked(store:i64;scope:str;tokens:i64;nanos:i64):str{
+  let rule=findrule(store;scope);
+  if(rule.id==""){
+    au.endtx(false);
+    <""
+  }el{};
+  let pk=periodkey(rule.period);
+  if(holdover(rule;pk;tokens;nanos)){
+    au.endtx(false);
+    <"over"
+  }el{};
+  if(au.endtx(addusage(rule;pk;tokens;nanos))){ <"held:\(pk)|\(rule.id)" }el{};
+  <"busy"
+};
+
+f=hold(store:i64;scope:str;tokens:i64;nanos:i64):str{
+  let rule=findrule(store;scope);
+  if(rule.id==""){ <"" }el{};
+  if(isunreadable(rule)){ <"over" }el{};
+  let out=mut."busy";
+  lp(let i=0;i<au.appendattempts() && str.eq(out;"busy");i=i+1){
+    if(au.begintx()){ out=holdlocked(store;scope;tokens;nanos) }el{}
+  };
+  <out
+};
+
+f=isheld(held:str):bool{
+  <str.startswith(held;"held:")
+};
+
+f=settle(held:str;heldtokens:i64;heldnanos:i64;usedtokens:i64;usednanos:i64):bool{
+  if(!isheld(held)){ <true }el{};
+  let parts=str.split(str.trimprefix(held;"held:");"|");
+  if(parts.len!=2){ <false }el{};
+  <mt db.exec("UPDATE quota_usage SET used_tokens=MAX(0,used_tokens+CAST(? AS INTEGER)),
+     used_cost_usd=MAX(0.0,used_cost_usd+CAST(? AS INTEGER)/1000000000.0)
+     WHERE period_key=? AND rule_id=?";@(str.fromint(usedtokens-heldtokens);str.fromint(usednanos-heldnanos);parts.get(0);parts.get(1))) {
+    $ok:v true;
+    $err:e false
   }
 };
 

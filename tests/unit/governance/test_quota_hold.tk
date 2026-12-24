@@ -1,0 +1,143 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=tests.unit.governance.testquotahold;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=std:std;
+i=args:std.args;
+i=process:std.process;
+i=sdb:core.storage.db;
+i=q:core.governance.quota;
+i=sg:core.governance.spendgate;
+i=nd:core.nocustody.dispatch;
+
+(* GA5.37 - room in the quota is reserved before a send and settled after it.
+
+   RED BEFORE THE FIX: a request was compared with the usage recorded so far and recorded when
+   its reply came, so every request in flight at once was judged against the same figure.
+
+   The processes are real: this test runs itself as a child (`<binary> child <dir>`), which only
+   calls core.governance.quota.hold and leaves what it holds unsettled, as a request in flight. *)
+
+f=children():i64{ <6 };
+f=scopes():i64{ <100 };
+
+f=open(dir:str):i64{
+  <mt sdb.openstore(dir) { $ok:s 1; $err:e 0 }
+};
+
+f=child(dir:str):i64{
+  let store=open(dir);
+  let odd=mut.0;
+  lp(let i=0;i<scopes();i=i+1){
+    let h=q.hold(store;"race-\(i)";100;0);
+    if(!q.isheld(h) && !str.eq(h;"over")){ odd=odd+1 }el{}
+  };
+  <odd
+};
+
+f=runout(argv:@str):str{
+  <mt process.spawn(argv) { $ok:h runread(h); $err:e "" }
+};
+
+f=runread(h:$handle):str{
+  let out=mt process.stdout(h) {$ok:s s;$err:e ""};
+  process.wait(h);
+  <str.trim(out)
+};
+
+f=n(sql:str):i64{
+  <sdb.scalari64(sql;@();"n";0-1)
+};
+
+f=used():i64{
+  <n("SELECT COALESCE(SUM(used_tokens),0) AS n FROM quota_usage")
+};
+
+f=nanos():i64{
+  <n("SELECT CAST(ROUND(COALESCE(SUM(used_cost_usd),0)*1000000000) AS INTEGER) AS n FROM quota_usage")
+};
+
+f=rule(tokens:i64;cost:f32;period:str):$quotarule{
+  <$quotarule{id:"global";scope:"global";limittokens:tokens;limitcostusd:cost;period:period}
+};
+
+f=main():i64{
+  let mode=mt args.get(1 as u64) { $ok:v v; $err:e "" };
+  if(str.eq(mode;"child")){
+    <child(mt args.get(2 as u64) { $ok:v v; $err:e "" })
+  }el{};
+
+  let pass=mut.0;
+  let fail=mut.0;
+  let me=mt args.get(0 as u64) { $ok:v v; $err:e "" };
+  let dir=str.concat(std.homedir();"/.loke/test-quota-hold");
+  file.mkdir(dir);
+  file.delete(str.concat(dir;"/loke.db"));
+  let store=open(dir);
+
+  let free=sg.hold(store;"anthropic";"claude-probe";10;4096);
+  if(t.assert(str.len(free)==0 && sg.allowed(free) && used()==0;"with no rule a request is allowed and nothing is held")){pass=pass+1}el{fail=fail+1};
+  let plain="{\"model\":\"m\",\"prompt\":\"p\",\"stream\":false}";
+  if(t.assert(str.eq(sg.capped(store;plain;64);plain);"and a local reply is not limited")){pass=pass+1}el{fail=fail+1};
+
+  (* Two requests in flight. *)
+  q.setrule(store;rule(1000;0.0 as f32;"all-time"));
+  let a=sg.hold(store;"ollama";"m";100;500);
+  let b=sg.hold(store;"ollama";"m";100;500);
+  if(t.assert(sg.allowed(a) && used()==600;"the first holds its input and its longest reply")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!sg.allowed(b) && str.contains(b;"longest reply") && used()==600;"THE SECOND IS REFUSED WHILE THE FIRST IS IN FLIGHT, and holds nothing")){pass=pass+1}el{fail=fail+1};
+  sg.settle(a;"ollama";"m";"{}";"text";90;30;100;500);
+  if(t.assert(used()==120;"answered, the first is counted at what it used (\(used()))")){pass=pass+1}el{fail=fail+1};
+  let c=sg.hold(store;"ollama";"m";100;500);
+  if(t.assert(sg.allowed(c);"and the second then fits")){pass=pass+1}el{fail=fail+1};
+  sg.release(c;"ollama";"m";100;500);
+  if(t.assert(used()==120;"a request that was not sent gives back all it held")){pass=pass+1}el{fail=fail+1};
+  let edge=sg.hold(store;"ollama";"m";380;500);
+  if(t.assert(sg.allowed(edge) && used()==1000;"a request that reaches the limit exactly fits")){pass=pass+1}el{fail=fail+1};
+  let past=sg.hold(store;"ollama";"m";1;0);
+  if(t.assert(!sg.allowed(past);"and one token more does not")){pass=pass+1}el{fail=fail+1};
+  sg.release(edge;"ollama";"m";380;500);
+
+  (* The local reply limit, and the no-custody check that reads past it. *)
+  let body=nd.ollamabody("fake:latest";nd.sentsystem("");"which region has most customers");
+  let capped=sg.capped(store;body;sg.maxreply());
+  if(t.assert(str.endswith(capped;",\"options\":{\"num_predict\":4096},\"stream\":false}") && str.eq(sg.uncapped(capped;sg.maxreply());body);"under a token quota a local body carries the limit, and only that")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(nd.valuesfound(capped;"fake:latest";@(@("options";"4096";"num_predict")))==0;"cells that equal the limit's own words do not count as found")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(nd.valuesfound(capped;"fake:latest";@(@("region";"customers")))==2;"a cell in the question still does")){pass=pass+1}el{fail=fail+1};
+
+  (* Cost, exactly. *)
+  q.removerule(store;"global");
+  q.setrule(store;rule(0;0.07 as f32;"monthly"));
+  let d=sg.hold(store;"anthropic";"claude-probe";1000;4096);
+  if(t.assert(sg.allowed(d) && nanos()==64440000;"a cost quota holds the longest reply at the model's rate (\(nanos()))")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!sg.allowed(sg.hold(store;"anthropic";"claude-probe";1000;4096));"which leaves no room for another")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(sg.allowed(sg.hold(store;"ollama";"m";1000;4096));"a local model costs nothing, so it is still allowed")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(sg.capped(store;plain;64);plain);"and its reply is not limited by a cost quota")){pass=pass+1}el{fail=fail+1};
+  sg.settle(d;"anthropic";"claude-probe";"{}";"text";1000;200;1000;4096);
+  if(t.assert(nanos()==6000000;"settled to the nanodollar (\(nanos()))")){pass=pass+1}el{fail=fail+1};
+
+  (* A period that ends while the request is in flight. *)
+  let now=n("SELECT used_tokens AS n FROM quota_usage WHERE period_key!='all-time'");
+  q.settle("held:2020-01|global";4196;0;300;0);
+  if(t.assert(n("SELECT used_tokens AS n FROM quota_usage WHERE period_key!='all-time'")==now;"settling a request held in an earlier period leaves this one alone")){pass=pass+1}el{fail=fail+1};
+
+  (* Six processes go through a hundred quotas in the same order, each with room for one request,
+     so there are a hundred chances for two of them to pass the same check. *)
+  q.removerule(store;"global");
+  sdb.scalari64("DELETE FROM quota_usage RETURNING 0 AS n";@();"n";0);
+  let made=mut.0;
+  lp(let i=0;i<scopes();i=i+1){
+    if(q.setrule(store;$quotarule{id:"race-\(i)";scope:"race-\(i)";limittokens:100;limitcostusd:0.0 as f32;period:"all-time"})){ made=made+1 }el{}
+  };
+  if(t.assert(made==scopes();"a hundred quotas with room for one request each")){pass=pass+1}el{fail=fail+1};
+  let spawnall="ok=0; pids=''; i=0; while [ $i -lt $2 ]; do $0 child $1 & pids=\"$pids $!\"; i=$((i+1)); done; for p in $pids; do wait $p && ok=$((ok+1)); done; echo $ok";
+  let done=runout(@("/bin/sh";"-c";spawnall;me;dir;"\(children())"));
+  if(t.asserteq(done;"\(children())";"every process was answered held or over, never busy")){pass=pass+1}el{fail=fail+1};
+  let over=n("SELECT COUNT() AS n FROM quota_usage WHERE used_tokens>100");
+  if(t.assert(over==0 && used()==100*scopes();"OF SIX PROCESSES AT ONCE EXACTLY ONE HOLDS EACH QUOTA (\(over) passed twice)")){pass=pass+1}el{fail=fail+1};
+  <fail
+};

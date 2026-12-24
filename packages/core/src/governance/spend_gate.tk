@@ -12,8 +12,8 @@ i=log:shared.log;
 i=s:core.storage.db;
 i=str:std.str;
 
-(* GA5.33. The spending quota on the request path: refusal is asked immediately before each
-   send, beside the kill switch, and record after it. The callers are core.router.fallback.sendhop
+(* GA5.33. The spending quota on the request path: hold is asked immediately before each
+   send, beside the kill switch, and settle after it. The callers are core.router.fallback.sendhop
    (loke ask, loke proxy), page.api.pipeline's hops and core.nocustody.dispatch. Not asked and not
    counted: moke's finance categorisation, which asks the local model through
    core.providers.transport, and the calls loke makes for itself (entity detection, intent
@@ -21,10 +21,13 @@ i=str:std.str;
 
    One scope covers all of them, "global". No rule for it means unlimited (GA5.23).
 
-   The estimate asked about is the request's input: its tokens (shared.types.esttokens) and
-   what they cost at the chosen model's rate (core.providers.cost). As in the pre-flight budget
-   (GA1.5a), the reply is not counted before it is written, so one reply, or several sent at
-   once, can pass the limit; the next request is then refused. *)
+   GA5.37, the owner's decision of 2026-12-24: hold reserves the request's estimated input
+   (shared.types.esttokens) and the longest reply it may get, priced at the chosen model's rate
+   (core.providers.cost), and settle replaces that by what was used. A request that would have
+   fitted with a short reply is therefore refused. The longest reply is the max_tokens a hosted
+   request carries. A local request carried no limit, so while a token quota is set capped gives
+   it one. The input is an estimate: a provider that counts more tokens in it than loke did can
+   still pass the limit by the difference. *)
 f=scope():str{
   <"global"
 };
@@ -51,7 +54,7 @@ f=why(store:i64):str{
   if(q.isunreadable(rule)){ <unread }el{};
   if(q.blocksall(rule)){ <"the spending quota is zero, so nothing is sent. Change it with loke quota set, or remove it with loke quota remove" }el{};
   if(!q.usedby(rule).ok){ <unread }el{};
-  <"this request would exceed the \(rule.period) spending quota (\(limitstext(rule;q.check(store;scope();0;0.0 as f32)))), so it was not sent. See loke quota status"
+  <"with the longest reply it could get, this request would exceed the \(rule.period) spending quota (\(limitstext(rule;q.check(store;scope();0;0.0 as f32)))), so it was not sent. See loke quota status"
 };
 
 (* Whether the reason a send did not happen is why()'s: every text it gives says "spending quota",
@@ -60,17 +63,63 @@ f=isquotareason(reason:str):bool{
   <str.contains(reason;"spending quota")
 };
 
-(* A cost under a cent is asked about as one cent, because the quota compares whole cents and
-   would otherwise read it as free. *)
-f=gatecost(amount:f64):f64{
-  if(amount>0.0 && amount<0.01){ <0.01 }el{};
-  <amount
+(* The longest reply a request asks for when its caller sets no other. page.api.pipeline's
+   maxoutputtokens is the same figure; tests/integration/test_quota_paths.tk holds them equal. *)
+f=maxreply():i64{
+  <4096
 };
 
-(* "" when the request may be sent, else why not. tokensin is the estimated input. *)
-f=refusal(store:i64;provider:str;modelid:str;tokensin:i64):str{
-  if(q.wouldexceed(store;scope();tokensin;gatecost(priceof(provider;modelid;tokensin;0)) as f32)){ <why(store) }el{};
-  <""
+f=nanosof(provider:str;modelid:str;tin:i64;tout:i64):i64{
+  <cost.calccostnanolabel(provider;modelid;tin as u32;tout as u32)
+};
+
+f=plaintail():str{
+  <",\"stream\":false}"
+};
+
+f=captail(maxout:i64):str{
+  <",\"options\":{\"num_predict\":\(maxout)}\(plaintail())"
+};
+
+(* A local request's body with its reply limited to maxout tokens, while a token quota is set.
+   Every body loke builds for Ollama ends with plaintail; any other is returned as it came. *)
+f=capped(store:i64;body:str;maxout:i64):str{
+  if(!str.endswith(body;plaintail())){ <body }el{};
+  if(q.findrule(store;scope()).limittokens>0){ <"\(str.trimsuffix(body;plaintail()))\(captail(maxout))" }el{};
+  <body
+};
+
+(* body without the limit capped gave it. *)
+f=uncapped(body:str;maxout:i64):str{
+  if(!str.endswith(body;captail(maxout))){ <body }el{};
+  <"\(str.trimsuffix(body;captail(maxout)))\(plaintail())"
+};
+
+(* Reserves room for one send: estin is its estimated input, maxout the longest reply. Whether it
+   may be sent is allowed() of the answer; when not, the answer is why, for the user. When it may,
+   the answer goes to settle or release. *)
+f=hold(store:i64;provider:str;modelid:str;estin:i64;maxout:i64):str{
+  let h=q.hold(store;scope();estin+maxout;nanosof(provider;modelid;estin;maxout));
+  if(str.eq(h;"over")){ <why(store) }el{};
+  if(str.eq(h;"busy")){ <"the spending quota could not be updated, so nothing was sent. Try again" }el{};
+  <h
+};
+
+f=allowed(held:str):bool{
+  <str.len(held)==0 || q.isheld(held)
+};
+
+f=settleto(held:str;provider:str;modelid:str;estin:i64;maxout:i64;usedin:i64;usedout:i64):bool{
+  let ok=q.settle(held;estin+maxout;nanosof(provider;modelid;estin;maxout);usedin+usedout;nanosof(provider;modelid;usedin;usedout));
+  if(ok){}el{
+    log.error("the spending quota's usage could not be corrected, so this request stays counted at its reserved size";"spend-gate";"system")
+  };
+  <ok
+};
+
+(* Gives back what was reserved for a request that was not sent. *)
+f=release(held:str;provider:str;modelid:str;estin:i64;maxout:i64):bool{
+  <settleto(held;provider;modelid;estin;maxout;0;0)
 };
 
 (* An answer that is an error document and nothing else: the provider refused the request, so
@@ -80,14 +129,15 @@ f=iserror(raw:str):bool{
   <jx.has(mt json.dec(raw){$ok:okv okv;$jsonerr:errv jx.emptyobj()};"error")
 };
 
-(* Counts one send. tin and tout are what the provider reported, 0 when it reported nothing;
-   raw is its whole reply, answer the text in it, and estin the estimate refusal was asked
-   about. A count that was not reported is estimated, never taken as zero, except for an error
-   document. A send that came back empty may have been processed, so its input is counted.
-   True when there is no quota to count against, or the usage was written. *)
-f=record(store:i64;provider:str;modelid:str;raw:str;answer:str;tin:i64;tout:i64;estin:i64):bool{
-  if(str.len(q.findrule(store;scope()).id)==0){ <true }el{};
-  if(tin<1 && tout<1 && str.len(answer)==0 && iserror(raw)){ <true }el{};
+(* Counts one send, in place of what hold reserved for it. tin and tout are what the provider
+   reported, 0 when it reported nothing; raw is its whole reply and answer the text in it. A count
+   that was not reported is estimated, never taken as zero, except for an error document. A send
+   that came back empty may have been processed, so its input is counted. A raw that begins
+   "loke:refused:" is page.api.pipeline's own refusal, so the request was not sent. (That page
+   calls settle for both: it is at toke's 8 KB limit for the declarations of what it imports.) *)
+f=settle(held:str;provider:str;modelid:str;raw:str;answer:str;tin:i64;tout:i64;estin:i64;maxout:i64):bool{
+  if(str.startswith(raw;"loke:refused:")){ <release(held;provider;modelid;estin;maxout) }el{};
+  if(tin<1 && tout<1 && str.len(answer)==0 && iserror(raw)){ <release(held;provider;modelid;estin;maxout) }el{};
   let usedin=mut.tin;
   let usedout=mut.tout;
   if(tin<1){ usedin=estin }el{};
@@ -95,9 +145,5 @@ f=record(store:i64;provider:str;modelid:str;raw:str;answer:str;tin:i64;tout:i64;
     usedout=t.esttokens(answer) as i64;
     if(usedout<1 && str.len(answer)>0){ usedout=1 }el{}
   }el{};
-  let ok=q.recordusage(store;scope();usedin+usedout;priceof(provider;modelid;usedin;usedout) as f32);
-  if(ok){}el{
-    log.error("the spending quota's usage could not be recorded, so this request is not counted";"spend-gate";"system")
-  };
-  <ok
+  <settleto(held;provider;modelid;estin;maxout;usedin;usedout)
 };
