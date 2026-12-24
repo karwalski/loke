@@ -269,9 +269,9 @@ f=ishighersensitivity(levela:$sensitivitylevel;levelb:$sensitivitylevel):bool{
 (* Dedup is by VALUE, and also drops a lower-confidence overlapping span.
 
    Deduping by span alone was wrong for how anonymisation actually works:
-   anonymisetext replaces with str.replace(text; entity.value; entity.placeholder),
+   anonymisetext masks by value (core.privacy.placeholder.applytotext),
    which substitutes EVERY occurrence of that value. So two entities carrying the same
-   value produced two placeholders, the first str.replace consumed both occurrences,
+   value produced two placeholders, the first consumed both occurrences,
    and the second entity's placeholder never appeared in the text at all — while still
    being reported in the entity count and written to the restoration map. One entity
    per distinct value is what the replacement strategy needs, and it is what makes the
@@ -280,17 +280,6 @@ f=ishighersensitivity(levela:$sensitivitylevel;levelb:$sensitivitylevel):bool{
    The previous version also treated `start==0` as "position unknown" and skipped the
    overlap test for it, which silently exempted every entity at offset 0 — a real
    offset, and the commonest one in a short prompt. *)
-f=seenvalue(kept:@$piientity;value:str):bool{
-  let found=mut.false;
-  lp(let i=0;i<kept.len;i=i+1){
-    let e:$piientity=kept.get(i);
-    if(str.eq(e.value;value)){
-      found=true
-    }el{}
-  };
-  <found
-};
-
 (* PL1.9 -- shadowing is decided over the whole detection list, not over whichever prefix
    of it happened to be kept already.
 
@@ -309,8 +298,8 @@ f=seenvalue(kept:@$piientity;value:str):bool{
 
    WHY THE RELATION IS NARROWER THAN "OVERLAPS AND IS LESS CONFIDENT". Dropping an entity
    means nothing will substitute its value, so it is only safe to drop one whose value is
-   a substring of a survivor that covers its span: ph.applytotext substitutes longest
-   value first, so replacing "Bob Jones" removes the "Bob" inside it. Merely overlapping
+   a substring of a survivor that covers its span: ph.applytotext masks a run with the value
+   that covers it, so replacing "Bob Jones" removes the "Bob" inside it. Merely overlapping
    spans give no such guarantee -- dropping on overlap alone can leave the part of the
    loser that the winner does not cover sitting in the prompt in the clear, which the old
    predicate could do. So `shadow` shadows `target` when the shadow's span covers the
@@ -390,7 +379,7 @@ f=shadowedbyany(entities:@$piientity;target:$piientity):bool{
 
    strictlyshadows also requires the survivor to rank at least as high as what it drops:
    a URL or e-mail address that contains a card number or TFN no longer absorbs it. Both are
-   then kept; applytotext substitutes the longer first, so the inner value's placeholder
+   then kept; applytotext gives the run to the longer, so the inner value's placeholder
    may not appear in the prompt, and restore still returns the text exactly. *)
 f=entityrank(e:$piientity):i64{
   <t.sensrank(maxsensitivity(@(e)))
@@ -414,12 +403,26 @@ f=outranked(entities:@$piientity;i:i64):bool{
   <beaten
 };
 
+(* F3b.20. c with the widest reach any kept detection of its value has. A value that one
+   detection found as a second spelling, masked only as a word, and another reported itself is
+   masked wherever it occurs, whichever of the two is kept. *)
+f=widestreach(entities:@$piientity;c:$piientity):$piientity{
+  if(!ph.iswordonly(c)){ <c }el{};
+  lp(let i=0;i<entities.len;i=i+1){
+    let o:$piientity=entities.get(i);
+    if(!ph.iswordonly(o) && str.eq(o.value;c.value) && !shadowedbyany(entities;o)){
+      <$piientity{entitytype:c.entitytype;value:c.value;start:o.start;end:o.end;confidence:c.confidence;placeholder:c.placeholder}
+    }el{}
+  };
+  <c
+};
+
 f=dedupentities(entities:@$piientity):@$piientity{
   let kept=mut.@();
   lp(let i=0;i<entities.len;i=i+1){
     let candidate:$piientity=entities.get(i);
     if(outranked(entities;i)){}el if(shadowedbyany(entities;candidate)){}el{
-      kept=kept.push(candidate)
+      kept=kept.push(widestreach(entities;candidate))
     }
   };
   <kept
@@ -604,7 +607,7 @@ f=addonly(routing:$routingconfig;reg:$filterregistry;voters:@str;hits:@$piientit
   let out=mut.agreed;
   lp(let i=0;i<base.entities.len;i=i+1){
     let e:$piientity=base.entities.get(i);
-    if(!seenvalue(out;e.value)){ out=out.push(e) }el{}
+    if(!ph.masksalready(out;out.len;e)){ out=out.push(e) }el{}
   };
   <out
 };
@@ -738,7 +741,9 @@ f=run(text:str;basesystemprompt:str;config:$pipelineconfig):$pipelinerun{
   (* PL1.3. Under the configured surrogate scope: per_request, the default, is the call above
      unchanged; per_session keys the token on the session (core.privacy.placeholder). *)
   let scope=ph.effectivescope(config.surrogatescope;config.sessionid);
-  let deduped=ph.assignscoped(dedupedraw;requestid;scope;config.sessionid);
+  (* F3b.21. Values that partly overlap in the text get one entity for all they cover. *)
+  let joined=ph.joinoverlaps(text;dedupedraw;ranksof(dedupedraw));
+  let deduped=ph.assignscoped(joined;requestid;scope;config.sessionid);
   let dedupcount=str.arraylen(deduped);
   let dedupstage=$stageresult{
     stage:$pipelinestage{$dedup:0};

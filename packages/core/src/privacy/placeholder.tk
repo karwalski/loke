@@ -20,6 +20,32 @@ t=$placeholdermap{
 };
 
 
+(* Masking by position; see applytotext and joinoverlaps. *)
+(* One occurrence of entities[owner]'s value. *)
+t=$maskspan{
+  start:i64;
+  end:i64;
+  owner:i64
+};
+
+(* Overlapping occurrences, spans[from] up to but not including spans[to]. owner is the entity
+   whose value covers the whole run, or -1. *)
+t=$maskrun{
+  start:i64;
+  end:i64;
+  owner:i64;
+  from:i64;
+  to:i64
+};
+
+(* What one round of joinoverlaps answers. *)
+t=$joinedlist{
+  entities:@$piientity;
+  ranks:@i64;
+  changed:bool
+};
+
+
 f=newmap():$placeholdermap{
   let entries=@();
   <$placeholdermap{entries:entries}
@@ -273,82 +299,6 @@ f=mapfromentities(entities:@$piientity):$placeholdermap{
 };
 
 
-(* True when (la, ia) precedes (lb, ib) in longest-value-first, then leftmost, order.
-
-   A total order over (value length, list index). It is total because the index makes
-   every pair distinct, and that is the property the selection in applytotext relies on
-   to choose each entity exactly once without a parallel "taken" array. *)
-f=beforeinorder(la:i64;ia:i64;lb:i64;ib:i64):bool{
-  if(la>lb){
-    <true
-  }el if(la<lb){
-    <false
-  }el{
-    <ia<ib
-  }
-};
-
-
-(* The index of the entity that comes next after (prevlen, previdx) in that order, or
-   -1 when none is left. *)
-f=nextinorder(entities:@$piientity;prevlen:i64;previdx:i64):i64{
-  let bestidx=mut.0-1;
-  let bestlen=mut.0;
-  lp(let i=0;i<entities.len;i=i+1){
-    let e:$piientity=entities.get(i);
-    let li=str.len(e.value) as i64;
-    if(beforeinorder(prevlen;previdx;li;i as i64)){
-      if(bestidx<0){
-        bestidx=i as i64;
-        bestlen=li
-      }el if(beforeinorder(li;i as i64;bestlen;bestidx)){
-        bestidx=i as i64;
-        bestlen=li
-      }el{}
-    }el{}
-  };
-  <bestidx
-};
-
-
-(* Length of the longest entity value. Used only to seed the selection with a key that
-   precedes every entity, so the seed needs no magic number and no separate flag. *)
-f=longestvaluelen(entities:@$piientity):i64{
-  let longest=mut.0;
-  lp(let i=0;i<entities.len;i=i+1){
-    let e:$piientity=entities.get(i);
-    let li=str.len(e.value) as i64;
-    if(li>longest){
-      longest=li
-    }el{}
-  };
-  <longest
-};
-
-
-(* The one substitution pass. pipeline.anonymisetext delegates here, and so does the
-   regex layer's own single-layer result — two copies of this loop with two different
-   sources of placeholder is how the collision stayed invisible.
-
-   SUBSTITUTION IS LONGEST-VALUE-FIRST, and that ordering is load-bearing.
-
-   Detection layers routinely emit both a full name and its parts — Presidio reports
-   PERSON "Bob Jones" while a NER layer reports PERSON "Bob" — and dedup keeps both when
-   the spans do not overlap or the longer one is the more confident. Substituting in list
-   order, shortest first, then leaves `[PERSON_2a4c_1] Jones` in the text that goes to the
-   provider: half the name replaced and the SURNAME FORWARDED IN THE CLEAR, with the
-   placeholder for "Bob Jones" never appearing in the prompt at all while still being
-   counted as a detected entity and written to the restore map. That is a leak of exactly
-   the kind this module exists to prevent, and it is silent — the anonymised text looks
-   anonymised, and a round trip of that same text is still byte-identical, because
-   restore is the exact inverse of the substitution that mangled it. So no round-trip
-   assertion can catch this; tests/unit/privacy/test_placeholder_collision.tk asserts the
-   leaked fragment and the missing placeholder directly.
-
-   Longest first cannot have the problem: once `Bob Jones` has become a placeholder, any
-   `Bob` still in the text is a genuinely separate mention and should be substituted.
-   Ties in length are broken by list position, which makes the order total — see
-   beforeinorder. *)
 f=seenvalue(done:@str;v:str):bool{
   let found=mut.false;
   lp(let i=0;i<done.len;i=i+1){
@@ -357,33 +307,309 @@ f=seenvalue(done:@str;v:str):bool{
   <found
 };
 
-f=applytotext(text:str;entities:@$piientity):str{
-  let result=mut.text;
-  let count=entities.len as i64;
-  (* A key that precedes every entity: longer than the longest value, so the first
-     selection is unconstrained whatever previdx is. *)
-  let prevlen=mut.longestvaluelen(entities)+1;
-  let previdx=mut.0;
-  let done=mut.@();
-  lp(let k=0;k<count;k=k+1){
-    let pick=nextinorder(entities;prevlen;previdx);
-    if(pick<0){
-      br
+(* ── Masking by position (F3b.21, F3b.22) ────────────────────────────────────────
+
+   applytotext finds every occurrence of every value in the ORIGINAL text, joins the
+   occurrences that overlap into one run, and writes the result once. It used to be one
+   str.replace per value, longest first, over its own output. That left the uncovered piece
+   of the shorter of two overlapping values in clear ("Jane Citizen" and "Citizen Bank Ltd"
+   in "Jane Citizen Bank Ltd" sent "Jane [ORGANIZATION_ab12_1]"), and it could rewrite a
+   placeholder it had just written (F3b.22).
+
+   A run one value covers takes that value's placeholder: "Bob Jones" over the "Bob" inside
+   it, whatever the list order. A run no single value covers needs an entity of its own to be
+   restorable; joinoverlaps, below, adds it, and core.privacy.pipeline.run calls that before
+   the entities are numbered. *)
+
+(* An entity whose value is a second spelling of what a layer reported ("us" for "US") is
+   masked only where it stands as a word of its own, or it would be cut out of the middle of
+   "business". It is marked by a start past its end, which no real span has: every reader of
+   spans already takes end<=start as "no span", and the mark goes with the entity through
+   consensus, routing and numbering. *)
+f=aswordonly(e:$piientity;value:str):$piientity{
+  <$piientity{entitytype:e.entitytype;value:value;start:1 as u32;end:0 as u32;confidence:e.confidence;placeholder:e.placeholder}
+};
+
+f=iswordonly(e:$piientity):bool{
+  <e.start>e.end
+};
+
+f=asciiword(c:i64):bool{
+  <(c>=97 && c<=122) || (c>=65 && c<=90) || (c>=48 && c<=57)
+};
+
+(* Whether the two-byte UTF-8 character c,d is a Latin letter (U+00C0 to U+024F, without the
+   multiplication and division signs) or a combining mark (U+0300 to U+036F). Any other
+   character is an edge, so that a doubt masks. *)
+f=wideword(c:i64;d:i64):bool{
+  if(c==195){ <d!=151 && d!=183 }el{};
+  <(c>=196 && c<=201) || c==204 || (c==205 && d<=175)
+};
+
+(* The width in bytes of the letter or digit that ends just before `at`, or 0. *)
+f=wordbefore(text:str;at:i64):i64{
+  if(at<1){ <0 }el{};
+  let c=str.charat(text;at-1);
+  if(asciiword(c)){ <1 }el{};
+  if(at>1 && c>=128 && c<192 && wideword(str.charat(text;at-2);c)){ <2 }el{};
+  <0
+};
+
+(* The width of the one that starts at `at`, or 0. *)
+f=wordafter(text:str;at:i64):i64{
+  let c=str.charat(text;at);
+  if(asciiword(c)){ <1 }el{};
+  if(wideword(c;str.charat(text;at+1))){ <2 }el{};
+  <0
+};
+
+(* Whether `at` falls between two letters or digits. *)
+f=insideword(text:str;at:i64):bool{
+  <wordbefore(text;at)>0 && wordafter(text;at)>0
+};
+
+f=standsalone(text:str;start:i64;end:i64):bool{
+  <!insideword(text;start) && !insideword(text;end)
+};
+
+(* The start, and the end, of a span grown to whole words. *)
+f=wordstart(text:str;start:i64):i64{
+  let at=mut.start;
+  lp(let k=0;insideword(text;at);k=k+1){ at=at-wordbefore(text;at) };
+  <at
+};
+
+f=wordend(text:str;end:i64):i64{
+  let at=mut.end;
+  lp(let k=0;insideword(text;at);k=k+1){ at=at+wordafter(text;at) };
+  <at
+};
+
+(* Whether the occurrence of e's value at `start` is one e masks. *)
+f=reaches(text:str;e:$piientity;start:i64):bool{
+  <!iswordonly(e) || standsalone(text;start;start+(str.len(e.value) as i64))
+};
+
+(* Every occurrence of entities[i]'s value, in text order. The search moves on by one byte,
+   not by the value's length, so a value that overlaps itself is found each time. *)
+f=occurrences(text:str;entities:@$piientity;i:i64):@$maskspan{
+  let e:$piientity=entities.get(i);
+  let n=str.len(e.value) as i64;
+  let out=mut.@($maskspan);
+  if(n==0){ <out }el{};
+  let at=mut.str.indexof(text;e.value);
+  lp(let k=0;at>=0;k=k+1){
+    if(reaches(text;e;at)){ out=out.push($maskspan{start:at;end:at+n;owner:i}) }el{};
+    at=str.indexfrom(text;e.value;at+1)
+  };
+  <out
+};
+
+(* True when one of the first n of entities already masks everything e would. F3.1b: a value
+   detected many times is searched for once. *)
+f=masksalready(entities:@$piientity;n:i64;e:$piientity):bool{
+  let found=mut.false;
+  lp(let j=0;j<n && !found;j=j+1){
+    let o:$piientity=entities.get(j);
+    if(str.eq(o.value;e.value) && (!iswordonly(o) || iswordonly(e))){ found=true }el{}
+  };
+  <found
+};
+
+(* Leftmost first, then longest, then earliest in the list. Total, so the result does not
+   depend on the order the values were searched in. *)
+f=spanbefore(a:$maskspan;b:$maskspan):bool{
+  if(a.start!=b.start){ <a.start<b.start }el{};
+  if(a.end!=b.end){ <a.end>b.end }el{};
+  <a.owner<b.owner
+};
+
+f=mergespans(a:@$maskspan;b:@$maskspan):@$maskspan{
+  let out=mut.@($maskspan);
+  let i=mut.0;
+  let j=mut.0;
+  lp(let k=0;i<a.len || j<b.len;k=k+1){
+    let first=mut.j>=b.len;
+    if(i<a.len && j<b.len){ first=spanbefore(a.get(i);b.get(j)) }el{};
+    if(first){
+      out=out.push(a.get(i));
+      i=i+1
     }el{
-      let e:$piientity=entities.get(pick);
-      (* F3.1b. str.replace is global, so a value's first replacement already removes every
-         occurrence of it, and each repeat replaced nothing while still copying the whole
-         text. With one copy per entity and nothing freed, memory grew with entities x text
-         length. A value is replaced once. *)
-      if(!seenvalue(done;e.value)){
-        result=str.replace(result;e.value;e.placeholder);
-        done=done.push(e.value)
-      }el{};
-      prevlen=str.len(e.value) as i64;
-      previdx=pick
+      out=out.push(b.get(j));
+      j=j+1
     }
   };
-  <result
+  <out
+};
+
+(* The occurrences of entities[lo] up to but not including entities[hi], in spanbefore order.
+   Each value's own are in order already, so halves are merged. Not .sort: toke keeps its
+   comparison in one process-wide variable, which two request threads would share. *)
+f=spansin(text:str;entities:@$piientity;lo:i64;hi:i64):@$maskspan{
+  if(hi<=lo){ <@($maskspan) }el{};
+  if(hi-lo==1){
+    if(masksalready(entities;lo;entities.get(lo))){ <@($maskspan) }el{};
+    <occurrences(text;entities;lo)
+  }el{};
+  let mid=(lo+hi)/2;
+  <mergespans(spansin(text;entities;lo;mid);spansin(text;entities;mid;hi))
+};
+
+(* The runs of overlapping spans. Spans that only touch are not one run. The first span of a
+   run starts it and is the longest that does, so if any span covers the run, that one does. *)
+f=runsof(spans:@$maskspan):@$maskrun{
+  let out=mut.@($maskrun);
+  let i=mut.0;
+  lp(let k=0;i<spans.len;k=k+1){
+    let first:$maskspan=spans.get(i);
+    let end=mut.first.end;
+    let j=mut.i+1;
+    lp(let l=0;j<spans.len && spans.get(j).start<end;l=l+1){
+      if(spans.get(j).end>end){ end=spans.get(j).end }el{};
+      j=j+1
+    };
+    let owner=if(first.end==end){first.owner}el{0-1};
+    out=out.push($maskrun{start:first.start;end:end;owner:owner;from:i;to:j});
+    i=j
+  };
+  <out
+};
+
+(* The placeholders of a run no value covers, for a caller that did not call joinoverlaps: one
+   for each span that covers more of the run than those before it. Nothing is left in clear,
+   but the part two values share is restored twice. *)
+f=chain(spans:@$maskspan;r:$maskrun;entities:@$piientity):str{
+  let out=mut."";
+  let covered=mut.r.start;
+  lp(let i=r.from;i<r.to;i=i+1){
+    let s:$maskspan=spans.get(i);
+    if(s.end>covered){
+      let e:$piientity=entities.get(s.owner);
+      out=str.concat(out;e.placeholder);
+      covered=s.end
+    }el{}
+  };
+  <out
+};
+
+(* The one substitution pass. pipeline.anonymisetext delegates here, and so does the
+   regex layer's own single-layer result: two copies of this loop with two different
+   sources of placeholder is how the PL1.1 collision stayed invisible. *)
+f=applytotext(text:str;entities:@$piientity):str{
+  let spans=spansin(text;entities;0;entities.len);
+  if(spans.len==0){ <text }el{};
+  let runs=runsof(spans);
+  let b=str.buf();
+  let at=mut.0;
+  lp(let i=0;i<runs.len;i=i+1){
+    let r:$maskrun=runs.get(i);
+    str.add(b;t.strslice(text;at;r.start));
+    if(r.owner>=0){
+      let e:$piientity=entities.get(r.owner);
+      str.add(b;e.placeholder)
+    }el{
+      str.add(b;chain(spans;r;entities))
+    };
+    at=r.end
+  };
+  str.add(b;t.strslice(text;at;str.len(text) as i64));
+  <str.done(b)
+};
+
+
+(* F3b.21. The entity list with an entity for every run of overlapping values that no single
+   value covers, so that applytotext masks the run with one placeholder that restores it
+   exactly. ranks[i] is entities[i]'s sensitivity rank (shared.types.sensrank's scale).
+
+   TYPE. The most sensitive of the types in the run; then the longest value's, then the
+   earliest's. The placeholder, the count and an approval follow the type, and none may say
+   less than what is under the placeholder.
+
+   COUNT. The run's entity takes the place of the entity it has its type from, unless that one
+   is also masked somewhere on its own; then it is added. So two detections that overlap are
+   counted as two, as they were, no detected type leaves the audit counts, and the count grows
+   only when another value really is in the prompt. The other entities of the run stay,
+   whether or not their placeholders reach the prompt, as a value inside a longer one does
+   (RG1.7c). *)
+f=runowner(spans:@$maskspan;r:$maskrun;entities:@$piientity;ranks:@i64):i64{
+  let best=mut.spans.get(r.from).owner;
+  lp(let i=r.from+1;i<r.to;i=i+1){
+    let o=spans.get(i).owner;
+    let ro=ranks.get(o);
+    let rb=ranks.get(best);
+    let lo=str.len(entities.get(o).value) as i64;
+    let lb=str.len(entities.get(best).value) as i64;
+    if(ro>rb || (ro==rb && (lo>lb || (lo==lb && o<best)))){ best=o }el{}
+  };
+  <best
+};
+
+f=ownsrun(runs:@$maskrun;i:i64):bool{
+  let found=mut.false;
+  lp(let k=0;k<runs.len && !found;k=k+1){
+    if(runs.get(k).owner==i){ found=true }el{}
+  };
+  <found
+};
+
+f=joinonce(text:str;entities:@$piientity;ranks:@i64):$joinedlist{
+  let spans=spansin(text;entities;0;entities.len);
+  let runs=runsof(spans);
+  let joins=mut.@($piientity);
+  let owners=mut.@();
+  let seen=mut.@();
+  lp(let k=0;k<runs.len;k=k+1){
+    let r:$maskrun=runs.get(k);
+    if(r.owner<0){
+      let value=t.strslice(text;r.start;r.end);
+      if(!seenvalue(seen;value)){
+        let o=runowner(spans;r;entities;ranks);
+        let e:$piientity=entities.get(o);
+        seen=seen.push(value);
+        owners=owners.push(o);
+        joins=joins.push($piientity{entitytype:e.entitytype;value:value;start:r.start as u32;end:r.end as u32;confidence:e.confidence;placeholder:""})
+      }el{}
+    }el{}
+  };
+  if(joins.len==0){ <$joinedlist{entities:entities;ranks:ranks;changed:false} }el{};
+  let out=mut.@($piientity);
+  let outranks=mut.@();
+  let placed=mut.@();
+  lp(let i=0;i<entities.len;i=i+1){
+    let j=mut.0-1;
+    lp(let k=0;k<owners.len && j<0;k=k+1){
+      if(owners.get(k)==i){ j=k }el{}
+    };
+    if(j>=0 && !ownsrun(runs;i)){
+      out=out.push(joins.get(j));
+      placed=placed.push(j)
+    }el{
+      out=out.push(entities.get(i))
+    };
+    outranks=outranks.push(ranks.get(i))
+  };
+  lp(let k=0;k<joins.len;k=k+1){
+    let done=mut.false;
+    lp(let p=0;p<placed.len;p=p+1){
+      if(placed.get(p)==k){ done=true }el{}
+    };
+    if(!done){
+      out=out.push(joins.get(k));
+      outranks=outranks.push(ranks.get(owners.get(k)))
+    }el{}
+  };
+  <$joinedlist{entities:out;ranks:outranks;changed:true}
+};
+
+(* Repeated, because a run's text can occur a second time and overlap something else there.
+   Each round's values are longer, so it ends; the bound is for a text built to prolong it,
+   and what is then left is masked by chain. *)
+f=joinoverlaps(text:str;entities:@$piientity;ranks:@i64):@$piientity{
+  let cur=mut.joinonce(text;entities;ranks);
+  lp(let k=0;cur.changed && k<8;k=k+1){
+    cur=joinonce(text;cur.entities;cur.ranks)
+  };
+  <cur.entities
 };
 
 
@@ -391,8 +617,8 @@ f=applytotext(text:str;entities:@$piientity):str{
    not a prefix of `[EMAIL_10]` because the closing bracket intervenes. Uniqueness of
    the placeholder, which assignplaceholders guarantees, is the whole requirement.
 
-   Note that the same is NOT true of the value side — see applytotext, which does have
-   to order. The asymmetry is the closing bracket: placeholders are self-delimiting and
+   Note that the same is NOT true of the value side — see applytotext, which works by
+   position. The asymmetry is the closing bracket: placeholders are self-delimiting and
    real names are not. *)
 f=restore(text:str;map:$placeholdermap):str{
   let result=mut.text;
