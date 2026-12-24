@@ -251,24 +251,42 @@ f=fielddate(fd:$rawfield;fmt:str):str{
   <parsedate(fd.text;fmt)
 };
 
-(* The non-empty samples that are not year-first. Year-first samples are unambiguous, and in a
-   workbook they are the dates std.xlsx resolved, so the pattern is decided by the others. *)
+(* The samples shaped as dates that are not year-first. Year-first samples are unambiguous, and in
+   a workbook they are the dates std.xlsx resolved, so the pattern is decided by the others. *)
 f=dayfirstsamples(samples:@str):@str{
   let out=mut.@();
   lp(let i=0;i<samples.len;i=i+1){
-    let s:str=samples.get(i);
-    if(str.trim(s).len>0 && !yearfirst(shapeof(s))){
-      out=out.push(s)
+    let d=shapeof(samples.get(i));
+    if(d.ok && !yearfirst(d)){
+      out=out.push(samples.get(i))
     }el{}
   };
   <out
 };
 
-(* The pattern a column's dates are written in, e.g. "DD/MM/YYYY" or "D/M/YY"; "" when the
-   samples are not all dates of one shape, or when one sample proves day-first and another
-   month-first. Day-first is proposed when nothing proves either (see dateorderambiguous). *)
+(* How many samples have text that is not shaped as a date, such as the "Total" of a last row. *)
+f=strays(samples:@str):i64{
+  let n=mut.0;
+  lp(let i=0;i<samples.len;i=i+1){
+    let s:str=samples.get(i);
+    if(str.trim(s).len>0 && !shapeof(s).ok){
+      n=n+1
+    }el{}
+  };
+  <n
+};
+
+(* The pattern a column's dates are written in, e.g. "DD/MM/YYYY" or "D/M/YY"; "" when they are
+   not all of one shape, or when one proves day-first and another month-first. Day-first is
+   proposed when nothing proves either (see dateorderambiguous). Values not shaped as dates are
+   passed over when there are at least two dates for each; the column is then not a clean one, so
+   an order nothing proves is left undecided. A date of another shape is never passed over. *)
 f=guessdateformat(samples:@str):str{
   let rest=dayfirstsamples(samples);
+  let stray=strays(samples);
+  if(stray>0 && nonempty(samples)<stray*3){
+    <""
+  }el{};
   if(rest.len==0){
     let anyiso=mut.false;
     lp(let i=0;i<samples.len;i=i+1){
@@ -288,7 +306,7 @@ f=guessdateformat(samples:@str):str{
   let short=mut.false;
   lp(let i=0;i<rest.len;i=i+1){
     let d=shapeof(rest.get(i));
-    if(!d.ok || d.a.len>2 || (d.c.len!=2 && d.c.len!=4)){
+    if(d.a.len>2 || (d.c.len!=2 && d.c.len!=4)){
       <""
     }el{};
     if(i==0){
@@ -308,7 +326,7 @@ f=guessdateformat(samples:@str):str{
       short=true
     }el{}
   };
-  if(dayproof && monthproof){
+  if((dayproof && monthproof) || (stray>0 && !dayproof && !monthproof)){
     <""
   }el{};
   let dt=mut."DD";
@@ -328,7 +346,8 @@ f=guessdateformat(samples:@str):str{
 };
 
 (* True when the samples cannot tell DD/MM from MM/DD: every day-or-month part is 12 or less.
-   The proposal is then day-first, and a caller should ask rather than assume. *)
+   The proposal is then day-first, or none when the column also holds values that are not dates,
+   and a caller should ask rather than assume. *)
 f=dateorderambiguous(samples:@str):bool{
   let rest=dayfirstsamples(samples);
   if(rest.len==0){
@@ -337,7 +356,7 @@ f=dateorderambiguous(samples:@str):bool{
   let ambiguous=mut.true;
   lp(let i=0;i<rest.len;i=i+1){
     let d=shapeof(rest.get(i));
-    if(d.ok && (digitsval(d.a)>12 || digitsval(d.b)>12)){
+    if(digitsval(d.a)>12 || digitsval(d.b)>12){
       ambiguous=false
     }el{}
   };
@@ -638,8 +657,18 @@ f=blank(fd:$rawfield):bool{
   <str.trim(fd.text).len==0
 };
 
-(* A row's signed amount in cents under a style: the amount column, or credit less debit
-   (a debit column's figure is an outflow whichever sign the bank wrote it with). *)
+f=absval(n:i64):i64{
+  if(n<0){
+    <0-n
+  }el{};
+  <n
+};
+
+(* A row's signed amount in cents under a style: the amount column, or credit less debit. With
+   two columns the column says which way the money went, whatever sign the bank wrote: a debit is
+   money out and a credit money in. Banks do print ordinary debits, and some card issuers ordinary
+   credits, with a minus, and list a reversed credit as a debit; so a minus is notation, not a
+   reversal. moke.finance.structure.pickamount keeps the same rule. *)
 f=signedcents(row:$rawrow;style:str):$centsread{
   if(str.eq(style;"signed")){
     <parsecents(row.amount.text)
@@ -653,14 +682,14 @@ f=signedcents(row:$rawrow;style:str):$centsread{
     if(!d.ok){
       <nocents()
     }el{};
-    total=total-(if(d.cents<0){0-d.cents}el{d.cents})
+    total=total-absval(d.cents)
   }el{};
   if(!blank(row.credit)){
     let c=parsecents(row.credit.text);
     if(!c.ok){
       <nocents()
     }el{};
-    total=total+c.cents
+    total=total+absval(c.cents)
   }el{};
   <$centsread{ok:true;cents:total}
 };
@@ -674,7 +703,8 @@ f=moneyproblem(name:str;fd:$rawfield):str{
   <"\(name) is \(m.why)"
 };
 
-(* Why a mapped row cannot be taken, or "". Names the column, never the value. *)
+(* Why a mapped row cannot be taken, or "". Names the column, never the value. A balance that does
+   not read is no reason: moke.finance.structure keeps the transaction without it and reports it. *)
 f=rowproblem(row:$rawrow;mp:$columnmapping):str{
   if(blank(row.date)){
     <"no date"
@@ -703,7 +733,7 @@ f=rowproblem(row:$rawrow;mp:$columnmapping):str{
       <cwhy
     }el{}
   };
-  <moneyproblem("balance";row.balance)
+  <""
 };
 
 f=failedfrom(res:$importresult;why:str):$importresult{
@@ -722,8 +752,7 @@ f=widestrow(rows:@$rawrow):i64{
 };
 
 (* Apply a CONFIRMED mapping to an importer's cells: each row's named fields are filled from
-   its cells, and a row whose date, amount or balance does not read under the mapping moves
-   to rejected with its location and the reason. An unconfirmed or unusable mapping fails the
+   its cells, and a row whose date or amount does not read under the mapping moves to rejected with its location and the reason. An unconfirmed or unusable mapping fails the
    whole result, so nothing is accepted that the user has not accepted. *)
 f=applymapping(res:$importresult;mp:$columnmapping):$importresult{
   if(!res.ok){
