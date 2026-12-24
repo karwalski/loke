@@ -180,22 +180,27 @@ f=tally(rv:$review):$reviewtally{
   <$reviewtally{fieldschecked:rv.fieldschecked;flagged:rv.items.len;reviewed:done;unreviewed:rv.items.len-done}
 };
 
-(* Whether a transaction rests on anything unreviewed: an unreviewed flagged field of its row,
-   or, when no field of its row was flagged at all, its own weakest path and confidence failing
-   the same test. The second case is what stops a transaction built from fields this review
-   never saw from being silently accepted. *)
-f=txunreviewed(tx:$transaction;rv:$review):bool{
-  let seen=mut.false;
-  let open=mut.false;
-  lp(let i=0;i<rv.items.len;i=i+1){
-    let it:$reviewitem=rv.items.get(i);
-    if(it.rowindex==tx.rowindex){
-      seen=true;
-      if(!it.reviewed){ open=true }el{}
-    }el{}
+(* Whether a review item is of the row a transaction came from: the same file, sheet, page and
+   rowindex. A rowindex alone is a row of every import. *)
+f=itemof(it:$reviewitem;tx:$transaction):bool{
+  let l:$sourceloc=it.loc;
+  let at:$sourceloc=tx.source;
+  <it.rowindex==tx.rowindex && str.eq(l.file;at.file) && str.eq(l.sheet;at.sheet) && l.page==at.page
+};
+
+(* Whether a transaction rests on anything unreviewed: an unreviewed flagged field of its row in
+   any of the reviews, or its own weakest path and confidence failing the same test with nothing
+   reviewed that accounts for it. The second case is what stops a transaction built from fields
+   these reviews never saw from being silently accepted. *)
+f=txunreviewed(tx:$transaction;reviews:@$review):bool{
+  lp(let k=0;k<reviews.len;k=k+1){
+    let rv:$review=reviews.get(k);
+    lp(let i=0;i<rv.items.len;i=i+1){
+      let it:$reviewitem=rv.items.get(i);
+      if(!it.reviewed && itemof(it;tx)){ <true }el{}
+    }
   };
-  if(seen){ <open }el{};
-  <reasonfor(tx.path;tx.confidence;true).len>0
+  <reasonfor(tx.path;tx.confidence;true).len>0 && !reviewcleared(tx;reviews)
 };
 
 (* Whether the user has reviewed what a low-confidence transaction rests on, looking through the
@@ -205,13 +210,11 @@ f=txunreviewed(tx:$transaction;rv:$review):bool{
 f=reviewcleared(tx:$transaction;reviews:@$review):bool{
   let weak=mut.false;
   let open=mut.false;
-  let at:$sourceloc=tx.source;
   lp(let k=0;k<reviews.len;k=k+1){
     let rv:$review=reviews.get(k);
     lp(let i=0;i<rv.items.len;i=i+1){
       let it:$reviewitem=rv.items.get(i);
-      let l:$sourceloc=it.loc;
-      if(it.rowindex==tx.rowindex && str.eq(l.file;at.file) && str.eq(l.sheet;at.sheet) && l.page==at.page){
+      if(itemof(it;tx)){
         if(!it.reviewed){ open=true }el{};
         if(it.reviewed && str.eq(it.path;tx.path) && it.confidence==tx.confidence){ weak=true }el{}
       }el{}
@@ -220,23 +223,49 @@ f=reviewcleared(tx:$transaction;reviews:@$review):bool{
   <weak && !open
 };
 
-f=totals(txs:@$transaction;rv:$review):$runningtotal{
+(* The totals over the transactions of one or more imports, with the review of each import. Two
+   imports that share a file name cannot be told apart here, so a row stays unreviewed until the
+   same row of both is; totalsimports avoids that. *)
+f=totals(txs:@$transaction;reviews:@$review):$runningtotal{
+  let none:@i64=@();
+  <totalsimports(txs;none;reviews)
+};
+
+(* The same, by a caller that knows its imports: given holds, index-aligned with txs, the index in
+   reviews of each transaction's own import (-1 for none), and only that review is consulted.
+   Numbers that do not cover txs are not used. *)
+f=totalsimports(txs:@$transaction;given:@i64;reviews:@$review):$runningtotal{
   let net=mut.0;
   let credit=mut.0;
   let debit=mut.0;
   let opentx=mut.0;
   let opennet=mut.0;
+  let known=given.len==txs.len;
   lp(let i=0;i<txs.len;i=i+1){
     let tx:$transaction=txs.get(i);
+    let own:@$review=if(known){reviewat(reviews;given.get(i))}el{reviews};
     net=net+tx.amountcents;
     if(tx.amountcents>0){ credit=credit+tx.amountcents }el{ debit=debit+tx.amountcents };
-    if(txunreviewed(tx;rv)){
+    if(txunreviewed(tx;own)){
       opentx=opentx+1;
       opennet=opennet+tx.amountcents
     }el{}
   };
-  let tl:$reviewtally=tally(rv);
-  <$runningtotal{transactions:txs.len;netcents:net;creditcents:credit;debitcents:debit;flaggedfields:tl.flagged;unreviewedfields:tl.unreviewed;unreviewedtransactions:opentx;unreviewednetcents:opennet;provisional:tl.unreviewed>0 || opentx>0}
+  let flagged=mut.0;
+  let unread=mut.0;
+  lp(let k=0;k<reviews.len;k=k+1){
+    let tl:$reviewtally=tally(reviews.get(k));
+    flagged=flagged+tl.flagged;
+    unread=unread+tl.unreviewed
+  };
+  <$runningtotal{transactions:txs.len;netcents:net;creditcents:credit;debitcents:debit;flaggedfields:flagged;unreviewedfields:unread;unreviewedtransactions:opentx;unreviewednetcents:opennet;provisional:unread>0 || opentx>0}
+};
+
+(* The review numbered k alone, none when there is no such review. *)
+f=reviewat(reviews:@$review;k:i64):@$review{
+  let none:@$review=@();
+  if(k<0 || k>=reviews.len){ <none }el{};
+  <@(reviews.get(k))
 };
 
 (* What the totals line says about review, in counts only. *)
@@ -245,13 +274,13 @@ f=totalsnote(tot:$runningtotal):str{
   <"\(str.fromint(tot.unreviewedfields)) flagged fields are unreviewed, affecting \(str.fromint(tot.unreviewedtransactions)) transactions. These totals are provisional until they are reviewed."
 };
 
-(* Whether one statement lists its newest transaction first: the direction in which fewer of its
-   running balances fail to follow, then the direction its dates run. *)
+(* Whether one statement lists its newest transaction first: the direction its dates run, and only
+   when they do not run one way the direction in which fewer of its running balances fail to
+   follow. The balances of a few rows can follow backwards by chance. *)
 f=newestfirst(txs:@$transaction):bool{
-  let down=ft.chainbreaks(txs;false);
-  let up=ft.chainbreaks(txs;true);
-  if(up==down){<str.eq(ft.dateorder(txs);"newest")}el{};
-  <up<down
+  let order=ft.dateorder(txs);
+  if(str.len(order)>0){<str.eq(order;"newest")}el{};
+  <ft.chainbreaks(txs;true)<ft.chainbreaks(txs;false)
 };
 
 (* The rowindex of the first transaction, from the oldest on, whose stated running balance is
