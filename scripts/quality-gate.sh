@@ -88,13 +88,16 @@ run_step() {
   exit 1
 }
 
-# Run a test command: its last three lines when it passes, everything it printed when it fails,
-# so the log names the failing test. Returns the command's own status.
+# Run a check once: its last three lines when it passes, everything it printed when it fails,
+# so the log says what failed. Returns the command's own status. Python is unbuffered so that
+# its stdout and stderr keep their order in the one capture.
 brief_on_pass() {
   local out rc
-  out=$("$@" 2>&1)
+  out=$(PYTHONUNBUFFERED=1 "$@" 2>&1)
   rc=$?
-  if [[ "$rc" -eq 0 ]]; then
+  if [[ -z "$out" ]]; then
+    [[ "$rc" -eq 0 ]] || echo "  exit status $rc, and it printed nothing: $*" >&2
+  elif [[ "$rc" -eq 0 ]]; then
     tail -3 <<<"$out" >&2
   else
     printf '%s\n' "$out" >&2
@@ -115,7 +118,7 @@ step_checks() {
 
   if [[ -f benchmarks/lib/result.py ]]; then
     echo "  measurement result sink self-test"
-    python3 -m benchmarks.lib.result >/dev/null || { echo "  result sink self-test failed" >&2; failed=1; }
+    brief_on_pass python3 -m benchmarks.lib.result || { echo "  result sink self-test failed" >&2; failed=1; }
     # VM1.3: the BCa interval against scipy's (frozen values, and live where scipy is
     # installed), the exhaustive bootstrap, and the rule that a timed or model measurement
     # is never recorded from one run.
@@ -203,11 +206,9 @@ step_checks() {
   # nothing to age.
   if [[ -f ./scripts/find_sql_literal_now.py ]]; then
     echo "  no SQL time function is stored as text"
-    python3 ./scripts/find_sql_literal_now.py --check \
-      packages/core packages/shared packages/browser packages/moke >/dev/null \
-      || { python3 ./scripts/find_sql_literal_now.py \
-             packages/core packages/shared packages/browser packages/moke >&2
-           failed=1; }
+    brief_on_pass python3 ./scripts/find_sql_literal_now.py --check \
+      packages/core packages/shared packages/browser packages/moke \
+      || failed=1
   fi
 
   # `~` is not expanded by toke's path layer. Measured: file.exists("~/.loke/x") is false for a
@@ -250,11 +251,9 @@ step_checks() {
   # same reason as the other sweeps: MK21.16 and the F10.12 decision.
   if [[ -f ./scripts/check_lint_rules.py ]]; then
     echo "  no defect-class lint rule fires"
-    python3 ./scripts/check_lint_rules.py --check \
-      packages/core packages/shared packages/browser >/dev/null \
-      || { python3 ./scripts/check_lint_rules.py \
-             packages/core packages/shared packages/browser >&2
-           failed=1; }
+    brief_on_pass python3 ./scripts/check_lint_rules.py --check \
+      packages/core packages/shared packages/browser \
+      || failed=1
     # The style count also ratchets: it may fall, it must not rise. Floor in baselines/lint.json,
     # which is committed — unlike build/, so it survives a clone and can therefore actually fail.
   fi
@@ -272,18 +271,14 @@ step_checks() {
   # flagged — several comments here quote defective code that itself contains a comment.
   if [[ -f ./scripts/find_nested_comment_open.py ]]; then
     echo "  every comment closes"
-    python3 ./scripts/find_nested_comment_open.py --check packages src >/dev/null \
-      || { python3 ./scripts/find_nested_comment_open.py packages src >&2
-           failed=1; }
+    brief_on_pass python3 ./scripts/find_nested_comment_open.py --check packages src || failed=1
   fi
 
   if [[ -f ./scripts/find_uncreated_tables.py ]]; then
     echo "  every table referenced in SQL is created somewhere"
-    python3 ./scripts/find_uncreated_tables.py --check \
-      packages/core packages/shared packages/browser >/dev/null \
-      || { python3 ./scripts/find_uncreated_tables.py \
-             packages/core packages/shared packages/browser >&2
-           failed=1; }
+    brief_on_pass python3 ./scripts/find_uncreated_tables.py --check \
+      packages/core packages/shared packages/browser \
+      || failed=1
   fi
 
   # GA5.18. std.db.exec discards prepare_v2's tail pointer, so a two-statement string applies
@@ -291,20 +286,15 @@ step_checks() {
   # silently skipped its index.
   if [[ -f ./scripts/find_multistatement_exec.py ]]; then
     echo "  every db.exec applies exactly one statement"
-    python3 ./scripts/find_multistatement_exec.py --check packages tests >/dev/null \
-      || { python3 ./scripts/find_multistatement_exec.py packages tests >&2
-           failed=1; }
+    brief_on_pass python3 ./scripts/find_multistatement_exec.py --check packages tests || failed=1
   fi
 
   if [[ -f ./scripts/find_discarded_field_compare.py ]]; then
     echo "  no struct-field comparison used as a statement"
-    python3 ./scripts/find_discarded_field_compare.py --check \
+    brief_on_pass python3 ./scripts/find_discarded_field_compare.py --check \
       packages/core packages/shared packages/browser packages/cli \
-      packages/mcp-broker packages/mcp-toke packages/moke >/dev/null \
-      || { python3 ./scripts/find_discarded_field_compare.py \
-             packages/core packages/shared packages/browser packages/cli \
-             packages/mcp-broker packages/mcp-toke packages/moke >&2
-           failed=1; }
+      packages/mcp-broker packages/mcp-toke packages/moke \
+      || failed=1
   fi
 
   # F10.8 — loke uses four ooke modules and five functions, each at the pinned signature,
@@ -312,85 +302,71 @@ step_checks() {
   # unknown one rendered as nothing at rc.2; 3.0.0 answers $tplerr, O-4).
   if [[ -f ./scripts/check_ooke_surface.py ]]; then
     echo "  loke's ooke surface is the measured one, and its templates are templates the pinned ooke reads"
-    python3 ./scripts/check_ooke_surface.py --check >/dev/null \
-      || { python3 ./scripts/check_ooke_surface.py >&2; failed=1; }
+    brief_on_pass python3 ./scripts/check_ooke_surface.py --check || failed=1
   fi
 
   # F10.15a — one prefix for page modules, derived from the path, so the generated
   # _handlers.tk cannot import two spellings of the same kind of module.
   if [[ -f ./scripts/check_page_module_names.py ]]; then
     echo "  every page module is named after its path"
-    python3 ./scripts/check_page_module_names.py --check >/dev/null \
-      || { python3 ./scripts/check_page_module_names.py >&2; failed=1; }
+    brief_on_pass python3 ./scripts/check_page_module_names.py || failed=1
   fi
 
   if [[ -f ./scripts/find_tilde_path.py ]]; then
     echo "  no unexpanded \`~/\` path literal"
-    python3 ./scripts/find_tilde_path.py --check \
+    brief_on_pass python3 ./scripts/find_tilde_path.py --check \
       packages/core packages/shared packages/browser packages/cli \
-      packages/mcp-broker packages/mcp-toke packages/moke >/dev/null \
-      || { python3 ./scripts/find_tilde_path.py \
-             packages/core packages/shared packages/browser packages/cli \
-             packages/mcp-broker packages/mcp-toke packages/moke >&2
-           failed=1; }
+      packages/mcp-broker packages/mcp-toke packages/moke \
+      || failed=1
   fi
 
   if [[ -f ./scripts/find_nowunix_as_int.py ]]; then
     echo "  no str.nowunix() used as a number"
-    python3 ./scripts/find_nowunix_as_int.py --check packages tests >/dev/null \
-      || { python3 ./scripts/find_nowunix_as_int.py packages tests >&2; failed=1; }
+    brief_on_pass python3 ./scripts/find_nowunix_as_int.py --check packages tests || failed=1
   fi
 
   if [[ -f ./scripts/find_wait_before_read.py ]]; then
     echo "  no child process is waited for before its output is read"
-    python3 ./scripts/find_wait_before_read.py --check packages >/dev/null \
-      || { python3 ./scripts/find_wait_before_read.py packages >&2; failed=1; }
+    brief_on_pass python3 ./scripts/find_wait_before_read.py --check packages || failed=1
   fi
 
   if [[ -f ./scripts/find_empty_array_sentinel.py ]]; then
     echo "  no spawn failure hidden behind \`h == @()\` or a non-NULL error handle (F10.44)"
-    python3 ./scripts/find_empty_array_sentinel.py --check packages tests scripts >/dev/null \
-      || { python3 ./scripts/find_empty_array_sentinel.py packages tests scripts >&2; failed=1; }
+    brief_on_pass python3 ./scripts/find_empty_array_sentinel.py --check packages tests scripts || failed=1
   fi
 
   if [[ -f ./scripts/find_interp_abi_str.py ]]; then
     echo "  no std.str result interpolated as an address"
-    python3 ./scripts/find_interp_abi_str.py --check packages tests >/dev/null \
-      || { python3 ./scripts/find_interp_abi_str.py packages tests >&2; failed=1; }
+    brief_on_pass python3 ./scripts/find_interp_abi_str.py --check packages tests || failed=1
   fi
 
   if [[ -f ./scripts/find_json_untyped.py ]]; then
     echo "  no new call to std.json's untyped ABI helpers (LS1.1w)"
-    python3 ./scripts/find_json_untyped.py --check packages >/dev/null \
-      || { python3 ./scripts/find_json_untyped.py packages >&2; failed=1; }
+    brief_on_pass python3 ./scripts/find_json_untyped.py --check packages || failed=1
   fi
 
   if [[ -f ./scripts/check_retired_models.py ]]; then
     echo "  no retired Anthropic model id in product code (F5.11b)"
-    python3 ./scripts/check_retired_models.py --check packages >/dev/null \
-      || { python3 ./scripts/check_retired_models.py packages >&2; failed=1; }
+    brief_on_pass python3 ./scripts/check_retired_models.py packages || failed=1
   fi
 
   if [[ -f ./scripts/check_loopback_binds.py ]]; then
     echo "  every listener is bound to loopback, and [server] host is explicit (GA2.5)"
-    python3 ./scripts/check_loopback_binds.py --check packages src >/dev/null \
-      || { python3 ./scripts/check_loopback_binds.py packages src >&2; failed=1; }
+    brief_on_pass python3 ./scripts/check_loopback_binds.py packages src || failed=1
   fi
 
   # BG1.4: window.LOKE_URL is '' when moke's own origin answers for loke, and `||` took that
   # as missing, so every page sent loke's requests cross-origin anyway.
   if [[ -f ./scripts/check_loke_url.py ]]; then
     echo "  no moke page reads window.LOKE_URL by truthiness (BG1.4)"
-    python3 ./scripts/check_loke_url.py --check packages/moke >/dev/null \
-      || { python3 ./scripts/check_loke_url.py packages/moke >&2; failed=1; }
+    brief_on_pass python3 ./scripts/check_loke_url.py packages/moke || failed=1
   fi
 
   # BG1.5: moke reaches loke with no Origin, which loke allows, so a moke route that forwards
   # without loke's own refusal first lets any page drive loke through moke.
   if [[ -f ./scripts/check_moke_origin.py ]]; then
     echo "  every moke API route, and every moke route that reaches loke, refuses a foreign page first (BG1.5)"
-    python3 ./scripts/check_moke_origin.py --check packages/moke >/dev/null \
-      || { python3 ./scripts/check_moke_origin.py packages/moke >&2; failed=1; }
+    brief_on_pass python3 ./scripts/check_moke_origin.py --check packages/moke || failed=1
   fi
 
   # F3b.12: the privacy-filter sidecar and mcp-toke both defaulted to 11435, so only one could
@@ -398,22 +374,19 @@ step_checks() {
   # literal in its own file; this reads them all and fails on a shared one.
   if [[ -f ./scripts/check_default_ports.py ]]; then
     echo "  no two services share a default port (F3b.12)"
-    python3 ./scripts/check_default_ports.py >/dev/null 2>&1 \
-      || { python3 ./scripts/check_default_ports.py >&2; failed=1; }
+    brief_on_pass python3 ./scripts/check_default_ports.py || failed=1
   fi
 
   # F3b.11: docs/privacy-filters.md documents only privacy config keys the code reads, and
   # every key and consensus strategy the code accepts is documented.
   if [[ -f ./scripts/check_privacy_doc_keys.py ]]; then
     echo "  the privacy-filter document's config keys are the ones the code reads (F3b.11)"
-    python3 ./scripts/check_privacy_doc_keys.py >/dev/null 2>&1 \
-      || { python3 ./scripts/check_privacy_doc_keys.py >&2; failed=1; }
+    brief_on_pass python3 ./scripts/check_privacy_doc_keys.py || failed=1
   fi
 
   if [[ -f ./scripts/check_moke_estimates.sh ]]; then
     echo "  moke invents no token count or saving (GA1.5c)"
-    bash ./scripts/check_moke_estimates.sh >/dev/null \
-      || { bash ./scripts/check_moke_estimates.sh >&2; failed=1; }
+    brief_on_pass bash ./scripts/check_moke_estimates.sh || failed=1
   fi
 
   if [[ -x ./scripts/check_backlog.py ]] || [[ -f ./scripts/check_backlog.py ]]; then
@@ -432,11 +405,17 @@ step_checks() {
   # that the configured directory is a githooks directory holding this repo's hooks.
   hookspath="$(git config --get core.hooksPath 2>/dev/null || true)"
   hooksok=0
+  hooksdiff=""
   if [[ "$hookspath" == "githooks" ]]; then hooksok=1; fi
-  if [[ "$hookspath" == /*/githooks && -d "$hookspath" ]] \
-     && diff -rq "$hookspath" githooks >/dev/null 2>&1; then hooksok=1; fi
-  if [[ "$hooksok" -ne 1 ]]; then
-    echo "    core.hooksPath is not set to githooks — run scripts/install-hooks.sh" >&2
+  if [[ "$hookspath" == /*/githooks && -d "$hookspath" ]]; then
+    if hooksdiff=$(diff -r "$hookspath" githooks 2>&1); then hooksok=1; fi
+  fi
+  if [[ -n "$hooksdiff" ]]; then
+    printf '%s\n' "$hooksdiff" >&2
+    echo "    core.hooksPath is $hookspath, whose hooks differ from this tree's githooks (above) — run scripts/install-hooks.sh" >&2
+    failed=1
+  elif [[ "$hooksok" -ne 1 ]]; then
+    echo "    core.hooksPath is '$hookspath', not githooks — run scripts/install-hooks.sh" >&2
     echo "    A hook that is not installed is documentation. X4.2 shipped as exactly that." >&2
     failed=1
   fi
@@ -470,7 +449,7 @@ step_checks() {
     # read it, so a corpus left over from an older generator would be scored instead of
     # the committed one. The generator verifies the spans before it writes.
     echo "  PII corpus spans verify, and corpus.jsonl is regenerated"
-    python3 tests/fixtures/pii-corpus/generate.py >/dev/null \
+    brief_on_pass python3 tests/fixtures/pii-corpus/generate.py \
       || { echo "  corpus span verification failed — every recall figure computed" \
                 "from it would be wrong" >&2; failed=1; }
   fi
@@ -489,53 +468,50 @@ step_checks() {
   if [[ -f packages/moke/static/js/tests/test-runner.html ]] && command -v node >/dev/null \
      && [[ -x "${CHROME:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}" ]]; then
     echo "  MK9 JS utilities pass in a browser"
-    node scripts/lib/ui_check.mjs "file://$PWD/packages/moke/static/js/tests/test-runner.html" \
-      tests/ui/mk9_js_runner.json >/dev/null || { echo "  MK9 JS utility tests FAILED" >&2; failed=1; }
+    brief_on_pass node scripts/lib/ui_check.mjs "file://$PWD/packages/moke/static/js/tests/test-runner.html" \
+      tests/ui/mk9_js_runner.json || { echo "  MK9 JS utility tests FAILED" >&2; failed=1; }
   fi
 
   if [[ -f packages/moke/static/js/tests/test-moke-provenance.js ]] && command -v node >/dev/null; then
     echo "  card provenance vocabulary"
-    node packages/moke/static/js/tests/test-moke-provenance.js >/dev/null \
+    brief_on_pass node packages/moke/static/js/tests/test-moke-provenance.js \
       || { echo "  provenance tests failed — a card could claim a number it did not compute" >&2; failed=1; }
   fi
 
   if [[ -f packages/moke/static/js/tests/test-moke-flow.js ]] && command -v node >/dev/null; then
     echo "  demo flow interpreter"
-    node packages/moke/static/js/tests/test-moke-flow.js >/dev/null \
+    brief_on_pass node packages/moke/static/js/tests/test-moke-flow.js \
       || { echo "  flow tests failed — a walkthrough step could show the wrong instruction" >&2; failed=1; }
   fi
 
   if [[ -f packages/moke/static/js/tests/test-moke-pii-lock.js ]] && command -v node >/dev/null; then
     echo "  the schema panel's PII lock holds every declared column and no date or id (MK20.3b)"
-    node packages/moke/static/js/tests/test-moke-pii-lock.js >/dev/null \
-      || { node packages/moke/static/js/tests/test-moke-pii-lock.js >&2
-           echo "  the PII lock dropped a declared column or locked a column it should not" >&2; failed=1; }
+    brief_on_pass node packages/moke/static/js/tests/test-moke-pii-lock.js \
+      || { echo "  the PII lock dropped a declared column or locked a column it should not" >&2; failed=1; }
   fi
 
   if [[ -f packages/moke/static/js/tests/test-moke-relationships.js ]] && command -v node >/dev/null; then
     echo "  cross-dataset joins hold against real columns"
-    node packages/moke/static/js/tests/test-moke-relationships.js >/dev/null \
+    brief_on_pass node packages/moke/static/js/tests/test-moke-relationships.js \
       || { echo "  a declared join names a column the data does not have" >&2; failed=1; }
   fi
 
   if [[ -f packages/moke/static/js/tests/test-moke-savings.js ]] && command -v node >/dev/null; then
     echo "  moke's savings ledger records only loke's measurements (GA1.5c)"
-    node packages/moke/static/js/tests/test-moke-savings.js >/dev/null \
+    brief_on_pass node packages/moke/static/js/tests/test-moke-savings.js \
       || { echo "  savings ledger tests failed — moke would show a saving nothing measured" >&2; failed=1; }
   fi
 
   if [[ -f packages/moke/static/js/tests/test-moke-proxy.js ]] && command -v node >/dev/null; then
     echo "  every remote fetch in moke goes through its own /api/proxy (MK19.9)"
-    node packages/moke/static/js/tests/test-moke-proxy.js >/dev/null \
-      || { node packages/moke/static/js/tests/test-moke-proxy.js >&2
-           echo "  a call site bypasses moke-proxy.js or still targets loke's port" >&2; failed=1; }
+    brief_on_pass node packages/moke/static/js/tests/test-moke-proxy.js \
+      || { echo "  a call site bypasses moke-proxy.js or still targets loke's port" >&2; failed=1; }
   fi
 
   if [[ -f packages/moke/static/js/tests/test-moke-connections.js ]] && command -v node >/dev/null; then
     echo "  the connection modules are mounted, proxied, and load through MokeActive (MK19.8)"
-    node packages/moke/static/js/tests/test-moke-connections.js >/dev/null \
-      || { node packages/moke/static/js/tests/test-moke-connections.js >&2
-           echo "  a connection module is unmounted, bypasses the proxy, or loads outside MokeActive.load" >&2; failed=1; }
+    brief_on_pass node packages/moke/static/js/tests/test-moke-connections.js \
+      || { echo "  a connection module is unmounted, bypasses the proxy, or loads outside MokeActive.load" >&2; failed=1; }
   fi
 
   # Two checks for the defect class MK20.4 fixed: presentation mode rendered
@@ -576,14 +552,14 @@ step_checks() {
 
   if [[ -f tests/fixtures/adversarial/score.py ]]; then
     echo "  adversarial corpus scorer discriminates"
-    python3 tests/fixtures/adversarial/score.py --self-test >/dev/null \
+    brief_on_pass python3 tests/fixtures/adversarial/score.py --self-test \
       || { echo "  adversarial scorer self-test failed — the instrument no longer" \
                 "discriminates, so any figure it produced would be meaningless" >&2; failed=1; }
   fi
 
   if [[ -f tests/fixtures/bank-statements/generate.py ]]; then
     echo "  bank statement fixtures reconcile"
-    python3 tests/fixtures/bank-statements/generate.py --verify >/dev/null \
+    brief_on_pass python3 tests/fixtures/bank-statements/generate.py --verify \
       || { echo "  statement fixtures do not reconcile — an import scored against" \
                 "them would be scored against a lie" >&2; failed=1; }
   fi
@@ -600,7 +576,7 @@ step_checks() {
 
   if [[ -f packages/moke/static/js/tests/test-moke-data.js ]] && command -v node >/dev/null; then
     echo "  dataset data layer"
-    node packages/moke/static/js/tests/test-moke-data.js >/dev/null \
+    brief_on_pass node packages/moke/static/js/tests/test-moke-data.js \
       || { echo "  data layer tests failed — includes the assertion that a schema" \
                 "profile leaks no cell value" >&2; failed=1; }
   fi
@@ -610,8 +586,7 @@ step_checks() {
   # (or of its column list) appears anywhere else, which is how the two stores diverged.
   if [[ -f packages/moke/static/js/tests/test-moke-store.js ]] && command -v node >/dev/null; then
     echo "  every dataset moke lists loads from the one store"
-    node packages/moke/static/js/tests/test-moke-store.js >/dev/null \
-      || { node packages/moke/static/js/tests/test-moke-store.js | grep FAIL >&2; failed=1; }
+    brief_on_pass node packages/moke/static/js/tests/test-moke-store.js || failed=1
   fi
   if [[ -f scripts/check_dataset_store.py ]]; then
     echo "  no second copy of a moke dataset (MK19.1)"
@@ -620,7 +595,7 @@ step_checks() {
 
   if [[ -f scripts/fetch_opendata.py ]]; then
     echo "  pre-baked dashboards reference real columns"
-    python3 ./scripts/fetch_opendata.py --validate-dashboards >/dev/null 2>&1 \
+    brief_on_pass python3 ./scripts/fetch_opendata.py --validate-dashboards \
       || { echo "  a dashboard references a column or operation that does not exist;" \
                 "it would render a blank card with no error" >&2; failed=1; }
   fi
@@ -672,10 +647,8 @@ step_checks() {
                find_discarded_tail_match; do
     if [[ -f "scripts/$sweep.py" ]]; then
       echo "  toke codegen hazard: $sweep"
-      python3 "scripts/$sweep.py" --check packages >/dev/null \
-        || { python3 "scripts/$sweep.py" packages >&2
-             echo "  see docs/upstream/toke-issues.md for why each of these breaks the link" >&2
-             failed=1; }
+      brief_on_pass python3 "scripts/$sweep.py" --check packages \
+        || { echo "  see docs/upstream/toke-issues.md for why each of these breaks the link" >&2; failed=1; }
     fi
   done
 
@@ -684,8 +657,7 @@ step_checks() {
   if [[ -f scripts/check_match_labels.py ]] \
      && [[ -d packages/browser/build/ooke ]]; then
     echo "  emitted IR has no duplicate match labels"
-    python3 scripts/check_match_labels.py --check >/dev/null \
-      || { python3 scripts/check_match_labels.py >&2; failed=1; }
+    brief_on_pass python3 scripts/check_match_labels.py --check || failed=1
   fi
 
   if [[ -f scripts/verify_held_changes.py ]]; then
