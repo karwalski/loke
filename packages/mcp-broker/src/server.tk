@@ -102,6 +102,57 @@ f=httpbody(raw:str):str{
   }
 };
 
+(* F3.9f. The octets of body the request announced, or 0. *)
+f=announced(head:str):i64{
+  let lower=str.lower(head);
+  let at=str.indexof(lower;"\r\ncontent-length:");
+  if(at<0){ <0 }el{};
+  let rest=mt str.slice(lower;at+17;str.len(lower)){$ok:v v;$err:e ""};
+  let eol=str.indexof(rest;"\r\n");
+  let value=mut.rest;
+  if(eol>=0){ value=mt str.slice(rest;0;eol){$ok:v v;$err:e ""} }el{};
+  <mt str.toint(str.trim(value)){$ok:n n;$err:e 0}
+};
+
+(* F3.9f. Whether a request is short of its blank line or of the body it announced. A bare JSON
+   body is taken as it arrived. *)
+f=wantsmore(raw:str):bool{
+  if(str.startswith(raw;"{")){ <false }el{};
+  let at=str.indexof(raw;"\r\n\r\n");
+  if(at<0){ <true }el{};
+  <(str.len(raw) as i64)-(at+4)<announced(mt str.slice(raw;0;at){$ok:v v;$err:e ""})
+};
+
+f=maxrequest():i64{
+  <1048576
+};
+
+(* F3.9f. The whole request. One net.read is at most 4095 octets and may hold only the headers, so
+   a client that sends them and the body separately, as std.http's does, was answered "no method",
+   and a longer tools/call was cut. Read until it is whole, past maxrequest, or the client stops:
+   refusal answers the last two. std.net's read has no timeout, so a client that stalls still
+   holds the loop. *)
+f=readrequest(conn:i64):str{
+  let raw=mut."";
+  let more=mut.true;
+  lp(let lv=0;more;lv=lv){
+    let chunk:str=net.read(conn);
+    if(str.len(chunk)>0){
+      raw="\(raw)\(chunk)";
+      more=wantsmore(raw) && (str.len(raw) as i64)<=maxrequest()
+    }el{
+      more=false
+    }
+  };
+  <raw
+};
+
+f=refusal(raw:str):str{
+  if((str.len(raw) as i64)>maxrequest()){ <proto.errorresponse(0;(0-32600) as i32;"Invalid request: larger than 1 MiB") }el{};
+  if(wantsmore(raw)){ <proto.errorresponse(0;(0-32600) as i32;"Invalid request: incomplete") }el{};
+  <""
+};
+
 f=seedregistry():$brokerregistry{
   let registry=mut.reg.newregistry();
   let defaults=reg.defaultservers();
@@ -110,6 +161,15 @@ f=seedregistry():$brokerregistry{
   };
   (* MK6.20. Probed once here, so a default reads healthy only when something answers it. *)
   <reg.probeall(registry;time.nowms())
+};
+
+(* MK6.22. The registry a request is answered from. The defaults were probed only by
+   seedregistry, so a server that started after the broker was never listed. A tools/list probes
+   those whose status is old (reg.probedue). A tools/call needs no probe: it is routed by prefix
+   whatever the status, and fails at once when nothing listens. *)
+f=refreshed(reqbody:str;registry:$brokerregistry;now:i64):$brokerregistry{
+  if(str.contains(reqbody;"tools/list")){ <reg.probedue(registry;now) }el{};
+  <registry
 };
 
 f=start(cfg:$brokerconfig;presidiourl:str;ollamaurl:str):bool{
@@ -123,7 +183,7 @@ f=start(cfg:$brokerconfig;presidiourl:str;ollamaurl:str):bool{
     log.error(str.concat("mcp-broker: failed to bind port ";str.fromint(cfg.port as i64));"server";"start");
     <false
   };
-  let registry=seedregistry();
+  let registry=mut.seedregistry();
   let pipecfg=pipe.newconfig(presidiourl;ollamaurl);
   (* F3b.8 (4). The store the organisation policy's audit rows are written to; 0 when it cannot
      be opened, and then a refused call is still refused, with no row. *)
@@ -132,9 +192,14 @@ f=start(cfg:$brokerconfig;presidiourl:str;ollamaurl:str):bool{
   lp(let lv=0;running;lv=lv){
     let conn=net.accept(sock);
     if(conn>0){
-      let raw=net.read(conn);
-      if(str.len(raw)>0){
-        net.write(conn;httpjson(handlerequestwith(httpbody(raw);registry;pipecfg;store)))
+      let raw=readrequest(conn);
+      let refused=refusal(raw);
+      if(str.len(raw)>0 && str.len(refused)>0){
+        net.write(conn;httpjson(refused))
+      }el if(str.len(raw)>0){
+        let body=httpbody(raw);
+        registry=refreshed(body;registry;time.nowms());
+        net.write(conn;httpjson(handlerequestwith(body;registry;pipecfg;store)))
       }el{};
       net.close(conn)
     }el{
