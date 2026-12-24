@@ -9,6 +9,9 @@ i=file:std.file;
 i=process:std.process;
 i=ner:core.privacy.ner;
 i=pl:core.privacy.pipeline;
+i=ph:core.privacy.placeholder;
+i=pt:core.providers.types;
+i=oai:core.providers.openai;
 i=reach:shared.reachability;
 i=sh:shared.types;
 
@@ -21,7 +24,11 @@ i=sh:shared.types;
    whose NER reply is always "Jane Citizen" (the recorder's NER constant). Measured
    2026-12-22 before the change, with this test: "Jane  Citizen called" (two spaces) was
    forwarded with the name in the clear, and "Nobody called" was forwarded as if the layer
-   had found nothing. *)
+   had found nothing.
+
+   F3b.20 — a value that IS in the text verbatim is searched for loosely as well, so a second
+   spelling of it is masked too, each spelling under its own placeholder. The last request
+   below goes on to the recorder as a provider call, and is judged by what arrived. *)
 
 f=readfile(p:str):str{
   <mt file.read(p) { $ok:v v; $err:e "" }
@@ -58,6 +65,25 @@ f=valueof(p:$nerplaced;i:i64):str{
   <""
 };
 
+f=masked(hits:@$piientity;text:str):@$piientity{
+  <ph.assignplaceholders(ner.place(hits;text).hits;"ab12")
+};
+
+(* No spelling of the name in s, whatever its case. *)
+f=nameless(s:str):bool{
+  let low=str.lower(s);
+  <!str.contains(low;"jane") && !str.contains(low;"citizen")
+};
+
+f=linewith(text:str;prefix:str):str{
+  let lines=str.split(text;"\n");
+  let found=mut."";
+  lp(let i=0;i<lines.len;i=i+1){
+    if(str.startswith(lines.get(i);prefix)){ found=lines.get(i) }el{}
+  };
+  <found
+};
+
 f=main():i64{
   let pass=mut.0;
   let fail=mut.0;
@@ -87,6 +113,28 @@ f=main():i64{
   let some=ner.place(@(person("Jane Citizen");person("Mary Smith"));"Jane Citizen called");
   if(t.assert(some.hits.len==1 && some.unplaced==1;"one placed and one not are counted apart")){pass=pass+1}el{fail=fail+1};
 
+  (* ── F3b.20: every spelling, when one of them is verbatim ───────────────────── *)
+  let mixed="Jane Citizen met Jane  Citizen and JANE CITIZEN";
+  let all=placed("Jane Citizen";mixed);
+  if(t.assert(all.hits.len==3 && all.unplaced==0;"F3b.20: a verbatim spelling does not hide the others (got \(all.hits.len))")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(valueof(all;0);"Jane Citizen") && str.eq(valueof(all;1);"Jane  Citizen") && str.eq(valueof(all;2);"JANE CITIZEN");"F3b.20: each with the text it has there, the verbatim one first")){pass=pass+1}el{fail=fail+1};
+  let ents=masked(@(person("Jane Citizen"));mixed);
+  let out=ph.applytotext(mixed;ents);
+  if(t.assert(nameless(out);"F3b.20: none is left in the text (got: \(out))")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(ph.restore(out;ph.mapfromentities(ents));mixed;"F3b.20: and each placeholder restores its own spelling")){pass=pass+1}el{fail=fail+1};
+  let parts="Jane Citizen, then JANE, then jane  citizen and Jane";
+  let pents=masked(@(person("Jane");person("Jane Citizen"));parts);
+  let pout=ph.applytotext(parts;pents);
+  if(t.assert(nameless(pout);"F3b.20: with an overlapping shorter entity, neither leaves a piece of the other (got: \(pout))")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(ph.restore(pout;ph.mapfromentities(pents));parts;"F3b.20: and that restores exactly")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(nameless(ph.applytotext("Citizen and the CITIZENS";masked(@(person("Citizen"));"Citizen and the CITIZENS")));"F3b.20: a second spelling inside a longer word is masked, as a verbatim one is")){pass=pass+1}el{fail=fail+1};
+  let us=placed("US";"The US business must tell us");
+  if(t.assert(us.hits.len==2 && us.unplaced==0 && str.eq(valueof(us;1);"us");"F3b.20: a short value's other spelling is masked where it stands alone")){pass=pass+1}el{fail=fail+1};
+  let biz=placed("US";"The US business");
+  if(t.assert(biz.hits.len==1;"F3b.20: a short value found verbatim is not looked for inside other words (got \(biz.hits.len))")){pass=pass+1}el{fail=fail+1};
+  let onlyin=placed("US";"The business");
+  if(t.assert(onlyin.hits.len==1 && onlyin.unplaced==0;"F3b.20: but one found nowhere else still is, rather than lost")){pass=pass+1}el{fail=fail+1};
+
   (* ── The pipeline, with the recorder as the NER model ─────────────────────── *)
   let hex:str=str.randhex(8);
   let base="/tmp/loke_nerplace_\(hex)";
@@ -109,6 +157,17 @@ f=main():i64{
 
   let exact=pl.runforward("Jane Citizen called back";"";cfgner);
   if(t.assert(pl.issafetoforward(exact) && !str.contains(exact.result.anonymised;"Jane Citizen");"control: a verbatim value is masked and forwarded as before")){pass=pass+1}el{fail=fail+1};
+
+  let twotext="Jane Citizen called back, then Jane  Citizen and JANE CITIZEN rang";
+  let twice=pl.runforward(twotext;"";cfgner);
+  if(t.assert(pl.issafetoforward(twice) && nameless(twice.result.anonymised);"F3b.20: a run with three spellings is forwarded with none of them (got: \(twice.result.anonymised))")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(twice.totalentities==3 as u32 && twice.unplaced==0 as u32;"F3b.20: all three counted, none unplaced")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(ph.restore(twice.result.anonymised;ph.mapfromentities(twice.result.entities));twotext;"F3b.20: the run's map restores the text exactly")){pass=pass+1}el{fail=fail+1};
+  let req=$completionrequest{modelid:"model-under-test";messages:@(pt.usermsg(twice.result.anonymised));systemprompt:twice.finalsystemprompt;maxtokens:64 as u32;temperature:0.0;stream:false};
+  let answer:$completionresponse=oai.completeplainat(oai.new("sk-oai-test-key");req;"\(url)/v1/chat/completions");
+  let sent=linewith(readfile(logp);"POST /v1/chat/completions");
+  if(t.assert(pt.iscompletion(answer) && str.contains(sent;"rang");"F3b.20: the provider request arrived")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(nameless(sent);"F3b.20: AND NO SPELLING OF THE NAME LEFT IN IT (got: \(sent))")){pass=pass+1}el{fail=fail+1};
 
   if(rec!=0){ process.kill(rec); process.wait(rec); }el{};
   file.delete(logp);
