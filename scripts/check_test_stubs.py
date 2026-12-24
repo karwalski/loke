@@ -74,6 +74,7 @@ ENFORCED = [
     "tests/unit/platform",
     "tests/unit/a11y",
     "tests/unit/audit",
+    "tests/unit/auth",
     "tests/unit/companion",
     "tests/unit/feedback",
     "tests/unit/installer",
