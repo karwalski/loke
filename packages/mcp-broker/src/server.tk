@@ -3,7 +3,7 @@
 
 m=mcpbroker.server;
 i=t:shared.types;
-i=net:std.net;
+i=http:std.http;
 i=proto:core.mcp.protocol;
 i=json:std.json;
 i=jx:shared.jsonobj;
@@ -15,6 +15,10 @@ i=pipe:core.privacy.pipeline;
 i=str:std.str;
 i=sdb:core.storage.db;
 i=time:std.time;
+i=cfg:shared.config;
+i=org:shared.origin;
+i=hup:shared.hangup;
+i=set:core.storage.settings;
 
 (* The broker's JSON-RPC front end (F10.23d).
 
@@ -33,8 +37,6 @@ i=time:std.time;
    json.decode, not json.parse: json.parse mangles to tk_json_parse_w, which does not
    exist, and the linker binds it to an unrelated runtime helper that returns an int64
    rather than a Json (T-17). *)
-
-t=$brokerconfig{ port:i32; datadir:str };
 
 f=defaultport():i32{ <(11436 as i32) };
 
@@ -87,126 +89,103 @@ f=handlerequestwith(reqbody:str;registry:$brokerregistry;pipecfg:$pipelineconfig
   <proto.errorresponse(1;(0-32601) as i32;str.concat("Method not found: ";method))
 };
 
-(* std.net writes bytes, not HTTP, so the response line and headers are built here. *)
-f=httpjson(body:str):str{
-  <"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(str.fromint(str.len(body) as i64))\r\nConnection: close\r\n\r\n\(body)"
+(* MK6.23. The listener is std.http's server, on loopback, with a "*" POST route, as cli.proxy's is.
+   It was an accept loop over std.net, whose read has no timeout, so one client that stalled, or
+   sent a body holding a NUL octet (std.net's text ends there), held every other. std.http waits
+   for a request's headers for ten seconds and never longer than that for its next octets, answers
+   408, 413 and 400 itself before the handler runs, and serves workers() connections at once.
+
+   A handler is given only the request, so each one reads config.toml and opens the store, and what
+   the probes found is kept in the settings table, where every worker reads it. *)
+f=workers():u64{
+  <(4 as u64)
 };
 
-(* The body of an HTTP request, which is whatever follows the blank line. *)
-f=httpbody(raw:str):str{
-  let at=str.indexof(raw;"\r\n\r\n");
-  if(at<0){
-    <raw
-  }el{
-    <mt str.slice(raw;at+4;str.len(raw)){$ok:okv okv;$err:errv ""}
+(* A Content-Length header makes std.http send the body with its length rather than chunked. *)
+f=resof(status:i64;body:str):$res{
+  <$res{
+    status:status as u16;
+    headers:@(@("Content-Type";"application/json");@("Content-Length";str.fromint(str.len(body) as i64)));
+    body:body
   }
 };
 
-(* F3.9f. The octets of body the request announced, or 0. *)
-f=announced(head:str):i64{
-  let lower=str.lower(head);
-  let at=str.indexof(lower;"\r\ncontent-length:");
-  if(at<0){ <0 }el{};
-  let rest=mt str.slice(lower;at+17;str.len(lower)){$ok:v v;$err:e ""};
-  let eol=str.indexof(rest;"\r\n");
-  let value=mut.rest;
-  if(eol>=0){ value=mt str.slice(rest;0;eol){$ok:v v;$err:e ""} }el{};
-  <mt str.toint(str.trim(value)){$ok:n n;$err:e 0}
+(* Whether the body is shorter than the Content-Length it came with: std.http's text of a body ends
+   at a NUL octet. *)
+f=cutshort(length:str;body:str):bool{
+  <(str.len(body) as i64)<(mt str.toint(str.trim(length)){$ok:n n;$err:e 0})
 };
 
-(* F3.9f. Whether a request is short of its blank line or of the body it announced. A bare JSON
-   body is taken as it arrived. *)
-f=wantsmore(raw:str):bool{
-  if(str.startswith(raw;"{")){ <false }el{};
-  let at=str.indexof(raw;"\r\n\r\n");
-  if(at<0){ <true }el{};
-  <(str.len(raw) as i64)-(at+4)<announced(mt str.slice(raw;0;at){$ok:v v;$err:e ""})
+f=statuskey(name:str;what:str):str{
+  <"mcp.broker.\(name).\(what)"
 };
 
-f=maxrequest():i64{
-  <1048576
-};
-
-(* F3.9f. The whole request. One net.read is at most 4095 octets and may hold only the headers, so
-   a client that sends them and the body separately, as std.http's does, was answered "no method",
-   and a longer tools/call was cut. Read until it is whole, past maxrequest, or the client stops:
-   refusal answers the last two. std.net's read has no timeout, so a client that stalls still
-   holds the loop. *)
-f=readrequest(conn:i64):str{
-  let raw=mut."";
-  let more=mut.true;
-  lp(let lv=0;more;lv=lv){
-    let chunk:str=net.read(conn);
-    if(str.len(chunk)>0){
-      raw="\(raw)\(chunk)";
-      more=wantsmore(raw) && (str.len(raw) as i64)<=maxrequest()
-    }el{
-      more=false
-    }
-  };
-  <raw
-};
-
-f=refusal(raw:str):str{
-  if((str.len(raw) as i64)>maxrequest()){ <proto.errorresponse(0;(0-32600) as i32;"Invalid request: larger than 1 MiB") }el{};
-  if(wantsmore(raw)){ <proto.errorresponse(0;(0-32600) as i32;"Invalid request: incomplete") }el{};
-  <""
-};
-
-f=seedregistry():$brokerregistry{
+(* The default servers with the status last stored for each: unhealthy and never checked when there
+   is none, or no store. *)
+f=knownregistry(store:i64):$brokerregistry{
   let registry=mut.reg.newregistry();
   let defaults=reg.defaultservers();
   lp(let i=0;i<defaults.len;i=i+1){
-    registry=reg.register(registry;defaults.get(i))
+    let d:$serverentry=defaults.get(i);
+    registry=reg.register(registry;d);
+    if(store!=0){
+      registry=reg.setstatus(registry;d.name;set.getboolor(store;statuskey(d.name;"healthy");false);set.getintor(store;statuskey(d.name;"checked");0))
+    }el{}
   };
-  (* MK6.20. Probed once here, so a default reads healthy only when something answers it. *)
-  <reg.probeall(registry;time.nowms())
-};
-
-(* MK6.22. The registry a request is answered from. The defaults were probed only by
-   seedregistry, so a server that started after the broker was never listed. A tools/list probes
-   those whose status is old (reg.probedue). A tools/call needs no probe: it is routed by prefix
-   whatever the status, and fails at once when nothing listens. *)
-f=refreshed(reqbody:str;registry:$brokerregistry;now:i64):$brokerregistry{
-  if(str.contains(reqbody;"tools/list")){ <reg.probedue(registry;now) }el{};
   <registry
 };
 
-f=start(cfg:$brokerconfig;presidiourl:str;ollamaurl:str):bool{
-  log.info(str.concat("mcp-broker listening on port ";str.fromint(cfg.port as i64));"server";"start");
-  log.info(str.concat("data dir: ";cfg.datadir);"server";"start");
-  (* F10.39: std.net.listen takes an address string, "host:port". Handed the port as an
-     integer it segfaulted at toke 0b0bc4e (T-49), and toke 3.1.0 rejects it (E4031). The
-     host is loopback: every loke listener is local-only. *)
-  let sock=net.listen("127.0.0.1:\(cfg.port as i64)");
-  if(sock>0){}el{
-    log.error(str.concat("mcp-broker: failed to bind port ";str.fromint(cfg.port as i64));"server";"start");
-    <false
+f=storestatus(store:i64;before:$brokerregistry;after:$brokerregistry):i64{
+  if(store==0){ <0 }el{};
+  lp(let i=0;i<after.servers.len;i=i+1){
+    let s:$serverentry=after.servers.get(i);
+    let old:$serverentry=reg.getserver(before;s.name);
+    if(old.lastchecked!=s.lastchecked){
+      set.setbool(store;statuskey(s.name;"healthy");s.healthy;"mcp-broker");
+      set.setint(store;statuskey(s.name;"checked");s.lastchecked;"mcp-broker")
+    }el{}
   };
-  let registry=mut.seedregistry();
-  let pipecfg=pipe.newconfig(presidiourl;ollamaurl);
+  <1
+};
+
+(* MK6.22. The registry a request is answered from. A tools/list probes the servers whose status is
+   old (reg.probedue), so one that started after the broker is listed, and stores what it found.
+   Workers that list at the same moment may each probe, so at most workers() probes of a server
+   are in flight. A tools/call needs no probe: it is routed by prefix whatever the status, and
+   fails at once when nothing listens. *)
+f=refreshed(reqbody:str;store:i64;now:i64):$brokerregistry{
+  let known=knownregistry(store);
+  if(!str.contains(reqbody;"tools/list")){ <known }el{};
+  let probed=reg.probedue(known;now);
+  storestatus(store;known;probed);
+  <probed
+};
+
+(* MK6.24. A request from another site's page (a foreign Origin) or for another host's name (DNS
+   rebinding) is refused first, before its body is read as a call, with shared.origin's 403. *)
+f=handle(req:i64):$res{
+  if(org.requestrefused(req)){ <resof(403;org.refusalbody()) }el{};
+  let body=http.reqbody(req);
+  if(str.len(body)==0 || cutshort(http.reqheader(req;"Content-Length");body)){
+    <resof(400;proto.errorresponse(0;(0-32600) as i32;"Invalid request: incomplete"))
+  }el{};
+  let config=cfg.loaded();
+  let pipecfg=pipe.newconfig(config.presidiourl;config.ollamaurl);
   (* F3b.8 (4). The store the organisation policy's audit rows are written to; 0 when it cannot
      be opened, and then a refused call is still refused, with no row. *)
-  let store=mt sdb.openstore(cfg.datadir) { $ok:st 1; $err:e 0 };
-  let running=mut.true;
-  lp(let lv=0;running;lv=lv){
-    let conn=net.accept(sock);
-    if(conn>0){
-      let raw=readrequest(conn);
-      let refused=refusal(raw);
-      if(str.len(raw)>0 && str.len(refused)>0){
-        net.write(conn;httpjson(refused))
-      }el if(str.len(raw)>0){
-        let body=httpbody(raw);
-        registry=refreshed(body;registry;time.nowms());
-        net.write(conn;httpjson(handlerequestwith(body;registry;pipecfg;store)))
-      }el{};
-      net.close(conn)
-    }el{
-      log.warn("mcp-broker: accept error";"server";"start");
-      running=false
-    }
-  };
-  net.close(sock);
+  let store=mt sdb.openstore(config.datadir) { $ok:st 1; $err:e 0 };
+  <resof(200;handlerequestwith(body;refreshed(body;store;time.nowms());pipecfg;store))
+};
+
+f=start(port:i32):bool{
+  log.info("mcp-broker listening on port \(port as i64)";"server";"start");
+  if(!hup.stoponhangup()){
+    log.warn("mcp-broker: closing its terminal will not stop it";"server";"start")
+  }el{};
+  (http.post("*";&handle));
+  if(http.serveworkerson("127.0.0.1";port as u64;workers())!=0){
+    log.error("mcp-broker: failed to bind port \(port as i64)";"server";"start");
+    <false
+  }el{};
   <true
 };
