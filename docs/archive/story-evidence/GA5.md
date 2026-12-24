@@ -261,7 +261,7 @@ Status: **Done** — 2026-12-24
 
 **Done 2026-12-24.** `core.governance.spendgate` asks the quota before a provider send, refuses when the store cannot be read, and records usage after. `loke quota` sets, lists and removes rules, and each change is audited. `tests/unit/governance/test_quota.tk`, `tests/integration/test_quota_paths.tk`, and the 429 checks in `scripts/smoke_e2e.sh` and `scripts/smoke_proxy_framing.sh`.
 
-**Limits.** The gate estimates input only, so one reply, or several requests at once, can pass the limit before the next is refused. moke's finance categorisation and loke's own detection calls are not covered. A reply with usage but no text is tested end to end for Ollama only.
+**Limits.** The gate estimated input only, so one reply, or several requests at once, could pass the limit (closed by GA5.37). moke's finance categorisation and loke's own detection calls are not covered. A reply with usage but no text is tested end to end for Ollama only.
 <!-- end GA5.33 -->
 
 ## GA5.34
@@ -299,3 +299,15 @@ Status: **Done** — 2026-12-24
 
 **Limits.** `getrecent` and the reports still order and select by the recorded time. Nothing attests the host clock.
 <!-- end GA5.36 -->
+
+## GA5.37
+
+Status: **Done** — 2026-12-24
+
+<!-- begin GA5.37 -->
+**A long reply, or several requests at once, can pass the spending quota** — Filed 2026-12-24 from the limits of GA5.33. The quota was asked about the input only, against usage recorded after each reply. The owner decided on 2026-12-24 to reserve room for the longest reply, knowing that some requests that would have fitted are then refused.
+
+**Done 2026-12-24.** `core.governance.quota.hold` reads the rule and usage and adds the request in one write transaction; `settle` replaces that by what was used, and gives it back when nothing was sent. All four send paths use it. The longest reply is the `max_tokens` a hosted request carries; while a token quota is set, a local request carries the same limit as `num_predict`. `tests/unit/governance/test_quota_hold.tk` has six processes go through 100 quotas with room for one request each: with the write lock removed, two of three runs let two requests through. `tests/integration/test_quota_paths.tk` drives the four paths; with the input alone reserved, both files fail.
+
+**Limits.** The input is an estimate, so a provider that counts more tokens than loke did can pass the limit by the difference. A token quota below the longest reply (4,096 tokens in the browser, 2,048 for `loke ask` and `loke proxy`) refuses every request on that path, and a local reply is cut at that length while a token quota is set. A process that dies mid-request leaves its reservation counted until the period ends, for good in an all-time quota. moke's finance categorisation and loke's own detection calls are still not covered. `page.api.pipeline` is at toke 3.2.0's 8 KB limit for imported declarations, past which the build fails on an undefined function.
+<!-- end GA5.37 -->
