@@ -6,7 +6,6 @@ m=cli.proxy;
 i=t:shared.types;
 i=log:shared.log;
 i=out:cli.output;
-i=net:std.net;
 i=http:std.http;
 i=json:std.json;
 i=jx:shared.jsonobj;
@@ -16,6 +15,7 @@ i=ptypes:core.providers.types;
 i=router:core.router.router;
 i=disp:core.providers.dispatcher;
 i=cfg:shared.config;
+i=argv:std.args;
 i=ks:core.governance.killswitch;
 i=sdb:core.storage.db;
 i=str:std.str;
@@ -286,83 +286,93 @@ f=promptfrom(parsed:$jsonval):str{
   <joined
 };
 
-(* std.net is five abi entry points — listen, accept, read, write, close — each taking
-   and returning a bare i64, not a result. The legacy body matched six of them as
-   `$ok`/`$err` results and, in three of those matches, its `$err` arm read the `$ok`
-   arm's binding. It also called net.nowunix, net.readbody and net.closeconn, none of
-   which exist, and reassigned a non-mut `session`.
+(* F3.9f. The listener is std.http's server, on loopback, with a "*" POST route. It was an accept
+   loop over std.net, whose read has no timeout, so one client that sent nothing held every other.
+   std.http waits for a request's headers for ten seconds and never longer than that for its next
+   octets, answers 408 to a client that stalls, 413 to a body over 1 MiB and 400 to one it cannot
+   frame, all before the handler runs, and serves workers() connections at once.
 
-   Kept as an accept loop over the real primitives. net.read returns the request bytes
-   as a str handle and 0 on failure, which is the only failure signal available. *)
-f=start(cfg:$proxyconfig;lokecfg:$lokeconfig):i64{
-  let cid=log.newcorrelationid();
+   A route handler is given only the request, so each one reads the options from argv and
+   config.toml, and opens the store, as loke's own pages do. *)
+f=workers():u64{
+  <(4 as u64)
+};
 
-  out.printline(
-    "loke proxy listening on localhost:\(str.fromint(cfg.port as i64)) → intercepting \(cfg.targettool)"
-  );
-  out.printline(
-    str.concat(
-      "Set your tool to use proxy: export ANTHROPIC_BASE_URL=http://localhost:";
-      str.fromint(cfg.port as i64)
-    )
-  );
+(* The options of `loke proxy <options>`: what follows the subcommand. *)
+f=commandopts(args:@str):$proxyconfig{
+  let rest=mut.@();
+  lp(let i=2;i<args.len;i=i+1){
+    rest=rest.push(args.get(i))
+  };
+  <parseopts(rest)
+};
 
+(* The request std.http read, as the raw text answerraw judges: the headers it checks, and the
+   body. *)
+f=rawof(req:i64):str{
+  let host=http.reqheader(req;"Host");
+  let origin=http.reqheader(req;"Origin");
+  let length=http.reqheader(req;"Content-Length");
+  let head=mut."POST / HTTP/1.1";
+  if(str.len(host)>0){ head="\(head)\r\nHost: \(host)" }el{};
+  if(str.len(origin)>0){ head="\(head)\r\nOrigin: \(origin)" }el{};
+  if(str.len(length)>0){ head="\(head)\r\nContent-Length: \(length)" }el{};
+  <"\(head)\r\n\r\n\(http.reqbody(req))"
+};
+
+(* The answer std.http sends. A Content-Length header makes it send the body with its length rather
+   than chunked, as this proxy always has. *)
+f=resof(a:$proxyanswer):$res{
+  <$res{
+    status:a.status as u16;
+    headers:@(@("Content-Type";"text/plain; charset=utf-8");@("Content-Length";str.fromint(str.len(a.body) as i64)));
+    body:a.body
+  }
+};
+
+f=handle(req:i64):$res{
+  let lokecfg=cfg.loaded();
   let pipecfg=pipe.withlokeconfig(pipe.newconfig(lokecfg.presidiourl;lokecfg.ollamaurl);lokecfg);
-  (* G1.6. The store the kill switch is read from, once; 0 refuses every request. *)
+  (* G1.6. The store the kill switch is read from; 0 refuses the request. *)
   let store=mt sdb.openstore(lokecfg.datadir) { $ok:st 1; $err:e 0 };
+  <resof(answerraw(rawof(req);commandopts(argv.all());pipecfg;store;disp.new(disp.getapikeys();lokecfg.ollamaurl)))
+};
 
-  (* F10.39: std.net.listen takes an address string, "host:port". Handed the port as an
-     integer it segfaulted at toke 0b0bc4e (T-49), and toke 3.1.0 rejects it (E4031). The
-     host is loopback: every loke listener is local-only. *)
-  let listener=net.listen("127.0.0.1:\(cfg.port as i64)");
-  if(listener>0){}el{
+f=start(cfg:$proxyconfig):i64{
+  let cid=log.newcorrelationid();
+  out.printline(banner(cfg));
+  log.info("proxy: listening on port \(cfg.port as i64)";"proxy";cid);
+  (http.post("*";&handle));
+  if(http.serveworkerson("127.0.0.1";cfg.port as u64;workers())!=0){
     out.printerror("proxy: failed to bind port");
     <1
-  };
-  log.info(
-    str.concat("proxy: listening on port ";str.fromint(cfg.port as i64));
-    "proxy";
-    cid
-  );
-
-  let intercepted=mut.0;
-  let running=mut.true;
-  lp(let lv=0;running;lv=lv){
-    let conn=net.accept(listener);
-    if(conn>0){
-      (* F3.9. The request is read as HTTP and answered as HTTP. It was one read(2) handed to
-         json.dec whole, request line and headers included, so every HTTP client was answered
-         "invalid request body", and with no status line. *)
-      let reqbody=readrequest(conn);
-      if(str.len(reqbody)>0){
-        net.write(conn;httpanswer(answerraw(reqbody;cfg;pipecfg;store;disp.new(disp.getapikeys();lokecfg.ollamaurl))));
-        intercepted=intercepted+1
-      }el{};
-      net.close(conn)
-    }el{
-      log.error("proxy: accept error";"proxy";cid);
-      running=false;
-      net.close(listener)
-    }
-  };
-
+  }el{};
   out.printline("loke proxy shutdown");
-  out.printline(
-    str.concat(
-      "session stats — requests intercepted: ";
-      str.fromint(intercepted)
-    )
-  );
-
   <0
 };
 
-(* F3.9. HTTP framing, as mcpbroker.server frames its own. std.net.read is one read(2) of at most
-   4095 bytes, so a request is read until its blank line and then until Content-Length octets of
-   body have arrived, up to maxrequest; a client that closes early ends the read with what came.
-   A body that does not parse is refused by handlerequestwith, so a cut request sends nothing. *)
-f=maxrequest():i64{
-  <1048576
+(* F3.9g. Where a prompt goes, as answerwith sends it: the tool name is looked up as a provider
+   name, and any other name is the local model's id. *)
+f=destination(tool:str):str{
+  let provider:$provider=router.providerfromstr(tool);
+  if(disp.islocal(provider)){
+    <"the local model (Ollama), asked for by the name \(tool)"
+  }el{};
+  let pname=router.providerstr(provider);
+  if(str.eq(pname;"anthropic") || str.eq(pname;"openai")){
+    <"\(pname)'s API, asking for a model named \(tool)"
+  }el{};
+  <"nowhere: loke has no client for \(pname), so each request fails"
+};
+
+f=banner(cfg:$proxyconfig):str{
+  let b=mut."loke proxy listening on http://127.0.0.1:\(cfg.port as i64)\n";
+  if(cfg.dryrun){
+    b=str.concat(b;"Dry run: each prompt is filtered and then dropped, not sent to a model.\n")
+  }el{
+    b="\(b)Each prompt is filtered, checked against policy and sent to \(destination(cfg.targettool)).\n"
+  };
+  <str.concat(b;"The reply is plain text, not a provider's API format, so a coding tool cannot use this proxy yet.")
 };
 
 f=sliced(s:str;from:i64;to:i64):str{
@@ -386,29 +396,14 @@ f=contentlength(head:str):i64{
   <mt str.toint(headerof(head;"content-length")){$ok:n n;$err:e 0}
 };
 
-(* Whether more of the request is still to come: no blank line yet, or fewer body octets than
+(* Whether a request is short of what it announced: no blank line, or fewer body octets than
    Content-Length. A bare JSON body (no request line) is taken as it arrived. *)
 f=wantsmore(raw:str):bool{
   let n=str.len(raw) as i64;
-  if(n==0 || n>=maxrequest() || str.startswith(raw;"{")){ <false }el{};
+  if(n==0 || str.startswith(raw;"{")){ <false }el{};
   let at=str.indexof(raw;"\r\n\r\n");
   if(at<0){ <true }el{};
   <n-(at+4)<contentlength(sliced(raw;0;at))
-};
-
-f=readrequest(conn:i64):str{
-  let raw=mut."";
-  let more=mut.true;
-  lp(let lv=0;more;lv=lv){
-    let chunk:str=net.read(conn);
-    if(str.len(chunk)>0){
-      raw="\(raw)\(chunk)";
-      more=wantsmore(raw)
-    }el{
-      more=false
-    }
-  };
-  <raw
 };
 
 (* The body of an HTTP request, whatever follows the blank line; bytes with no blank line are
@@ -438,10 +433,17 @@ f=refusedrequest(raw:str):bool{
 
 (* F3.9. A raw request answered: refused 403 with shared.origin's refusal body before anything is
    read, scanned, recorded or sent when refusedrequest says so; otherwise its body through
-   answerwith. *)
+   answerwith.
+
+   F3.9f. A request that is not whole is refused 400 the same way: a body shorter than its
+   Content-Length (std.http's text of a body ends at a NUL octet), or none at all, which is also
+   how a body sent with neither Content-Length nor chunked encoding arrives. *)
 f=answerraw(raw:str;cfg:$proxyconfig;pipecfg:$pipelineconfig;store:i64;d:$dispatcher):$proxyanswer{
   if(refusedrequest(raw)){
     <$proxyanswer{status:403;body:org.refusalbody()}
+  }el{};
+  if(wantsmore(raw) || str.len(httpbody(raw))==0){
+    <$proxyanswer{status:400;body:"{\"error\":\"incomplete request\"}"}
   }el{};
   <answerwith(httpbody(raw);cfg;pipecfg;store;d)
 };
@@ -449,10 +451,12 @@ f=answerraw(raw:str;cfg:$proxyconfig;pipecfg:$pipelineconfig;store:i64;d:$dispat
 f=httpanswer(a:$proxyanswer):str{
   let reason=mut."OK";
   if(a.status==403){ reason="Forbidden" }el{};
+  if(a.status==400){ reason="Bad Request" }el{};
   <"HTTP/1.1 \(a.status) \(reason)\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(str.len(a.body) as i64)\r\nConnection: close\r\n\r\n\(a.body)"
 };
 
-(* Every answer but a refusal (403: shared.origin's, or the organisation policy's) is 200 with the
+(* Every answer but a refusal (403: shared.origin's, or the organisation policy's; 400, 408 and 413:
+   a request that is not whole or is too large, F3.9f) is 200 with the
    text handlerequestwith returned: the model's reply restored, or
    a JSON error object. What a coding tool expects back (the Anthropic Messages shape, status
    codes, streaming) is not built: F3.9e. *)
@@ -463,17 +467,23 @@ f=httpreply(body:str):str{
 f=usage():str{
   <"usage: loke proxy <tool> [options]
 
-tools:
-  claude-code    intercept Claude Code traffic
-  codex          intercept OpenAI Codex traffic
-  gemini-cli     intercept Gemini CLI traffic
+Listens on 127.0.0.1 for HTTP POSTs, filters each prompt, checks it against policy and
+sends it to a model, then answers with the restored reply as plain text.
+
+<tool> decides where the prompt goes:
+  anthropic, openai   that provider's API, with the name as the model id
+  any other name      the local model (Ollama), with the name as the model id;
+                      claude-code, codex and gemini-cli are such names
+
+A coding tool cannot use this proxy yet: the reply is not in a provider's API format,
+and the request's own model, system prompt and tools are dropped.
 
 options:
   --port N       listen port (default: 11431)
   --verbose      log redacted entity counts per request
-  --dry-run      intercept and anonymise but do not forward to LLM
+  --dry-run      filter each prompt but do not send it to a model
 
 example:
-  loke proxy claude-code --verbose
-  export ANTHROPIC_BASE_URL=http://localhost:11431"
+  loke proxy llama3 --verbose
+  curl http://127.0.0.1:11431 -d '{\"prompt\":\"hello\"}'"
 };

@@ -823,6 +823,11 @@ step_test() {
   if [[ -x ./scripts/smoke_privacy_harness.sh ]]; then
     ./scripts/smoke_privacy_harness.sh || return 1
   fi
+  # F3.9f: the built `loke proxy` against stalled, cut and oversized requests. About 45 seconds,
+  # most of it waiting out the stalled clients.
+  if [[ -x ./scripts/smoke_proxy_framing.sh ]]; then
+    ./scripts/smoke_proxy_framing.sh || return 1
+  fi
   # GA3: moke's chat page in headless Chrome against the whole stack. Skips, loudly, if
   # node or Chrome is missing.
   if [[ -x ./scripts/smoke_ui.sh ]]; then

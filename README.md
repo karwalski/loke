@@ -169,7 +169,7 @@ invocation: refusals are recorded, forwarded calls are not.
 |---|---|
 | `loke doctor` | Check Ollama, sidecars and configuration |
 | `loke ask "<prompt>"` | Send one prompt through the pipeline (`--model`, `--dry-run`) |
-| `loke proxy <tool>` | HTTP proxy on port 11431 for outbound requests; see [What works today](#what-works-today) |
+| `loke proxy <tool>` | Filters prompts sent to port 11431 and forwards them to a model; see [What works today](#what-works-today) |
 | `loke kill-switch on\|off\|status` | Stop or resume external calls |
 | `loke audit verify` | Check the audit chain |
 | `loke report generate` | Usage report for a period |

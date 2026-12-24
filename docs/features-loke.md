@@ -305,11 +305,11 @@ ooke native binary with web view. Tab management, history, bookmarks. Chat inter
 
 ### Terminal Mode (CLI)
 
-**CLI Proxy** (`cli/src/proxy.tk`): Port 11431. HTTP proxy that filters, checks against policy, sends and records each request, then restores the reply. It refuses a foreign Origin or Host.
+**CLI Proxy** (`cli/src/proxy.tk`): Port 11431. HTTP proxy that filters, checks against policy, sends and records each request, then restores the reply. It refuses a foreign Origin or Host (403), an incomplete request (400), a body over 1 MiB (413) and a client that stalls (408), and serves four connections at once.
 
 > **A coding tool cannot use it yet (F3.9e).** Any tool name that is not a provider, including `claude-code`, routes
-> to the local Ollama with that name as the model id. Replies are plain text with status 200, not the Anthropic
-> Messages format. There is no streaming, block content is refused, and `system`, `model` and tools are dropped.
+> to the local Ollama with that name as the model id. Replies are plain text, with status 200 for everything
+> but those refusals, not the Anthropic Messages format. There is no streaming, block content is refused, and `system`, `model` and tools are dropped.
 
 **Direct Prompting**: `loke ask <prompt>` with model selection (`--model`) and `--dry-run`. A request the browser would hold for approval is refused. Stdin is not read and replies are not streamed.
 
@@ -322,7 +322,7 @@ ooke native binary with web view. Tab management, history, bookmarks. Chat inter
 
 **MCP Server** (`mcp-toke/src/server.tk`): Port 11460. Tools: compress, decompress, template, analyse.
 
-**MCP Broker** (`mcp-broker/src/server.tk`): Port 11436. Connects local MCP servers. Per-server permissions (tool allowlist/denylist, max-cost, require-approval). Privacy pipeline on all tool call data.
+**MCP Broker** (`mcp-broker/src/server.tk`): Port 11436. Connects local MCP servers. Per-server permissions (tool allowlist/denylist, max-cost, require-approval). Privacy pipeline on all tool call data. A default server that starts after the broker is listed at the first `tools/list` at least ten seconds after its last probe.
 
 **Limits.** There is no audit trail on every invocation: the broker records refusals, not forwarded calls
 (**F3b.19**). An outbound privacy failure stops the call; an inbound restore failure passes the reply on with a

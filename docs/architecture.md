@@ -94,7 +94,7 @@ User-facing modes and interfaces: browser mode (ooke native binary with web view
 
 ### CLI Mode
 
-loke starts an HTTP API on **port 11430**. The CLI (`loke`) communicates with this server. Configuration is loaded from `ooke.toml` plus environment overrides. Structured logging with correlation IDs; all sensitive fields are auto-redacted. `loke proxy` subcommand enables transparent proxy mode for coding LLM traffic.
+loke starts an HTTP API on **port 11430**. The CLI (`loke`) communicates with this server. Configuration is loaded from `ooke.toml` plus environment overrides. Structured logging with correlation IDs; all sensitive fields are auto-redacted. `loke proxy` starts the CLI proxy ([Proxy Mode](#proxy-mode)).
 
 ### Browser Mode
 
@@ -102,11 +102,11 @@ loke runs as an ooke native binary hosting a web view. The web view renders the 
 
 ### Proxy Mode
 
-An HTTP proxy listener on **port 11431** handles outbound requests destined for cloud LLM APIs
-(Anthropic, OpenAI, Google, etc.), passing them through the fallback redaction path ([§4.2](#42-fallback-path--redact-and-forward-explicitly-a-fallback))
-before forwarding. It is not a transparent interceptor: coding tools (Claude Code, Codex, Gemini CLI) must
-be configured to point at `http://127.0.0.1:11431`, and anything addressed elsewhere never reaches it
-(AD1.6).
+An HTTP listener on **port 11431** passes each prompt it is sent through the fallback redaction path
+([§4.2](#42-fallback-path--redact-and-forward-explicitly-a-fallback)) and on to a model: Anthropic or OpenAI
+when `loke proxy` is started with that name, otherwise the local Ollama. It is not a transparent
+interceptor: anything addressed elsewhere never reaches it (AD1.6), and coding tools (Claude Code, Codex,
+Gemini CLI) cannot use it yet, because it answers plain text (F3.9e).
 
 ### Default ports
 
