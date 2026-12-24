@@ -1,0 +1,95 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=core.governance.spendgate;
+
+i=q:core.governance.quota;
+i=cost:core.providers.cost;
+i=json:std.json;
+i=jx:shared.jsonobj;
+i=t:shared.types;
+i=log:shared.log;
+i=s:core.storage.db;
+i=str:std.str;
+
+(* GA5.33. The spending quota on the request path: refusal is asked immediately before each
+   send, beside the kill switch, and record after it. The callers are every path that sends a
+   user's request to a model: core.router.fallback.sendhop (loke ask, loke proxy),
+   page.api.pipeline's hops and core.nocustody.dispatch.
+
+   One scope covers all of them, "global". No rule for it means unlimited (GA5.23).
+
+   The estimate asked about is the request's input: its tokens (shared.types.esttokens) and
+   what they cost at the chosen model's rate (core.providers.cost). As in the pre-flight budget
+   (GA1.5a), the reply is not counted before it is written, so one reply, or several sent at
+   once, can pass the limit; the next request is then refused. *)
+f=scope():str{
+  <"global"
+};
+
+f=priceof(provider:str;modelid:str;tin:i64;tout:i64):f64{
+  <cost.calccostlabel(provider;modelid;tin as u32;tout as u32)
+};
+
+f=dollars(amount:f32):str{
+  <"$\(s.moneyfromhundredths(q.centsof(amount)))"
+};
+
+f=limitstext(rule:$quotarule;used:$quotastatus):str{
+  let parts=mut.@();
+  if(rule.limittokens>0){ parts=parts.push("\(used.usedtokens) of \(rule.limittokens) tokens used") }el{};
+  if(rule.limitcostusd>0.0 as f32){ parts=parts.push("\(dollars(used.usedcost)) of \(dollars(rule.limitcostusd)) spent") }el{};
+  <str.join(", ";parts)
+};
+
+(* Why the quota refuses, for the user. Called only after a refusal. *)
+f=why(store:i64):str{
+  let rule=q.findrule(store;scope());
+  let unread="the spending quota could not be read, so nothing was sent";
+  if(q.isunreadable(rule)){ <unread }el{};
+  if(q.blocksall(rule)){ <"the spending quota is zero, so nothing is sent. Change it with loke quota set, or remove it with loke quota remove" }el{};
+  if(!q.usedby(rule).ok){ <unread }el{};
+  <"this request would exceed the \(rule.period) spending quota (\(limitstext(rule;q.check(store;scope();0;0.0 as f32)))), so it was not sent. See loke quota status"
+};
+
+(* A cost under a cent is asked about as one cent, because the quota compares whole cents and
+   would otherwise read it as free. *)
+f=gatecost(amount:f64):f64{
+  if(amount>0.0 && amount<0.01){ <0.01 }el{};
+  <amount
+};
+
+(* "" when the request may be sent, else why not. tokensin is the estimated input. *)
+f=refusal(store:i64;provider:str;modelid:str;tokensin:i64):str{
+  if(q.wouldexceed(store;scope();tokensin;gatecost(priceof(provider;modelid;tokensin;0)) as f32)){ <why(store) }el{};
+  <""
+};
+
+(* An answer that is an error document and nothing else: the provider refused the request, so
+   there is no usage to estimate. *)
+f=iserror(raw:str):bool{
+  if(str.len(raw)==0){ <false }el{};
+  <jx.has(mt json.dec(raw){$ok:okv okv;$jsonerr:errv jx.emptyobj()};"error")
+};
+
+(* Counts one send. tin and tout are what the provider reported, 0 when it reported nothing;
+   raw is its whole reply, answer the text in it, and estin the estimate refusal was asked
+   about. A count that was not reported is estimated, never taken as zero, except for an error
+   document. A send that came back empty may have been processed, so its input is counted.
+   True when there is no quota to count against, or the usage was written. *)
+f=record(store:i64;provider:str;modelid:str;raw:str;answer:str;tin:i64;tout:i64;estin:i64):bool{
+  if(str.len(q.findrule(store;scope()).id)==0){ <true }el{};
+  if(tin<1 && tout<1 && str.len(answer)==0 && iserror(raw)){ <true }el{};
+  let usedin=mut.tin;
+  let usedout=mut.tout;
+  if(tin<1){ usedin=estin }el{};
+  if(tout<1){
+    usedout=t.esttokens(answer) as i64;
+    if(usedout<1 && str.len(answer)>0){ usedout=1 }el{}
+  }el{};
+  let ok=q.recordusage(store;scope();usedin+usedout;priceof(provider;modelid;usedin;usedout) as f32);
+  if(ok){}el{
+    log.error("the spending quota's usage could not be recorded, so this request is not counted";"spend-gate";"system")
+  };
+  <ok
+};

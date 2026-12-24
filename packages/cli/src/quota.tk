@@ -1,0 +1,93 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=cli.quota;
+
+i=cfg:shared.config;
+i=sdb:core.storage.db;
+i=q:core.governance.quota;
+i=sg:core.governance.spendgate;
+i=cmd:cli.commands;
+i=out:cli.output;
+i=str:std.str;
+
+(* GA5.33. `loke quota set|list|status|remove`, dispatched from cli.main. The rule is written
+   to the loke.db a running server reads before every send, so it takes effect on the next
+   request without a restart. There is one rule, for the one scope core.governance.spendgate
+   asks about, and setting it again replaces it: what the current period has used is kept.
+   A quota that cannot be read is reported as such and exits 1, never shown as no quota. *)
+
+f=ruleline(rule:$quotarule):str{
+  if(q.blocksall(rule)){ <"\(rule.scope): \(rule.period), nothing may be sent (both limits are zero)" }el{};
+  let parts=mut.@();
+  if(rule.limittokens>0){ parts=parts.push("\(rule.limittokens) tokens") }el{};
+  if(rule.limitcostusd>0.0 as f32){ parts=parts.push(sg.dollars(rule.limitcostusd)) }el{};
+  <"\(rule.scope): \(rule.period), limit \(str.join(" and ";parts))"
+};
+
+f=unreadable():i64{
+  out.printerror("the spending quota could not be read; until it can be, nothing is sent");
+  <1
+};
+
+f=noquota():i64{
+  out.printline("Quota: none set, so spending is unlimited");
+  <0
+};
+
+f=status(store:i64):i64{
+  let rule=q.findrule(store;sg.scope());
+  if(q.isunreadable(rule)){ <unreadable() }el{};
+  if(str.len(rule.id)==0){ <noquota() }el{};
+  let used=q.usedby(rule);
+  if(!used.ok){ <unreadable() }el{};
+  let now=q.check(store;sg.scope();0;0.0 as f32);
+  out.printline("Quota \(ruleline(rule))");
+  out.printline("  used this period (\(q.periodkey(rule.period))): \(now.usedtokens) tokens, \(sg.dollars(now.usedcost)) at list prices");
+  if(now.exceeded){ out.printline("  reached: a request that would add to it is refused") }el{};
+  <0
+};
+
+f=list(store:i64):i64{
+  if(q.isunreadable(q.findrule(store;sg.scope()))){ <unreadable() }el{};
+  let rules=q.listrules(store);
+  if(rules.len==0){ <noquota() }el{};
+  lp(let i=0;i<rules.len;i=i+1){
+    out.printline("Quota \(ruleline(rules.get(i)))")
+  };
+  <0
+};
+
+f=set(store:i64;args:@str):i64{
+  let cost=((cmd.quotacents(args) as f64)/100.0) as f32;
+  let rule=$quotarule{id:sg.scope();scope:sg.scope();limittokens:cmd.quotatokens(args);limitcostusd:cost;period:cmd.quotaperiod(args)};
+  if(q.setrule(store;rule)){}el{
+    out.printerror("quota not set: it could not be written");
+    <1
+  };
+  <status(store)
+};
+
+f=remove(store:i64):i64{
+  if(q.removerule(store;sg.scope())){}el{
+    out.printerror("quota not removed: it could not be written");
+    <1
+  };
+  <status(store)
+};
+
+f=handle(kind:str;args:@str;config:$lokeconfig):i64{
+  mt sdb.openstore(config.datadir) {
+    $ok:st st;
+    $err:e $store{conn:$dbconn{handle:0};datadir:""}
+  };
+  (* T-18, as cli.main.handlekillswitch: whether the database is open is asked of the connection. *)
+  if(sdb.connectionlive()){}el{
+    out.printerror("quota not read or changed: the database at \(config.datadir) could not be opened");
+    <1
+  };
+  if(str.eq(kind;"quota.set")){ <set(1;args) }el{};
+  if(str.eq(kind;"quota.list")){ <list(1) }el{};
+  if(str.eq(kind;"quota.remove")){ <remove(1) }el{};
+  <status(1)
+};

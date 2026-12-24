@@ -26,43 +26,20 @@ t=$quotastatus{
 };
 
 
-f=ensuretables(store:i64):bool{
-  let sqlrules="CREATE TABLE IF NOT EXISTS quota_rules (
-  id TEXT PRIMARY KEY,
-  scope TEXT NOT NULL,
-  limit_tokens INTEGER NOT NULL DEFAULT 0,
-  limit_cost_usd REAL NOT NULL DEFAULT 0.0,
-  period TEXT NOT NULL
-)";
-  let sqlusage="CREATE TABLE IF NOT EXISTS quota_usage (
-  id TEXT PRIMARY KEY,
-  rule_id TEXT NOT NULL,
-  scope TEXT NOT NULL,
-  period_key TEXT NOT NULL,
-  used_tokens INTEGER NOT NULL DEFAULT 0,
-  used_cost_usd REAL NOT NULL DEFAULT 0.0,
-  UNIQUE(rule_id, period_key)
-)";
-  mt db.exec(sqlrules;@()) {
-    $ok:v true;
-    $err:e false
-  };
-  <mt db.exec(sqlusage;@()) {
-    $ok:v true;
-    $err:e false
-  }
+(* What a scope has used in the current period. ok is false when quota_usage could not be read,
+   which is not the same as nothing used (GA5.33). *)
+t=$quotaused{
+  tokens:i64;
+  cost:f32;
+  ok:bool
 };
 
-
-
-
-
-
+(* A period is a UTC day, ISO week or calendar month. *)
 f=periodkey(period:str):str{
   if(period=="daily"){
     <time.formatnow("%Y-%m-%d")
   }el if(period=="weekly"){
-    <time.formatnow("%Y-W%V")
+    <time.formatnow("%G-W%V")
   }el if(period=="monthly"){
     <time.formatnow("%Y-%m")
   }el{
@@ -97,10 +74,39 @@ f=parserulerows(rows:@$dbrow;scope:str):$quotarule{
   }
 };
 
+(* GA5.33. The rule read when quota_rules cannot be: both limits zero, so it blocks everything
+   (blocksall below), under an id no caller sets. *)
+f=unreadableid():str{
+  <"unreadable"
+};
+
+f=isunreadable(rule:$quotarule):bool{
+  <str.eq(rule.id;unreadableid())
+};
+
+f=unreadablerule(scope:str):$quotarule{
+  <$quotarule{id:unreadableid();scope:scope;limittokens:0;limitcostusd:0.0 as f32;period:""}
+};
+
+(* A failed rules query is "no rule" only when the table is known not to exist: a store no
+   quota was ever set in. *)
+f=norulestable():bool{
+  <mt db.many("SELECT name FROM sqlite_master WHERE type='table' AND name='quota_rules'";@()) {
+    $ok:rows rows.len==0;
+    $err:e false
+  }
+};
+
+f=ruleorunreadable(scope:str):$quotarule{
+  if(norulestable()){ <defaultrule(scope) }el{};
+  <unreadablerule(scope)
+};
+
 f=findrule(store:i64;scope:str):$quotarule{
-  <mt db.many("SELECT id,scope,limit_tokens,limit_cost_usd,period FROM quota_rules WHERE scope=? LIMIT 1";@(scope)) {
+  if(store==0){ <unreadablerule(scope) }el{};
+  <mt db.many("SELECT id,scope,limit_tokens,limit_cost_usd,period FROM quota_rules WHERE scope=? ORDER BY id LIMIT 1";@(scope)) {
     $ok:rows parserulerows(rows;scope);
-    $err:e defaultrule(scope)
+    $err:e ruleorunreadable(scope)
   }
 };
 
@@ -155,14 +161,27 @@ f=statusfrom(rule:$quotarule;usedtokens:i64;usedcost:f32):$quotastatus{
   }
 };
 
-f=computequotastatusrow(row:$dbrow;rule:$quotarule):$quotastatus{
-  <statusfrom(rule;db.rowi64(row;"used_tokens");((s.rowf64hundredths(row;"used_cost_usd") as f64) / 100.0) as f32)
+f=usedfrom(rows:@$dbrow):$quotaused{
+  if(rows.len==0){ <$quotaused{tokens:0;cost:0.0 as f32;ok:true} }el{};
+  let row:$dbrow=rows.get(0);
+  <$quotaused{
+    tokens:db.rowi64(row;"used_tokens");
+    cost:((s.rowf64hundredths(row;"used_cost_usd") as f64) / 100.0) as f32;
+    ok:true
+  }
+};
+
+f=usedby(rule:$quotarule):$quotaused{
+  <mt db.many("SELECT used_tokens,used_cost_usd FROM quota_usage WHERE rule_id=? AND period_key=? LIMIT 1";@(rule.id;periodkey(rule.period))) {
+    $ok:rows usedfrom(rows);
+    $err:e $quotaused{tokens:0;cost:0.0 as f32;ok:false}
+  }
 };
 
 (* check answers "is this scope over its quota NOW?" — the reading a dashboard wants. Its
    `tokens` and `cost` parameters are not read: the status is the quota's current state.
    A caller that wants to know whether a request may go ahead asks wouldexceed instead,
-   BEFORE spending (GA5.22). *)
+   BEFORE spending (GA5.22). A rule or usage that cannot be read is reported exceeded. *)
 f=check(store:i64;scope:str;tokens:i64;cost:f32):$quotastatus{
   (* No rule: unlimited, so a fresh installation is not locked out (GA5.23, above). *)
   let rule=findrule(store;scope);
@@ -175,10 +194,9 @@ f=check(store:i64;scope:str;tokens:i64;cost:f32):$quotastatus{
       exceeded:false
     }
   }el{
-    <mt db.one("SELECT used_tokens,used_cost_usd FROM quota_usage WHERE rule_id=? AND period_key=? LIMIT 1";@(rule.id;periodkey(rule.period))) {
-      $ok:row computequotastatusrow(row;rule);
-      $err:e statusfrom(rule;0;0.0 as f32)
-    }
+    let u=usedby(rule);
+    if(!u.ok){ <blockedstatus(rule;0;0.0 as f32) }el{};
+    <statusfrom(rule;u.tokens;u.cost)
   }
 };
 
@@ -201,7 +219,11 @@ f=check(store:i64;scope:str;tokens:i64;cost:f32):$quotastatus{
    not waved through as "100% remaining". Cost is compared in whole cents, the precision
    quota_usage keeps (core.storage.db.rowf64hundredths), so f32 rounding cannot decide a
    boundary. A negative amount is not a request any caller makes honestly, and subtracting
-   it would make room for the next one, so it is refused. *)
+   it would make room for the next one, so it is refused.
+
+   GA5.33: a cost limit is not a reason to refuse a request that costs nothing, so a local
+   model still answers after hosted spending has passed the limit. And a rule or usage that
+   cannot be read refuses every request. *)
 f=centsof(cost:f32):i64{
   <(((cost as f64)*100.0)+0.5) as i64
 };
@@ -211,7 +233,7 @@ f=projectedover(rule:$quotarule;usedtokens:i64;usedcost:f32;tokens:i64;cost:f32)
   if(rule.limittokens>0){
     if((usedtokens+tokens)>rule.limittokens){ <true }el{}
   }el{};
-  if(rule.limitcostusd>0.0 as f32){
+  if(rule.limitcostusd>0.0 as f32 && cost>0.0 as f32){
     if((centsof(usedcost)+centsof(cost))>centsof(rule.limitcostusd)){ <true }el{}
   }el{};
   <false
@@ -221,13 +243,14 @@ f=wouldexceed(store:i64;scope:str;tokens:i64;cost:f32):bool{
   let rule=findrule(store;scope);
   if(rule.id==""){ <false }el{};
   if(tokens<0 || cost<0.0 as f32){ <true }el{};
-  let now=check(store;scope;0;0.0 as f32);
-  <projectedover(rule;now.usedtokens;now.usedcost;tokens;cost)
+  let u=usedby(rule);
+  if(!u.ok){ <true }el{};
+  <projectedover(rule;u.tokens;u.cost;tokens;cost)
 };
 
 f=recordusage(store:i64;scope:str;tokens:i64;cost:f32):bool{
   let rule=findrule(store;scope);
-  if(rule.id==""){
+  if(rule.id=="" || isunreadable(rule)){
     <false
   }el{
     let pk=periodkey(rule.period);
@@ -247,19 +270,28 @@ f=recordusage(store:i64;scope:str;tokens:i64;cost:f32):bool{
 
 
 
+(* The limit is written as whole cents: str.fromfloat keeps six significant digits, which
+   would round a limit of $12345.67. *)
 f=setrule(store:i64;rule:$quotarule):bool{
   <mt db.exec("INSERT INTO quota_rules (id,scope,limit_tokens,limit_cost_usd,period)
-     VALUES (?,?,?,?,?)
+     VALUES (?,?,?,CAST(? AS INTEGER)/100.0,?)
      ON CONFLICT(id) DO UPDATE SET
        scope=excluded.scope,
        limit_tokens=excluded.limit_tokens,
        limit_cost_usd=excluded.limit_cost_usd,
-       period=excluded.period";@(rule.id;rule.scope;str.fromint(rule.limittokens);str.fromfloat(rule.limitcostusd);rule.period)) {
+       period=excluded.period";@(rule.id;rule.scope;str.fromint(rule.limittokens);str.fromint(centsof(rule.limitcostusd));rule.period)) {
     $ok:v true;
     $err:e false
   }
 };
 
+
+f=removerule(store:i64;id:str):bool{
+  <mt db.exec("DELETE FROM quota_rules WHERE id=?";@(id)) {
+    $ok:v true;
+    $err:e false
+  }
+};
 
 f=listrules(store:i64):@$quotarule{
   let rows=mt db.many("SELECT id,scope,limit_tokens,limit_cost_usd,period FROM quota_rules ORDER BY scope";@()) {

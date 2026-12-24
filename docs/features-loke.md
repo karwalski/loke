@@ -196,7 +196,7 @@ and skipped, approval outcome and kill-switch state. Input, prompt, response and
 
 **Monitoring** (`core/governance/monitoring.tk`, `core/governance/incidents.tk`): an incident register with P0–P3 severity levels, open/investigating/resolved status and a post-incident review template, and a per-model thumbs-up trend over a window of days. No incident types are defined, and nothing calls either module.
 
-**Quotas** (`core/governance/quota.tk`): token and cost limits per scope and period. **Not enforced:** nothing calls this module.
+**Quotas** (`core/governance/quota.tk`): one global token limit, cost limit or both, per UTC day, ISO week, calendar month or all time, set with `loke quota set` and shown with `loke quota status`. `core/governance/spend_gate.tk` asks it before every send on the browser route, `loke ask`, `loke proxy` and no-custody dispatch; a refusal is audited as `quota_exceeded`, and a quota that cannot be read refuses. No quota set means unlimited. The estimate asked about is the input only, so one reply, or several sent at once, can pass the limit before the next request is refused. Costs are list prices, not billed amounts. Local models cost nothing, but their tokens count. Model calls loke makes for itself (entity detection, intent classification, embeddings) are not counted.
 
 **Scorecard** (`core/governance/scorecard.tk`, `core/governance/dashboard.tk`): a per-provider scorecard (requests, latency, error rate, cost) and a governance scorecard over a period (privacy coverage, local routing ratio, cost, open incidents, audit chain integrity), both derived from the audit trail. Compliance violations, a risk tier breakdown, ownership coverage, trend charts and drill-down are not built.
 

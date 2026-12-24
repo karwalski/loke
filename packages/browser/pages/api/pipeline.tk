@@ -41,6 +41,7 @@ i=lmx:core.audit.layermetrics;
 i=dg:core.router.degraded;
 i=hr:core.audit.hoprecord;
 i=cost:core.providers.cost;
+i=sg:core.governance.spendgate;
 
 (* NC1.9 — this handler is why that story existed, and this is the fix.
 
@@ -1036,6 +1037,9 @@ f=optimisationfield(run:$pipelinerun;optrec:str):str{
      - the approval (GA5.26), per hop. See approvalcovers.
      - the kill switch, per hop: a provider switched off is not sent to, and the next hop is
        tried under the same rules.
+     - the spending quota, per hop (GA5.33): asked with the hop's own model and its price, so a
+       chain can fall from a hosted model the quota refuses to a local one that costs nothing.
+       What a hop used is counted once it has been sent, answered or not.
      - the disclosure record, per hop that sends: reserved immediately before its transport
        and completed with its outcome, failed or answered. Each hop is its own dispatch, so it
        carries its own correlation id (hoprun): the request id for the first hop, and the
@@ -1120,6 +1124,7 @@ f=hoprefusal(store:i64;cfg:$routerconfig;chain:$fallbackchain;i:i64;run:$pipelin
   let spec:$modelspec=hop.model;
   if(ks.isblocked(store;providerlabel(spec.provider);"browser-chat")){ <"kill_switch" }el{};
   if(hasclient(spec.provider)){}el{ <"no_client" };
+  if(str.len(sg.refusal(store;providerlabel(spec.provider);spec.id;preroutingtokensin(run)))>0){ <"quota" }el{};
   <""
 };
 
@@ -1233,6 +1238,9 @@ f=hoprefused(store:i64;hrun:$pipelinerun;hop:$routingdecision;code:str;startms:i
   if(str.eq(code;"kill_switch")){
     <recordevent(store;hrun;"kill_switch_refused";pname;spec.id;0;0;t.nowms()-startms;decision)
   }el{};
+  if(str.eq(code;"quota")){
+    <recordevent(store;hrun;"quota_exceeded";pname;spec.id;0;0;t.nowms()-startms;decision)
+  }el{};
   <recordevent(store;hrun;"llm_request_refused";pname;spec.id;0;0;t.nowms()-startms;decision)
 };
 
@@ -1245,6 +1253,9 @@ f=chainrefusal(store:i64;code:str;hop:$routingdecision;obase:str;fields:str):str
   let uc="browser-chat";
   if(str.eq(code;"kill_switch")){
     <"403{\"ok\":false,\"error\":\(jx.escape(ks.refusalmessage(store;pname;uc))),\"provider_blocked\":true,\"kill_switch_scope\":\(jx.escape(ks.blockedscope(store;pname;uc)))\(fields)}"
+  }el{};
+  if(str.eq(code;"quota")){
+    <"429{\"ok\":false,\"error\":\(jx.escape(sg.why(store))),\"quota_exceeded\":true\(fields)}"
   }el{};
   if(str.eq(code;"not_installed")){
     let msg=str.concat("the router chose \(spec.id), which is not installed in Ollama. Installed: ";str.join(", ";namesof(installedmodelsat(obase))));
@@ -1273,6 +1284,7 @@ f=respond(r:str):i64{
   let body=mt str.slice(r;3;str.len(r)){$ok:okv okv;$err:errv ""};
   if(str.eq(code;"200")){ <http.res(200;body) }el{};
   if(str.eq(code;"403")){ <http.res(403;body) }el{};
+  if(str.eq(code;"429")){ <http.res(429;body) }el{};
   if(str.eq(code;"502")){ <http.res(502;body) }el{};
   <http.res(503;body)
 };
@@ -1308,12 +1320,15 @@ f=walkchain(store:i64;run:$pipelinerun;chain:$fallbackchain;cfg:$routerconfig;op
       }el{
         attempted=attempted.push(label);
         let anon=replytext(spec.provider;raw);
+        let tin=replytokens(spec.provider;raw;true);
+        let tout=replytokens(spec.provider;raw;false);
+        sg.record(store;providerlabel(spec.provider);spec.id;raw;anon;tin;tout;preroutingtokensin(run));
         if(str.len(anon)>0){
           done=true;
           (* RG1.8: a cloud first choice answered locally is marked, and the provider's
              disruption recorded (core.router.degraded). *)
           dg.noteanswer(store;hops.get(0);hop;hrun.requestid);
-          resp=completedbody(store;hrun;hop;anon;replytokens(spec.provider;raw;true);replytokens(spec.provider;raw;false);"\(fields)\(chainfields(attempted;failed;refused))\(dg.marker(hops.get(0);hop))";startms;decision;str.len(raw);optrec)
+          resp=completedbody(store;hrun;hop;anon;tin;tout;"\(fields)\(chainfields(attempted;failed;refused))\(dg.marker(hops.get(0);hop))";startms;decision;str.len(raw);optrec)
         }el{
           log.warn("pipeline: \(label) did not answer, so the next permitted hop is tried";"api.pipeline";hrun.requestid);
           hopfailed(store;hrun;providerlabel(spec.provider);spec.id;startms;decision;optrec);

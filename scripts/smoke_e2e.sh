@@ -634,6 +634,24 @@ else
     pipe_post "hello there, please write to $EMAIL" ""
     judge "G1.6: with the policy file removed, the request is answered again" 200 '"ok":true'
   fi
+  # GA5.33: a spending quota set with the real CLI refuses the next request to the running
+  # server, sends nothing, and is audited; removed, the request is answered. A quota that fits
+  # counts what the model reported.
+  HOME="$WORK/lk/home" "$CLI_BIN" quota set --period daily --tokens 5 >/dev/null 2>&1
+  qbefore=$(dl "SELECT COUNT() FROM audit_log WHERE event_type='quota_exceeded'")
+  : > "$SEEN"
+  pipe_post "hello there, please write to $EMAIL" ""
+  judge "GA5.33: over the spending quota, the request is refused, saying so" 429 'would exceed the daily spending quota (0 of 5 tokens used)'
+  if grep -q '^/api/generate' "$SEEN"; then echo "  FAIL GA5.33: a request over the quota reached the model" >&2; fail=1
+  else echo "  ok   GA5.33: and nothing reached the model"; fi
+  if [ "$(dl "SELECT COUNT() FROM audit_log WHERE event_type='quota_exceeded'")" -gt "$qbefore" ]; then echo "  ok   GA5.33: the refusal is audited as quota_exceeded"
+  else echo "  FAIL GA5.33: the quota refusal was not audited" >&2; fail=1; fi
+  HOME="$WORK/lk/home" "$CLI_BIN" quota set --period daily --tokens 1000000 >/dev/null 2>&1
+  pipe_post "hello there, please write to $EMAIL" ""
+  judge "GA5.33: within the quota it is answered" 200 '"ok":true'
+  if [ "$(dl "SELECT used_tokens>0 FROM quota_usage WHERE rule_id='global'")" = "1" ]; then echo "  ok   GA5.33: and its usage is counted"
+  else echo "  FAIL GA5.33: the answered request was not counted against the quota" >&2; fail=1; fi
+  HOME="$WORK/lk/home" "$CLI_BIN" quota remove >/dev/null 2>&1
 fi
 
 # F3b.3: the privacy-filter sidecar as a detection layer of the pipeline. http_recorder.py

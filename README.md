@@ -75,7 +75,7 @@ If no detection layer completes a scan, loke refuses the request instead of forw
 - **Database encryption** is **not** currently active. The toolchain links plain SQLite, so the database is
   plaintext on disk; use full-disk encryption. API keys are in the macOS Keychain.
 - **The audit chain is unkeyed.** It detects edits, but someone who can write the file can recompute it.
-- **Spending quotas are not enforced.** The quota module exists and nothing calls it.
+- **Spending is unlimited until you set a quota** (`loke quota set`), checked before each send on estimated input at list prices.
 - **Presets are not compliance.** They do not make a deployment compliant with any regulation.
 - **No Apple Silicon performance claim has been tested on target hardware.**
 

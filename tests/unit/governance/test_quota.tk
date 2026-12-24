@@ -36,8 +36,8 @@ i=q:core.governance.quota;
    derive the remainder.
 
    THERE IS NO `reset`, AND NOTHING ELSE ZEROES A COUNTER. core.governance.quota exports
-   ensuretables, periodkey, defaultrule, parserulerows, findrule,
-   computequotastatusrow, check, recordusage, setrule and listrules. No function clears
+   periodkey, findrule, check, wouldexceed, recordusage, setrule, removerule and listrules
+   among others. No function clears
    quota_usage, and no function decrements it. What the design has instead is PERIOD
    ROLLOVER: usage is keyed (rule_id, period_key), so a daily rule's counter starts again
    when periodkey() begins returning tomorrow's date. That is the behaviour the row's
@@ -92,6 +92,10 @@ f=nrows(sqltext:str):i64{
   }
 };
 
+f=sqlexec(sqltext:str):bool{
+  <mt db.exec(sqltext;@()) { $ok:v true; $err:e false }
+};
+
 f=main():i64{
   let pass=mut.0;
   let fail=mut.0;
@@ -99,10 +103,9 @@ f=main():i64{
   let store=openfreshstore();
 
   (* ── The two tables ─────────────────────────────────────────────────────────
-     Asserted to EXIST, not merely that ensuretables returned true: GA5.12 and M1.7 are
+     Asserted to EXIST after the migrations have run: GA5.12 and M1.7 are
      both cases of a module querying a table no migration creates, where the failed read
      was mapped to an empty result and reported as zero. *)
-  if(t.assert(q.ensuretables(store);"ensuretables reports success")){pass=pass+1}el{fail=fail+1};
   if(t.assert(sdb.tableexists("quota_rules");"quota_rules really exists")){pass=pass+1}el{fail=fail+1};
   if(t.assert(sdb.tableexists("quota_usage");"quota_usage really exists")){pass=pass+1}el{fail=fail+1};
   if(t.assert(nrows("SELECT id FROM quota_usage")==0;"and no usage has been recorded yet")){pass=pass+1}el{fail=fail+1};
@@ -285,5 +288,29 @@ f=main():i64{
   if(t.assert(newday.usedtokens==40;"and the new period counts from zero: 40 used, not 140")){pass=pass+1}el{fail=fail+1};
   if(t.assert(nrows("SELECT id FROM quota_usage WHERE rule_id='rule-team-d'")==2;"in a second row, one per period")){pass=pass+1}el{fail=fail+1};
 
+  (* ── GA5.33: a store that cannot be read is not "no rule" and not "no usage" ───
+     A renamed column makes each query fail while the table is still there. A table that is
+     not there at all is a store nothing was ever set in, and stays unlimited. *)
+  if(t.assert(sqlexec("ALTER TABLE quota_rules RENAME COLUMN scope TO scope_away");"the rules query is made to fail")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(q.wouldexceed(store;"team-b";1;0.0 as f32);"GA5.33: WITH THE RULES UNREADABLE wouldexceed REFUSES")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(q.wouldexceed(store;"no-such-scope";1;0.0 as f32);"for any scope, since it cannot be known to have no rule")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(q.check(store;"team-b";0;0.0 as f32).exceeded;"and check reports it exceeded, not 100% remaining")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!q.recordusage(store;"team-b";7;0.0 as f32);"usage is not recorded against a rule that could not be read")){pass=pass+1}el{fail=fail+1};
+  sqlexec("ALTER TABLE quota_rules RENAME COLUMN scope_away TO scope");
+  if(t.assert(sqlexec("ALTER TABLE quota_usage RENAME COLUMN period_key TO period_away");"the usage query is made to fail")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(q.wouldexceed(store;"team-b";1;0.0 as f32);"GA5.33: WITH THE USAGE UNREADABLE wouldexceed REFUSES")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(q.check(store;"team-b";0;0.0 as f32).exceeded;"and check reports it exceeded")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!q.wouldexceed(store;"no-such-scope";1;0.0 as f32);"while a scope with no rule, whose rules were read, is still unlimited")){pass=pass+1}el{fail=fail+1};
+  sqlexec("ALTER TABLE quota_usage RENAME COLUMN period_away TO period_key");
+  if(t.assert(!q.wouldexceed(store;"team-b";1;0.0 as f32);"CONTROL: readable again, the same request is allowed")){pass=pass+1}el{fail=fail+1};
+
+  (* ── GA5.33: the neighbouring cases ─────────────────────────────────────────── *)
+  if(t.assert(q.wouldexceed(0;"no-such-scope";1;0.0 as f32);"with no store at all nothing is allowed: it cannot be read")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!q.wouldexceed(store;"team-c";50;0.0 as f32) && q.wouldexceed(store;"team-c";50;0.01 as f32);"past a cost limit, a request that costs nothing is allowed and one that costs a cent is not")){pass=pass+1}el{fail=fail+1};
+  q.setrule(store;$quotarule{id:"rule-team-e";scope:"team-e";limittokens:0;limitcostusd:12345.67 as f32;period:"weekly"});
+  if(t.assert(sdb.scalari64("SELECT CAST(ROUND(limit_cost_usd*100) AS INTEGER) AS n FROM quota_rules WHERE id='rule-team-e'";@();"n";0)==1234567;"a limit over six digits is stored to the cent")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(q.removerule(store;"rule-team-e") && str.eq(q.findrule(store;"team-e").id;"");"a rule can be removed, and its scope is then unlimited")){pass=pass+1}el{fail=fail+1};
+  sqlexec("DROP TABLE quota_rules");
+  if(t.assert(!q.wouldexceed(store;"team-b";999999;0.0 as f32);"a store with no quota table has no rule, and is unlimited (GA5.23)")){pass=pass+1}el{fail=fail+1};
   <fail
 };

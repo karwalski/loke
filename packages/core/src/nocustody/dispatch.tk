@@ -14,6 +14,7 @@ i=ks:core.governance.killswitch;
 i=ollama:core.models.ollama;
 i=xport:core.providers.transport;
 i=gd:core.privacy.guardian;
+i=sg:core.governance.spendgate;
 
 (* NC1.12. The no-custody dispatch: a model call that carries a schema profile and a question,
    and that is recorded `no-custody` only when the payload has been checked and found to hold no
@@ -376,6 +377,7 @@ f=statusof(reply:str):i64{
   if(str.eq(code;"cloud_route_refused") || str.eq(code;"provider_blocked")){ <403 };
   if(str.eq(code;"sentinel_fail") || str.eq(code;"custody_unknown")){ <422 };
   if(str.eq(code;"model_failed")){ <502 };
+  if(str.eq(code;"quota_exceeded")){ <429 };
   <503
 };
 
@@ -446,13 +448,14 @@ f=sendchecked(store:i64;base:str;cid:str;requestid:str;sid:str;model:str;version
      array, so postheaders refused it and nothing was sent. *)
   let raw=xport.post("\(base)/api/generate";body;@());
   let text=responseof(raw);
+  let tin=tokens(raw;"prompt_eval_count");
+  let tout=tokens(raw;"eval_count");
+  sg.record(store;"ollama";model;raw;text;tin;tout;t.esttokens(body) as i64);
   if(str.len(raw)==0 || str.len(text)==0){
     dl.completeaudited(cid;false;str.len(raw) as i64;0;0;t.nowms()-start;store;auditev("llm_request_failed";model;cid;t.nowms()-start;0;0));
     log.warn("no-custody: the local model returned no text";"nocustody.dispatch";requestid);
     <refusal("model_failed";check;"the local model returned no text")
   }el{};
-  let tin=tokens(raw;"prompt_eval_count");
-  let tout=tokens(raw;"eval_count");
   let dur=t.nowms()-start;
   dl.completeaudited(cid;true;str.len(raw) as i64;tin;tout;dur;store;auditev("llm_request";model;cid;dur;tin;tout));
   <answered(model;bytes;sid;text)
@@ -481,5 +484,14 @@ f=attempt(req:str;question:str;system:str;store:i64;base:str;cid:str;requestid:s
   if(str.len(model)==0){
     <refusal("no_local_model";"";"no local model is installed in Ollama, so there is nothing to dispatch to")
   }el{};
-  <sendchecked(store;base;cid;requestid;sid;model;digestof(models;model);ollamabody(model;sentsystem(system);question);rowsat(o;"rows");strat(o;"profile";"");question;strarrayat(o;"headers");strat(o;"dataset_name";""))
+  let body=ollamabody(model;sentsystem(system);question);
+  (* GA5.33. The spending quota: a local model costs nothing, but its tokens count. *)
+  let overquota=sg.refusal(store;"ollama";model;t.esttokens(body) as i64);
+  if(str.len(overquota)>0){
+    if(audit.insertevent(store;auditev("quota_exceeded";model;cid;0;0;0))){}el{
+      log.warn("no-custody: the audit row for a quota refusal was not written";"nocustody.dispatch";requestid)
+    };
+    <refusal("quota_exceeded";"";overquota)
+  }el{};
+  <sendchecked(store;base;cid;requestid;sid;model;digestof(models;model);body;rowsat(o;"rows");strat(o;"profile";"");question;strarrayat(o;"headers");strat(o;"dataset_name";""))
 }
