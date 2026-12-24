@@ -1,14 +1,16 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.models.ollama;
 
 
 
-i=t:shared.types;
 i=http:std.http;
 i=json:std.json;
 i=str:std.str;
+i=t:shared.types;
+i=reach:shared.reachability;
+i=jx:shared.jsonobj;
 
 t=$ollamamodel{
   name:str;
@@ -45,131 +47,249 @@ t=$ollamaclient{
 };
 
 f=new(baseurl:str):$ollamaclient{
-  let client=$ollamaclient{baseurl:baseurl};
-  <client
+  <$ollamaclient{baseurl:baseurl}
 };
 
-f=healthcheck(client:$ollamaclient):i64{
-  let url=str.concat(client.baseurl;"/api/tags");
-  let result=http.get(url);
-  let checkerr=mt result {
-    $ok:v "";
-    $httperr:e json.enc(e)
+(* Every call here that uses http.get checks reachability FIRST. Against a closed port
+   http.get returns $ok carrying a NIL response (T-15). So this healthcheck answered 1,
+   "running", whenever Ollama was down, and listmodels and listrunning parsed the nil body
+   and crashed the process. That crash is what killed the /installer page's worker on
+   every request once the page returned its value. shared.reachability binds the port to
+   find out, which is honest for a local sidecar. *)
+f=healthcheck(client:$ollamaclient):$ollamastatus{
+  (* Declared `:i64` and returning 1 or 0 until 2026-09-24, while all five callers bound
+     the result as `$ollamastatus` and matched on it. Now it returns the sum they read. *)
+  if(!reach.localserviceup(client.baseurl)){ <$ollamastatus{$unreachable:0} }el{};
+  (* F10.39: toke 3.1.0 retired the one-argument `http.get(url)`. `http.clientget` is the
+     client GET; its $ok is any answer, whatever the status, as before, and its $err a
+     transport failure. *)
+  let answered=mt http.clientget(http.client(client.baseurl);"/api/tags") {
+    $ok:v true;
+    $err:e false
   };
-  if(str.eq(checkerr;"")){
-    <1
-  }el{
-    if(str.contains(checkerr;"connect")){
-      <0
-    }el{
-      <0
-    }
-  }
+  if(answered){ <$ollamastatus{$running:0} }el{};
+  <$ollamastatus{$stopped:0}
 };
 
 f=listmodels(client:$ollamaclient):@$ollamamodel!$lokeerr{
-  let url=str.concat(client.baseurl;"/api/tags");
-  let result=http.get(url);
-  let body=mt result {
-    $ok:body body;
-    $httperr:e $err($networkerr("ollama listmodels: failed to reach /api/tags"))
+  (* Empty, not $err: every caller matches this result, and T-18 reads a returned $err
+     as $ok, so an error here would crash the caller. "No models" is also what a user
+     with Ollama stopped can act on; healthcheck reports why. *)
+  if(!reach.localserviceup(client.baseurl)){ <$ok(@()) }el{};
+  (* VM1.6. Measured against a stand-in Ollama listing one model: this returned NO models,
+     so F5.12's installed-model check in page.api.pipeline never saw one either. The GET
+     is right as written: a ONE-argument http.get is toke's client GET (tk_http_get_w,
+     answering the body), while the TWO-argument form registers a server route (toke
+     src/llvm.c, "Disambiguate http.get/post by argument count"). What failed was
+     `json.getarr`, one of std.json's untyped helpers. The array is now read with the typed
+     json.arr, through shared.jsonobj.
+
+     F10.39: toke 3.1.0 retired that one-argument form. shared.reachability.localget is the
+     same GET through http.clientget, answering the body whatever the status, or "". *)
+  let body=reach.localget(client.baseurl;"/api/tags");
+  if(str.len(body)==0){ <$ok(@()) }el{};
+  let obj=mt json.dec(body) {
+    $ok:o o;
+    $jsonerr:e jx.emptyobj()
   };
-  let parsed=json.dec(body);
-  let obj=mt parsed {
-    $ok:obj obj;
-    $jsonerr:e $err($modelerr("ollama listmodels: failed to parse JSON response"))
+  let items=mt json.arr(obj;"models") {
+    $ok:a a;
+    $jsonerr:e @()
   };
-  let rawarr=json.getarr(obj;"models");
-  let models=@();
-  lp(let i=0;i<str.arraylen(rawarr);i=i+1){ let item=str.arrayget(rawarr;i);
-    let name=json.str(item;"name");
-    let size=json.i64(item;"size");
-    let digest=json.str(item;"digest");
-    let m=$ollamamodel{name:name;size:size;digest:digest};
-    let models=models.append(m)
+  (* `let models=models.append(m)` declared a new binding each pass, so this always
+     returned an empty list and loke never saw a single installed model. *)
+  let models=mut.@();
+  lp(let i=0;i<items.len;i=i+1){
+    models=models.push($ollamamodel{
+      name:jx.elemstr(obj;"models";i;"name";"");
+      size:elemsize(obj;i);
+      digest:jx.elemstr(obj;"models";i;"digest";"")
+    })
   };
   <$ok(models)
 };
+
+f=elemsize(obj:$jsonval;i:i64):u64{
+  <mt json.i64(jx.elem(obj;"models";i);"size") {
+    $ok:v v as u64;
+    $jsonerr:e 0 as u64
+  }
+};
+
 
 f=listrunning(client:$ollamaclient):@$ollamamodel!$lokeerr{
-  let url=str.concat(client.baseurl;"/api/ps");
-  let result=http.get(url);
-  let body=mt result {
-    $ok:body body;
-    $httperr:e $err($networkerr("ollama listrunning: failed to reach /api/ps"))
+  (* Empty, not $err: every caller matches this result, and T-18 reads a returned $err
+     as $ok, so an error here would crash the caller. "No models" is also what a user
+     with Ollama stopped can act on; healthcheck reports why. *)
+  if(!reach.localserviceup(client.baseurl)){ <$ok(@()) }el{};
+  (* VM1.6d. Read as listmodels is: the body through the one-argument http.get, the array
+     with the typed json.arr through shared.jsonobj. This used `json.getarr`, one of
+     std.json's untyped helpers, and each match bound an $err(...) into a value and carried
+     on, so a failure was parsed as a response. /api/ps carries no digest. *)
+  let body=reach.localget(client.baseurl;"/api/ps");
+  if(str.len(body)==0){ <$ok(@()) }el{};
+  let obj=mt json.dec(body) {
+    $ok:o o;
+    $jsonerr:e jx.emptyobj()
   };
-  let parsed=json.dec(body);
-  let obj=mt parsed {
-    $ok:obj obj;
-    $jsonerr:e $err($modelerr("ollama listrunning: failed to parse JSON response"))
+  let items=mt json.arr(obj;"models") {
+    $ok:a a;
+    $jsonerr:e @()
   };
-  let rawarr=json.getarr(obj;"models");
-  let models=@();
-  lp(let i=0;i<str.arraylen(rawarr);i=i+1){ let item=str.arrayget(rawarr;i);
-    let name=json.str(item;"name");
-    let size=json.i64(item;"size");
-    let m=$ollamamodel{name:name;size:size;digest:""};
-    let models=models.append(m)
+  let models=mut.@();
+  lp(let i=0;i<items.len;i=i+1){
+    models=models.push($ollamamodel{
+      name:jx.elemstr(obj;"models";i;"name";"");
+      size:elemsize(obj;i);
+      digest:""
+    })
   };
   <$ok(models)
 };
 
-f=generate(client:$ollamaclient;opts:$generateopts):str!$lokeerr{
-  let url=str.concat(client.baseurl;"/api/generate");
-  let bodyobj=json.enc(json.obj("model";opts.model;"prompt";opts.prompt;"system";opts.system;"numgpu";str.fromint(opts.numgpu);"stream";"false"));
-  let result=http.post(url;bodyobj;"application/json");
-  let body=mt result {
-    $ok:body body;
-    $httperr:e $err($networkerr("ollama generate: failed to reach /api/generate"))
-  };
-  let parsed=json.dec(body);
-  let obj=mt parsed {
-    $ok:obj obj;
-    $jsonerr:e $err($modelerr("ollama generate: failed to parse JSON response"))
-  };
-  let response=json.str(obj;"response");
-  <$ok(response)
+(* VM1.6d. The body for /api/generate. Ollama reads the GPU layer count from
+   options.num_gpu; a top-level `numgpu` is not a field it has, so it was ignored. It is sent
+   only when set, because 0 means "no GPU" to Ollama, not "default".
+
+   MK6.13. Every string in this body and the chat body below goes through jx.escape, not
+   json.enc: json.enc escapes a quote and leaves a newline or a tab raw, and Ollama's decoder
+   refuses a raw control character inside a string. Measured against Ollama 0.22.0 on its own
+   port: a body whose prompt held a raw newline was answered 400, "invalid character '\n' in
+   string literal", so every multi-line prompt to a local model failed. *)
+f=generatebody(opts:$generateopts):str{
+  let head="{\"model\":\(jx.escape(opts.model)),\"prompt\":\(jx.escape(opts.prompt)),\"system\":\(jx.escape(opts.system)),\"stream\":false";
+  if(opts.numgpu>0 as i32){
+    let n:str=str.fromint(opts.numgpu as i64);
+    <"\(head),\"options\":{\"num_gpu\":\(n)}}"
+  }el{};
+  <"\(head)}"
 };
 
+(* VM1.6d. The plain form, "" for every failure, as sendchatplain is. Measured 2026-09-27
+   against scripts/lib/http_recorder.py: generate posted with
+   `http.postheaders(http.client(url);…)`, which sends nothing (T-48), and then read the
+   $err it had bound in place of a body as JSON; the test process died with SIGSEGV. The
+   response field is read with shared.jsonobj, which keeps the escapes json.str drops
+   (T-47). *)
+f=generateplain(client:$ollamaclient;opts:$generateopts):str{
+  let body=reach.localpost(client.baseurl;"/api/generate";generatebody(opts));
+  if(str.len(body)==0){ <"" }el{};
+  let obj=mt json.dec(body) {
+    $ok:o o;
+    $jsonerr:e jx.emptyobj()
+  };
+  <jx.strvalue(obj;"response";"")
+};
+
+(* Kept for callers that match the result; T-18 means a match on it takes its first arm
+   whatever the value is, so new callers use generateplain. *)
+f=generate(client:$ollamaclient;opts:$generateopts):str!$lokeerr{
+  let response=generateplain(client;opts);
+  if(str.len(response)==0){
+    <$err($networkerr("ollama generate: no response from /api/generate"))
+  }el{
+    <$ok(response)
+  }
+};
+
+(* LS1.1j — sendchatplain is the form core.providers.ollamaprovider can act on.
+
+   Two defects were stacked here. The obvious one is T-18: sendchat returns str!$lokeerr,
+   toke takes the FIRST arm of a match on a result whose error side is a user-declared sum
+   whatever the value is, and ollama_provider.complete matched it with the $lokeerr arm
+   FIRST — so every ollama and every local dispatch reported "chat call failed" even when
+   the model had answered. That is the whole local path, which is the path loke exists to
+   prefer.
+
+   The quieter one was in this body. Each of the three inner matches on a STDLIB result —
+   those do discriminate correctly — used the match as an EXPRESSION assigned to a binding
+   and put an $err(...) in the failure arm, rather than returning early. So on an HTTP
+   failure `body` was bound to a $lokeerr handle and the very next line called
+   json.dec(body) on it. The failure path parsed the error value as a response.
+
+   The plain form returns the content, and "" for every failure. An ollama answer with no
+   content is not a usable success either, so collapsing the two is safe in the direction
+   that matters: a caller is told "nothing came back" rather than handed an empty answer
+   as though the model had produced it. Each failure is logged before it is collapsed, so
+   the distinction survives where an operator can see it.
+
+   VM1.6. Measured against a stand-in Ollama that logs every request: this body sent
+   NOTHING, so every ollama and local dispatch through core.providers.dispatcher failed,
+   and `loke benchmark` scored five failures. Three more defects, each fixed here:
+   * `http.postheaders(http.client(url);…)` is measured to send nothing over http (T-48).
+     shared.reachability.localpost uses http.posturl, which arrives.
+   * `json.enc(opts.messages)` handed an ARRAY OF STRUCTS to an encoder that takes a str.
+     The messages are now encoded one by one.
+   * `json.str(obj;"message")` reads an object with a str accessor, which std.json refuses
+     (T-32), so even a delivered answer came back "". The nested content is read with
+     shared.jsonobj, which also decodes escapes that json.str drops (T-47).
+   Ollama's /api/chat has no top-level `system` field, so a system prompt (the guardian's
+   included) was silently ignored. It is sent as the first message. *)
+f=chatmessagesjson(system:str;msgs:@$chatmessage):str{
+  let parts=mut.@();
+  if(str.len(system)>0){ parts=parts.push("{\"role\":\"system\",\"content\":\(jx.escape(system))}") }el{};
+  lp(let i=0;i<msgs.len;i=i+1){
+    let m:$chatmessage=msgs.get(i);
+    parts=parts.push("{\"role\":\(jx.escape(m.role)),\"content\":\(jx.escape(m.content))}")
+  };
+  <"[\(str.join(",";parts))]"
+};
+
+(* F5.3. The body and the reading of the answer are separate functions so that a caller which
+   must record the exact octets it sends (core.router.fallback, through
+   core.providers.dispatcher.requestbody) builds the body with the same function this one
+   sends, and reads the answer with the same function. *)
+f=chatbody(opts:$chatopts):str{
+  <"{\"model\":\(jx.escape(opts.model)),\"messages\":\(chatmessagesjson(opts.system;opts.messages)),\"stream\":false}"
+};
+
+f=chatcontent(raw:str):str{
+  if(str.len(raw)==0){ <"" }el{};
+  let obj=mt json.dec(raw) {
+    $ok:o o;
+    $jsonerr:e jx.emptyobj()
+  };
+  <jx.strvalue(jx.nested(obj;"message");"content";"")
+};
+
+f=sendchatplain(client:$ollamaclient;opts:$chatopts):str{
+  <chatcontent(reach.localpost(client.baseurl;"/api/chat";chatbody(opts)))
+};
+
+(* Kept for callers that already match this result, delegating, the same migration shape
+   as core.storage.audit.logevent. New callers use sendchatplain. *)
 f=sendchat(client:$ollamaclient;opts:$chatopts):str!$lokeerr{
-  let url=str.concat(client.baseurl;"/api/chat");
-  let bodyobj=json.enc(json.obj("model";opts.model;"messages";json.enc(opts.messages);"system";opts.system;"numgpu";str.fromint(opts.numgpu);"stream";"false"));
-  let result=http.post(url;bodyobj;"application/json");
-  let body=mt result {
-    $ok:body body;
-    $httperr:e $err($networkerr("ollama chat: failed to reach /api/chat"))
-  };
-  let parsed=json.dec(body);
-  let obj=mt parsed {
-    $ok:obj obj;
-    $jsonerr:e $err($modelerr("ollama chat: failed to parse JSON response"))
-  };
-  let msg=json.str(obj;"message");
-  let msgparsed=json.dec(msg);
-  let msgobj=mt msgparsed {
-    $ok:msgobj msgobj;
-    $jsonerr:e $err($modelerr("ollama chat: failed to parse message field"))
-  };
-  let content=json.str(msgobj;"content");
-  <$ok(content)
+  let content=sendchatplain(client;opts);
+  if(str.len(content)==0){
+    <$err($networkerr("ollama chat: no content returned from /api/chat"))
+  }el{
+    <$ok(content)
+  }
+};
+
+(* VM1.6d. pullmodel and deletemodel posted with `http.postheaders(http.client(url);…)`,
+   which sends nothing (T-48): measured 2026-09-27, neither request reached a recorder.
+
+   pullmodel asks for one final answer (`stream:false`) rather than Ollama's default stream
+   of progress lines, and succeeds only when that answer says "success": Ollama answers a
+   failed pull with an error object, and an answer is not a pull. The plain bool is what a
+   caller can act on (T-18). *)
+f=pullmodelplain(client:$ollamaclient;name:str):bool{
+  <str.contains(reach.localpost(client.baseurl;"/api/pull";"{\"name\":\(jx.escape(name)),\"stream\":false}");"\"success\"")
 };
 
 f=pullmodel(client:$ollamaclient;name:str):i64!$lokeerr{
-  let url=str.concat(client.baseurl;"/api/pull");
-  let bodyobj=json.enc(json.obj("name";name));
-  let result=http.post(url;bodyobj;"application/json");
-  mt result {
-    $ok:body $ok(1);
-    $httperr:e $err($networkerr("ollama pullmodel: failed to reach /api/pull"))
-  }
+  if(pullmodelplain(client;name)){ <$ok(1) }el{};
+  <$err($networkerr("ollama pullmodel: /api/pull did not report success"))
+};
+
+(* Ollama's /api/delete takes the DELETE method and refuses a POST, and std.http has no
+   client DELETE at this toolchain, so this goes through shared.reachability.localdelete. *)
+f=deletemodelplain(client:$ollamaclient;name:str):bool{
+  <reach.localdelete(client.baseurl;"/api/delete";"{\"name\":\(jx.escape(name))}")
 };
 
 f=deletemodel(client:$ollamaclient;name:str):i64!$lokeerr{
-  let url=str.concat(client.baseurl;"/api/delete");
-  let bodyobj=json.enc(json.obj("name";name));
-  let result=http.post(url;bodyobj;"application/json");
-  mt result {
-    $ok:body $ok(1);
-    $httperr:e $err($networkerr("ollama deletemodel: failed to reach /api/delete"))
-  }
+  if(deletemodelplain(client;name)){ <$ok(1) }el{};
+  <$err($networkerr("ollama deletemodel: /api/delete did not succeed"))
 };

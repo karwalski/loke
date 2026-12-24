@@ -1,0 +1,220 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=moke.finance.types;
+i=str:std.str;
+
+(* MK21 - the shared contract for the statement import (MK21.3 CSV, MK21.3a XLSX), extraction
+   (MK21.4 text PDF, MK21.4a OCR), confidence (MK21.5) and structuring (MK21.6) stories. Plain
+   data only. MK21.2 (at-rest protection) is undecided, so nothing here is persisted: a value of
+   these types lives for the session and is never written to disk, the database or a log.
+
+   Conventions every producer and consumer keeps:
+   - money is integer cents (i64), never f64; a debit is negative;
+   - a field's path is one of "csv", "xlsx", "pdftext", "ocr", or "" when the field is absent;
+   - confidence is 0.0 to 1.0, and 1.0 only for exact extraction (csv, xlsx, pdftext);
+   - lines, rows, pages and columns in a $sourceloc are 1-based, 0 meaning not applicable;
+   - column indexes in a $columnmapping are 0-based into $rawrow.cells, -1 meaning absent. *)
+
+(* Where a row or field was found, so MK21.5 can point the user at it. filekind is "csv",
+   "xlsx", "pdf" or "image". sheet is the XLSX sheet name, "" otherwise. line is the physical
+   CSV line, the XLSX row number, or the text line on a PDF or image page. The box is in page
+   units (PDF points or image pixels) for pdftext and ocr, all 0.0 when there is no geometry. *)
+t=$sourceloc{
+  file:str;
+  filekind:str;
+  sheet:str;
+  page:i64;
+  line:i64;
+  column:i64;
+  x:f64;
+  y:f64;
+  w:f64;
+  h:f64
+};
+
+(* One field exactly as found, before any interpretation: "1,234.50", "3/6/26", "EFTPOS 1234". *)
+t=$rawfield{
+  text:str;
+  path:str;
+  confidence:f64;
+  loc:$sourceloc
+};
+
+(* One extracted statement row. cells is every cell in source order (CSV and XLSX fill it; the
+   PDF and OCR paths may leave it empty). The named fields are the mapped view: a CSV or XLSX
+   importer fills them by applying a confirmed $columnmapping to cells, the PDF and OCR paths
+   fill them directly. A field that does not apply is absentfield(). *)
+t=$rawrow{
+  loc:$sourceloc;
+  cells:@$rawfield;
+  date:$rawfield;
+  description:$rawfield;
+  amount:$rawfield;
+  debit:$rawfield;
+  credit:$rawfield;
+  balance:$rawfield;
+  currency:$rawfield
+};
+
+(* MK21.3's proposal, which the user corrects before anything is accepted: confirmed stays false
+   until they do. amountstyle is "signed" (amount is set) or "split" (debit and credit are set).
+   dateformat is the proposed pattern, e.g. "DD/MM/YYYY" or "D/M/YY", "" when undecided.
+   headerline is the 1-based line of the header row, 0 for a file without one. *)
+t=$columnmapping{
+  date:i64;
+  description:i64;
+  amount:i64;
+  debit:i64;
+  credit:i64;
+  balance:i64;
+  currency:i64;
+  amountstyle:str;
+  dateformat:str;
+  headerline:i64;
+  confirmed:bool
+};
+
+(* MK21.6's structured transaction. date is ISO YYYY-MM-DD; amountcents is signed; merchant is
+   the cleaned name, description the original text. balancecents is meaningful only when
+   hasbalance. rowindex is the index of the source row in its $importresult.rows, source that
+   row's location. confidence and path are those of the weakest field that produced it, for
+   MK21.5. mergenote is "" unless deduplication touched this transaction; mergedfrom lists the
+   rows folded into it, so the merge can be shown and undone. *)
+t=$transaction{
+  date:str;
+  amountcents:i64;
+  merchant:str;
+  description:str;
+  balancecents:i64;
+  hasbalance:bool;
+  currency:str;
+  rowindex:i64;
+  source:$sourceloc;
+  path:str;
+  confidence:f64;
+  mergenote:str;
+  mergedfrom:@$sourceloc
+};
+
+(* A row the importer could not read. reason says why in words that carry no statement value
+   (e.g. "4 fields, header has 5"); fieldcount and expected are 0 where they do not apply. *)
+t=$rejectedrow{
+  loc:$sourceloc;
+  reason:str;
+  fieldcount:i64;
+  expected:i64
+};
+
+(* An opening or closing balance as the statement itself states it, for MK21.5's reconciliation.
+   found is false when the statement does not state one; raw keeps the text and its confidence,
+   because a misread stated balance is as likely as a misread row. *)
+t=$statedbalance{
+  found:bool;
+  cents:i64;
+  raw:$rawfield
+};
+
+(* One file's import. ok is false when the file as a whole could not be read, with error saying
+   why (no statement values in it); rows and rejected are then empty. *)
+t=$importresult{
+  file:str;
+  filekind:str;
+  ok:bool;
+  error:str;
+  mapping:$columnmapping;
+  rows:@$rawrow;
+  rejected:@$rejectedrow;
+  opening:$statedbalance;
+  closing:$statedbalance
+};
+
+f=noloc():$sourceloc{
+  <$sourceloc{file:"";filekind:"";sheet:"";page:0;line:0;column:0;x:0.0;y:0.0;w:0.0;h:0.0}
+};
+
+f=lineloc(file:str;filekind:str;line:i64;column:i64):$sourceloc{
+  <$sourceloc{file:file;filekind:filekind;sheet:"";page:0;line:line;column:column;x:0.0;y:0.0;w:0.0;h:0.0}
+};
+
+f=absentfield():$rawfield{
+  <$rawfield{text:"";path:"";confidence:0.0;loc:noloc()}
+};
+
+(* A field read exactly (csv, xlsx, pdftext), so its confidence is 1.0. *)
+f=exactfield(text:str;path:str;loc:$sourceloc):$rawfield{
+  <$rawfield{text:text;path:path;confidence:1.0;loc:loc}
+};
+
+f=isexactpath(path:str):bool{
+  <str.eq(path;"csv") || str.eq(path;"xlsx") || str.eq(path;"pdftext")
+};
+
+(* Nothing mapped and nothing confirmed: the state before MK21.3 proposes a mapping. *)
+f=emptymapping():$columnmapping{
+  <$columnmapping{date:-1;description:-1;amount:-1;debit:-1;credit:-1;balance:-1;currency:-1;amountstyle:"";dateformat:"";headerline:0;confirmed:false}
+};
+
+f=nobalance():$statedbalance{
+  <$statedbalance{found:false;cents:0;raw:absentfield()}
+};
+
+(* Which import each transaction came from, numbered from 0 in the order the imports first
+   appear, index-aligned with txs. A file name does not identify an import: a bank names every
+   download the same. rowindex does, because it only rises within one import, so a row whose
+   file and sheet are those of an earlier row but whose rowindex does not follow on from it
+   starts another import. txs must keep each import's own row order. The one case this cannot
+   see is a second import of a name whose first rows were all rejected, past the last rowindex
+   of the import before it; a caller that knows its imports should number them itself. *)
+f=importsof(txs:@$transaction):@i64{
+  let ids=mut.@();
+  let next=mut.0;
+  lp(let j=0;j<txs.len;j=j+1){
+    let tx:$transaction=txs.get(j);
+    let loc:$sourceloc=tx.source;
+    let id=mut.0-1;
+    let looking=mut.true;
+    lp(let i=j-1;i>=0 && looking;i=i-1){
+      let p:$transaction=txs.get(i);
+      let pl:$sourceloc=p.source;
+      if(str.eq(pl.file;loc.file) && str.eq(pl.sheet;loc.sheet)){
+        looking=false;
+        if(p.rowindex<tx.rowindex){id=ids.get(i)}el{}
+      }el{}
+    };
+    if(id<0){id=next;next=next+1}el{};
+    ids=ids.push(id)
+  };
+  <ids
+};
+
+(* How many neighbouring rows state balances that do not follow from one another, reading txs
+   from the last row up when newestfirst. *)
+f=chainbreaks(txs:@$transaction;newestfirst:bool):i64{
+  let n=mut.0;
+  lp(let i=1;i<txs.len;i=i+1){
+    let prev:$transaction=if(newestfirst){txs.get(i)}el{txs.get(i-1)};
+    let cur:$transaction=if(newestfirst){txs.get(i-1)}el{txs.get(i)};
+    if(prev.hasbalance && cur.hasbalance && prev.balancecents+cur.amountcents!=cur.balancecents){n=n+1}el{}
+  };
+  <n
+};
+
+(* The order one statement's dates run in: "oldest" or "newest" first, "" when they are all the
+   same or run both ways. *)
+f=dateorder(txs:@$transaction):str{
+  let up=mut.false;
+  let down=mut.false;
+  let last=mut.0-1;
+  lp(let i=0;i<txs.len;i=i+1){
+    let d=mt str.toint(str.replace(txs.get(i).date;"-";"")){$ok:v v;$err:e 0-1};
+    if(d>=0){
+      if(last>=0 && d>last){up=true}el{};
+      if(last>=0 && d<last){down=true}el{};
+      last=d
+    }el{}
+  };
+  if(up && !down){<"oldest"}el{};
+  if(down && !up){<"newest"}el{};
+  <""
+};

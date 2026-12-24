@@ -1,0 +1,86 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=test.providers.cost;
+
+i=t:std.test;
+i=sh:shared.types;
+i=str:std.str;
+i=cost:core.providers.cost;
+i=ant:core.providers.anthropic;
+i=oai:core.providers.openai;
+i=rtr:core.router.router;
+i=sel:core.router.selector;
+i=strat:core.router.strategy;
+i=reg:core.models.registry;
+
+(* LS1.1y — one cost table. core.providers.cost holds the rates; the providers' calccostnano
+   is that table's row for the provider, and the router's $modelspec costs, the selector's
+   estimate and the strategy's ranking are all read from it. Before this there were four
+   tables and they disagreed: the router and the selector priced gpt-4o at $5 / $15 per
+   million tokens while core.providers.openai charged $2.50 / $10, and the router priced any
+   model it did not name at 0.0.
+
+   Every consumer is asserted against calccostnano, the exact integer form, so a second
+   table appearing anywhere shows up here as a disagreement. The figures are list prices
+   written in the table, not measured spend, and none of them is published by this test. *)
+
+f=anthropicp():$provider{ <$provider{$anthropic:0} };
+f=openaip():$provider{ <$provider{$openai:0} };
+
+f=cap(id:str;p:$provider;local:bool):$modelcapability{
+  <$modelcapability{modelid:id;provider:p;task:$tasktype{$chat:0};qualityscore:0.9;speedtoks:50.0;contextwindow:128000;supportstools:false;local:local}
+};
+
+f=selected(id:str;provider:str):$selectionresult{
+  <$selectionresult{modelid:id;provider:provider;reason:"";islocal:false;estimatedcost:0.0;tier:$modeltier{$interactive:0}}
+};
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+
+  (* ── The table, per provider ───────────────────────────────────────────────── *)
+  if(t.assert(cost.calccostnano(anthropicp();"claude-sonnet-5";150 as u32;42 as u32)==720000;"Sonnet 5 at $2 / $10: 150 in and 42 out is 720000 nanodollars")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(ant.calccostnano("claude-sonnet-5";150 as u32;42 as u32)==cost.calccostnano(anthropicp();"claude-sonnet-5";150 as u32;42 as u32);"the Anthropic provider's calccostnano IS the table's Anthropic row")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(oai.calccostnano("gpt-4o";1000 as u32;1000 as u32)==12500000;"gpt-4o at $2.50 / $10: 1k in and 1k out is 12500000 nanodollars")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(oai.calccostnano("gpt-4o";1000 as u32;1000 as u32)==cost.calccostnano(openaip();"gpt-4o";1000 as u32;1000 as u32);"and the OpenAI provider's is the table's OpenAI row")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(cost.calccostnano($provider{$ollama:0};"qwen2.5:7b";100000 as u32;100000 as u32)==0;"a local (Ollama) model costs nothing")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(cost.calccostnano($provider{$google:0};"gemini-anything";1000 as u32;1000 as u32)==ant.calccostnano("claude-unknown";1000 as u32;1000 as u32);"a hosted provider with no rate of its own is priced at the unknown-model rate, never free")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(ant.calccostnano("claude-unknown";1000 as u32;1000 as u32)>0;"and that rate is not zero")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(cost.calccostnanolabel("anthropic";"claude-sonnet-5";150 as u32;42 as u32)==720000;"the audit row's label form prices the same row")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(cost.calccostnanolabel("none";"none";150 as u32;42 as u32)==0 && cost.calccostnanolabel("cache";"";150 as u32;42 as u32)==0;"and a row that sent nothing costs nothing")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(cost.calccost(anthropicp();"claude-sonnet-5";150 as u32;42 as u32)==(720000 as f64)/1000000000.0;"calccost is calccostnano in USD")){pass=pass+1}el{fail=fail+1};
+
+  (* ── The router's $modelspec costs ──────────────────────────────────────────── *)
+  let gspec=rtr.specfromresult(selected("gpt-4o";"openai"));
+  if(t.assert(gspec.costper1kinput==(oai.calccostnano("gpt-4o";1000 as u32;0 as u32) as f64)/1000000000.0;"the router's gpt-4o input cost per 1k is the table's ($0.0025, not the $0.005 it used to hold)")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(gspec.costper1koutput==(oai.calccostnano("gpt-4o";0 as u32;1000 as u32) as f64)/1000000000.0;"and its output cost per 1k")){pass=pass+1}el{fail=fail+1};
+  let uspec=rtr.specfromresult(selected("claude-unknown";"anthropic"));
+  if(t.assert(uspec.costper1kinput==(ant.calccostnano("claude-unknown";1000 as u32;0 as u32) as f64)/1000000000.0;"a hosted model the table does not name is priced at its provider's fallback, not 0.0")){pass=pass+1}el{fail=fail+1};
+  let lspec=rtr.specfromresult(selected("qwen2.5:7b";"ollama"));
+  if(t.assert(lspec.costper1kinput==0.0 && lspec.costper1koutput==0.0;"a local model's spec costs nothing")){pass=pass+1}el{fail=fail+1};
+
+  (* ── The selector's estimate ─────────────────────────────────────────────────── *)
+  let r=reg.newregistry();
+  if(t.assert(sel.estimatecost("gpt-4o";1000 as u32;1000 as u32;r)==(oai.calccostnano("gpt-4o";1000 as u32;1000 as u32) as f64)/1000000000.0;"the selector's estimate for gpt-4o is calccostnano's, $0.0125 for 1k and 1k")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(sel.estimatecost("claude-sonnet-5";150 as u32;42 as u32;r)==(ant.calccostnano("claude-sonnet-5";150 as u32;42 as u32) as f64)/1000000000.0;"and for Sonnet 5")){pass=pass+1}el{fail=fail+1};
+
+  (* ── The strategy's ranking ──────────────────────────────────────────────────── *)
+  if(t.assert(strat.costin1k(cap("gpt-4o";openaip();false))==(oai.calccostnano("gpt-4o";1000 as u32;0 as u32) as f64)/1000000000.0;"cheapest-adequate ranks gpt-4o by the table's input rate")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(strat.costin1k(cap("claude-unknown";anthropicp();false))>0.0;"and an unknown hosted model is not ranked as free")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(strat.costin1k(cap("anything";anthropicp();true))==0.0;"a local capability ranks as free")){pass=pass+1}el{fail=fail+1};
+
+  (* ── The pre-routing ceiling ─────────────────────────────────────────────────── *)
+  (* In the default registry gpt-4o's $2.50 input and $10 output are at least every other
+     hosted entry's, so it is the dearest at any size. *)
+  let dear=rtr.dearesthostedspec(r;1000;4096);
+  if(t.asserteq(dear.id;"gpt-4o";"the dearest hosted model in the default registry is gpt-4o")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(rtr.speccost(dear;1000;4096)>0.0;"and it costs more than nothing")){pass=pass+1}el{fail=fail+1};
+  let localonly=$registry{entries:@(cap("qwen2.5:7b";$provider{$ollama:0};true))};
+  let none=rtr.dearesthostedspec(localonly;1000;4096);
+  if(t.asserteq(none.id;"";"a registry with no hosted model has no dearest hosted spec")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(rtr.speccost(none;1000;4096)==0.0;"and it costs nothing")){pass=pass+1}el{fail=fail+1};
+
+  <fail
+};

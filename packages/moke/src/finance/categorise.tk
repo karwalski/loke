@@ -1,0 +1,428 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=moke.finance.categorise;
+i=str:std.str;
+i=ft:moke.finance.types;
+i=fc:moke.finance.category;
+i=reach:shared.reachability;
+i=nd:core.nocustody.dispatch;
+i=lgr:moke.finance.ledger;
+i=qn:moke.finance.question;
+
+(* MK21.7 - categorisation without disclosure, on the shared contract moke.finance.category.
+
+   (a) The local rule set. A $catruleset is the session's category names and its rules, in the
+   order they are applied. The user adds a rule (addrule), edits one (editrule, which makes it
+   the user's), disables or enables one (setenabled), moves one (moverule) and sees what a rule
+   would catch before enabling it (preview). A per-transaction override (setoverride) beats
+   every rule. The order is defined, not incidental: for transaction i, an override for i wins;
+   otherwise the FIRST enabled rule in list order whose pattern matches the cleaned merchant
+   wins; otherwise i is uncategorised. Matching is on the trimmed, lower-cased cleaned merchant
+   ($transaction.merchant, MK21.6), never the original description. A rule the model suggested
+   is appended after every existing rule, so a user's rule keeps precedence unless the user
+   moves it.
+
+   (b) The no-custody pattern. The ONLY text that goes to a model is built by question(): the
+   category names, how many transactions each holds, and how many are uncategorised. No
+   merchant, description, date, amount or balance is put into it. The model is asked for a
+   taxonomy and for keyword rules; its rules come back origin "suggested" and DISABLED, are
+   shown in the rule set with that origin, and are applied only on this machine, to the real
+   merchants, once the user enables them.
+
+   The send reuses NC1.12's plumbing in core.nocustody.dispatch rather than a second copy:
+   the Ollama body with the guardian at the head of its system prompt (ollamabody, sentsystem),
+   the model chosen from what the local Ollama lists (installed, choosemodel), and the C2 check
+   (lgr.valuesfound) run on the exact body string that is then sent. It leaves out only a value
+   whose every occurrence is loke's own fixed wording (moke.finance.question), so a row described
+   "transport" does not block the question; a category the user named is never left out. The
+   check's reference is every
+   merchant, description, date (ISO and the day-first forms a statement prints) and amount and
+   balance (as decimal text, signed and unsigned, and restated) of the session's transactions,
+   and the long numbers in them, however grouped (moke.finance.ledger.numbersin). A category the user
+   named after one word of a merchant is sent: the owner's decision (MK21.11a). One found, or
+   none checkable, and the body is not sent. The destination must be loopback: the same
+   unresolved product decision that keeps nd.attempt off cloud models keeps this off them.
+
+   MK21.10: every request ask makes is in the session's disclosure ledger (moke.finance.ledger),
+   including the ones it refuses: the model listing is noted, and the question is SENT by
+   lgr.post, which records the exact string it hands to transport. askin takes the session's
+   ledger and returns it, grown, in $catask.ledger; ask starts a fresh one.
+
+   What this does NOT do, stated rather than implied: it writes no disclosure_log row and does
+   not consult the kill switch, because both need loke's database and this story is session-only
+   until MK21.2 decides at-rest protection (see the MK21.7 row). Nothing here is persisted or
+   logged; an error or refusal names a rule id, a category or a reason, never a statement value.
+
+   (c) A local small model categorising merchants directly is not built here: see the row. *)
+
+(* The session's categories, in display order, and its rules, in application order. nextid
+   numbers new rules (r1, r2, ...), so an id is never reused within the session. error is "" or
+   why the last edit was refused (no statement value in it); a refused edit leaves the rest as
+   it was. *)
+t=$catruleset{
+  categories:@str;
+  rules:@$categoryrule;
+  nextid:i64;
+  error:str
+};
+
+(* One model consultation. ok is false when nothing usable came back, with refusal a code
+   (not_local, no_local_model, sentinel_fail, not_run, model_failed, no_suggestions) and reason
+   its words. sent is the exact body that went to the model, "" when nothing was sent. categories
+   is the taxonomy the model proposed; suggestions its rules, already origin "suggested" and
+   disabled, ids not yet assigned. *)
+t=$catask{
+  ok:bool;
+  refusal:str;
+  reason:str;
+  sent:str;
+  model:str;
+  categories:@str;
+  suggestions:@$categoryrule;
+  ledger:$financeledger
+};
+
+(* ── The rule set ─────────────────────────────────────────────────────────────────── *)
+
+f=newruleset():$catruleset{
+  <$catruleset{categories:fc.defaultcategories();rules:@();nextid:1;error:""}
+};
+
+f=norm(s:str):str{
+  <str.tolower(str.trim(s))
+};
+
+f=refusededit(rs:$catruleset;why:str):$catruleset{
+  <$catruleset{categories:rs.categories;rules:rs.rules;nextid:rs.nextid;error:why}
+};
+
+(* The list's own spelling of a category typed in any case, "" when it is not in the list. *)
+f=listedname(rs:$catruleset;name:str):str{
+  let found=mut."";
+  lp(let i=0;i<rs.categories.len;i=i+1){
+    if(str.len(found)==0 && fc.samecategory(rs.categories.get(i);name)){ found=rs.categories.get(i) }el{}
+  };
+  <found
+};
+
+f=knowncategory(rs:$catruleset;name:str):bool{
+  <str.len(listedname(rs;name))>0
+};
+
+f=ruleat(rs:$catruleset;id:str):i64{
+  let at=mut.(0-1);
+  lp(let i=0;i<rs.rules.len;i=i+1){
+    let r:$categoryrule=rs.rules.get(i);
+    if(str.eq(r.id;id)){ at=i }el{}
+  };
+  <at
+};
+
+f=findrule(rs:$catruleset;id:str):$categoryrule{
+  let at=ruleat(rs;id);
+  if(at<0){ <$categoryrule{id:"";pattern:"";matchkind:"";category:"";origin:"";enabled:false} };
+  <rs.rules.get(at)
+};
+
+(* Why a rule cannot be kept, or "". *)
+f=ruleproblem(rs:$catruleset;pattern:str;matchkind:str;category:str):str{
+  if(str.len(str.trim(pattern))==0){ <"a rule needs a pattern" };
+  if(!fc.ismatchkind(matchkind)){ <"a rule matches by contains, prefix or exact" };
+  if(str.len(str.trim(category))==0){ <"a rule needs a category" };
+  if(!knowncategory(rs;category)){ <"the category is not in the list; add it first" };
+  <""
+};
+
+f=addcategory(rs:$catruleset;name:str):$catruleset{
+  let n=str.trim(name);
+  if(str.len(n)==0){ <refusededit(rs;"a category needs a name") };
+  if(knowncategory(rs;n)){ <refusededit(rs;"the category is already in the list") };
+  <$catruleset{categories:rs.categories.push(n);rules:rs.rules;nextid:rs.nextid;error:""}
+};
+
+f=withrule(rs:$catruleset;r:$categoryrule):$catruleset{
+  <$catruleset{categories:rs.categories;rules:rs.rules.push(r);nextid:rs.nextid+1;error:""}
+};
+
+(* A rule the user writes: origin user, enabled, last in the order. *)
+f=addrule(rs:$catruleset;pattern:str;matchkind:str;category:str):$catruleset{
+  let why=ruleproblem(rs;pattern;matchkind;category);
+  if(str.len(why)>0){ <refusededit(rs;why) };
+  <withrule(rs;$categoryrule{id:"r\(rs.nextid)";pattern:str.trim(pattern);matchkind:matchkind;category:listedname(rs;category);origin:"user";enabled:true})
+};
+
+f=replaced(rs:$catruleset;at:i64;r:$categoryrule):$catruleset{
+  let out=mut.@();
+  lp(let i=0;i<rs.rules.len;i=i+1){
+    if(i==at){ out=out.push(r) }el{ out=out.push(rs.rules.get(i)) }
+  };
+  <$catruleset{categories:rs.categories;rules:out;nextid:rs.nextid;error:""}
+};
+
+(* An edit is the user writing the rule, so a suggested rule the user edits becomes theirs.
+   Its place in the order and its enabled state are kept. *)
+f=editrule(rs:$catruleset;id:str;pattern:str;matchkind:str;category:str):$catruleset{
+  let at=ruleat(rs;id);
+  if(at<0){ <refusededit(rs;"no rule has that id") };
+  let why=ruleproblem(rs;pattern;matchkind;category);
+  if(str.len(why)>0){ <refusededit(rs;why) };
+  let old:$categoryrule=rs.rules.get(at);
+  <replaced(rs;at;$categoryrule{id:id;pattern:str.trim(pattern);matchkind:matchkind;category:listedname(rs;category);origin:"user";enabled:old.enabled})
+};
+
+(* Enabling is how a suggested rule is accepted; it keeps origin "suggested", because the user
+   accepted it rather than wrote it. A rule whose category is not in the list cannot be enabled. *)
+f=setenabled(rs:$catruleset;id:str;on:bool):$catruleset{
+  let at=ruleat(rs;id);
+  if(at<0){ <refusededit(rs;"no rule has that id") };
+  let old:$categoryrule=rs.rules.get(at);
+  if(on && !knowncategory(rs;old.category)){ <refusededit(rs;"the rule's category is not in the list; add it first") };
+  let listed=listedname(rs;old.category);
+  <replaced(rs;at;$categoryrule{id:old.id;pattern:old.pattern;matchkind:old.matchkind;category:if(str.len(listed)>0){listed}el{old.category};origin:old.origin;enabled:on})
+};
+
+(* Move a rule to position pos (0-based, clamped to the list), keeping the others in order. *)
+f=moverule(rs:$catruleset;id:str;pos:i64):$catruleset{
+  let at=ruleat(rs;id);
+  if(at<0){ <refusededit(rs;"no rule has that id") };
+  let moving:$categoryrule=rs.rules.get(at);
+  let rest=mut.@();
+  lp(let i=0;i<rs.rules.len;i=i+1){
+    if(i!=at){ rest=rest.push(rs.rules.get(i)) }el{}
+  };
+  let p=mut.pos;
+  if(p<0){ p=0 }el{};
+  if(p>rest.len){ p=rest.len }el{};
+  let out=mut.@();
+  lp(let i=0;i<=rest.len;i=i+1){
+    if(i==p){ out=out.push(moving) }el{};
+    if(i<rest.len){ out=out.push(rest.get(i)) }el{}
+  };
+  <$catruleset{categories:rs.categories;rules:out;nextid:rs.nextid;error:""}
+};
+
+(* ── Matching and assignment ──────────────────────────────────────────────────────── *)
+
+f=matches(r:$categoryrule;merchant:str):bool{
+  let m=norm(merchant);
+  let p=norm(r.pattern);
+  if(str.len(p)==0 || str.len(m)==0){ <false };
+  if(str.eq(r.matchkind;"exact")){ <str.eq(m;p) };
+  if(str.eq(r.matchkind;"prefix")){ <str.startswith(m;p) };
+  if(str.eq(r.matchkind;"contains")){ <str.contains(m;p) };
+  <false
+};
+
+(* How many transactions a rule would catch, whether or not it is enabled, so the user can see
+   a suggestion's effect before accepting it. *)
+f=preview(rs:$catruleset;id:str;txs:@$transaction):i64{
+  let at=ruleat(rs;id);
+  if(at<0){ <0 };
+  let r:$categoryrule=rs.rules.get(at);
+  let n=mut.0;
+  lp(let i=0;i<txs.len;i=i+1){
+    let tx:$transaction=txs.get(i);
+    if(matches(r;tx.merchant)){ n=n+1 }el{}
+  };
+  <n
+};
+
+(* Why an override cannot be kept, or "". *)
+f=overrideproblem(rs:$catruleset;category:str):str{
+  if(str.len(str.trim(category))==0 || knowncategory(rs;category)){ <"" };
+  <"the category is not in the list; add it first"
+};
+
+(* Overrides are $categoryassignment records with how "user", at most one per txindex. A later
+   override for the same transaction replaces the earlier one. category "" is the user saying
+   "leave this uncategorised", which rules then cannot change. A category not in the list is
+   refused: ovs comes back as it was, and overrideproblem says why. *)
+f=setoverride(rs:$catruleset;ovs:@$categoryassignment;txindex:i64;category:str):@$categoryassignment{
+  if(str.len(overrideproblem(rs;category))>0){ <ovs };
+  let out=mut.@();
+  lp(let i=0;i<ovs.len;i=i+1){
+    let o:$categoryassignment=ovs.get(i);
+    if(o.txindex!=txindex){ out=out.push(o) }el{}
+  };
+  <out.push($categoryassignment{txindex:txindex;category:listedname(rs;category);ruleid:"";how:"user"})
+};
+
+f=clearoverride(ovs:@$categoryassignment;txindex:i64):@$categoryassignment{
+  let out=mut.@();
+  lp(let i=0;i<ovs.len;i=i+1){
+    let o:$categoryassignment=ovs.get(i);
+    if(o.txindex!=txindex){ out=out.push(o) }el{}
+  };
+  <out
+};
+
+f=assignone(rs:$catruleset;ovs:@$categoryassignment;txindex:i64;merchant:str):$categoryassignment{
+  lp(let i=0;i<ovs.len;i=i+1){
+    let o:$categoryassignment=ovs.get(i);
+    if(o.txindex==txindex){ <$categoryassignment{txindex:txindex;category:o.category;ruleid:"";how:"user"} }el{}
+  };
+  lp(let i=0;i<rs.rules.len;i=i+1){
+    let r:$categoryrule=rs.rules.get(i);
+    if(r.enabled && matches(r;merchant)){ <$categoryassignment{txindex:txindex;category:r.category;ruleid:r.id;how:"rule"} }el{}
+  };
+  <fc.uncategorised(txindex)
+};
+
+(* One assignment per transaction, in list order; assignment i is for txs[i]. *)
+f=assign(rs:$catruleset;ovs:@$categoryassignment;txs:@$transaction):@$categoryassignment{
+  let out=mut.@();
+  lp(let i=0;i<txs.len;i=i+1){
+    let tx:$transaction=txs.get(i);
+    out=out.push(assignone(rs;ovs;i;tx.merchant))
+  };
+  <out
+};
+
+(* ── What may be sent: names and counts ───────────────────────────────────────────── *)
+
+f=countin(asg:@$categoryassignment;category:str):i64{
+  let n=mut.0;
+  lp(let i=0;i<asg.len;i=i+1){
+    let a:$categoryassignment=asg.get(i);
+    if(str.len(category)==0){
+      if(str.len(a.category)==0){ n=n+1 }el{}
+    }el{
+      if(fc.samecategory(a.category;category)){ n=n+1 }el{}
+    }
+  };
+  <n
+};
+
+(* The whole question, and the only statement-derived content in it is each category's count.
+   Built from the rule set's category names and the assignments' categories, never from a
+   transaction. *)
+f=question(rs:$catruleset;asg:@$categoryassignment):str{
+  let lines=mut.@();
+  lp(let i=0;i<rs.categories.len;i=i+1){
+    let c=rs.categories.get(i);
+    lines=lines.push(qn.categoryline(c;str.fromint(countin(asg;c))))
+  };
+  let nl="\n";
+  let none="";
+  lines=lines.push(qn.categoryline(qn.nocategory();str.fromint(countin(asg;none))));
+  <"\(qn.intro())\n\(str.join(nl;lines))\n\(qn.request())\n\(qn.replyformat())"
+};
+
+(* ── The C2 reference: every value the body must not hold ─────────────────────────── *)
+
+(* The reference is the ledger's (MK21.10), so the pre-send check and the ledger's count judge a
+   body against the same values. *)
+f=referencecells(txs:@$transaction):@(@str){
+  <lgr.referencecells(txs)
+};
+
+(* ── The reply: the model's taxonomy and rules, as data ───────────────────────────── *)
+
+f=maxpattern():i64{ <40 };
+
+f=parts(line:str):@str{
+  let raw=str.split(line;"|");
+  let out=mut.@();
+  lp(let i=0;i<raw.len;i=i+1){ out=out.push(str.trim(raw.get(i))) };
+  <out
+};
+
+f=parsecategories(text:str):@str{
+  let lines=str.split(text;"\n");
+  let out=mut.@();
+  lp(let i=0;i<lines.len;i=i+1){
+    let p=parts(lines.get(i));
+    if(p.len==2 && str.eq(norm(p.get(0));"category") && str.len(p.get(1))>0 && str.len(p.get(1))<=maxpattern()){
+      out=out.push(p.get(1))
+    }el{}
+  };
+  <out
+};
+
+(* Rules the model proposed: origin suggested, disabled, id "" until merged. A line that does not
+   read as a rule (unknown match kind, empty or over-long keyword or category) is dropped. *)
+f=parserules(text:str):@$categoryrule{
+  let lines=str.split(text;"\n");
+  let out=mut.@();
+  lp(let i=0;i<lines.len;i=i+1){
+    let p=parts(lines.get(i));
+    if(p.len==4 && str.eq(norm(p.get(0));"rule")){
+      let kind=norm(p.get(1));
+      let cat=p.get(2);
+      let pat=p.get(3);
+      if(fc.ismatchkind(kind) && str.len(cat)>0 && str.len(pat)>0 && str.len(pat)<=maxpattern() && str.len(cat)<=maxpattern()){
+        out=out.push($categoryrule{id:"";pattern:pat;matchkind:kind;category:cat;origin:"suggested";enabled:false})
+      }el{}
+    }el{}
+  };
+  <out
+};
+
+(* ── The consultation ─────────────────────────────────────────────────────────────── *)
+
+f=askrefused(lg:$financeledger;code:str;why:str;sent:str;model:str):$catask{
+  <$catask{ok:false;refusal:code;reason:why;sent:sent;model:model;categories:@();suggestions:@();ledger:lg}
+};
+
+f=askpurpose():str{
+  <"categorisation: ask the local model for a taxonomy and keyword rules (category names and counts only)"
+};
+
+(* The exact body for a model: the NC1.12 Ollama envelope, the guardian, and question(). *)
+f=body(model:str;rs:$catruleset;asg:@$categoryassignment):str{
+  <nd.ollamabody(model;nd.sentsystem("");question(rs;asg))
+};
+
+(* Ask the local model at base (Ollama's address; a loopback recorder in tests) for a taxonomy
+   and rules, in a fresh ledger. See askin. *)
+f=ask(base:str;wanted:str;rs:$catruleset;asg:@$categoryassignment;txs:@$transaction):$catask{
+  <askin(lgr.newledger();base;wanted;rs;asg;txs)
+};
+
+(* The same, recording every request in lg, the session's ledger, which comes back in
+   $catask.ledger. wanted names a model, "" for the first Ollama lists. txs are the session's
+   transactions: the reference the body is checked against, never part of it. *)
+f=askin(lg:$financeledger;base:str;wanted:str;rs:$catruleset;asg:@$categoryassignment;txs:@$transaction):$catask{
+  let url="\(base)/api/generate";
+  if(!reach.isloopbackurl(base)){
+    <askrefused(lgr.refused(lg;askpurpose();"POST";url;"not_local");"not_local";"categorisation asks a model on this machine only: whether it may ask a cloud model is a product decision not yet taken";"";"")
+  }el{};
+  let listing=mut.lg;
+  if(reach.localserviceup(base)){
+    listing=lgr.noted(lg;"categorisation: list the installed local models";"GET";"\(base)/api/tags";"";txs;rs.categories)
+  }el{};
+  let model=nd.choosemodel(nd.installed(base);wanted);
+  if(str.len(model)==0){ <askrefused(listing;"no_local_model";"no local model is installed, so nothing was asked";"";"") };
+  let sent=body(model;rs;asg);
+  let whole=lgr.valuesfound(sent;model;referencecells(txs));
+  let numbers=lgr.numbersin(sent;txs);
+  let check=nd.checkname(if(whole<0){whole}el{whole+numbers});
+  if(!str.eq(check;"sentinel_pass")){
+    <askrefused(lgr.refused(listing;askpurpose();"POST";url;check);check;"the question was checked against the statement and not sent";"";model)
+  }el{};
+  let p=lgr.post(listing;askpurpose();url;sent;txs;rs.categories);
+  let text=nd.responseof(p.reply);
+  if(str.len(text)==0){ <askrefused(p.ledger;"model_failed";"the local model returned no text";sent;model) };
+  let rules=parserules(text);
+  let cats=parsecategories(text);
+  if(rules.len==0 && cats.len==0){ <askrefused(p.ledger;"no_suggestions";"the model's answer held no category or rule line";sent;model) };
+  <$catask{ok:true;refusal:"";reason:"";sent:sent;model:model;categories:cats;suggestions:rules;ledger:p.ledger}
+};
+
+(* Add the model's rules to the end of the rule set, numbered, still suggested and disabled, so
+   they are visible and inert until the user enables each one. Categories the model proposed are
+   not added: a.categories is the taxonomy to offer the user, who adds what they want with
+   addcategory. A suggestion whose category is not (yet) in the list stays, and cannot be
+   enabled until it is; one whose category is in the list takes the list's spelling. *)
+f=mergesuggestions(rs:$catruleset;a:$catask):$catruleset{
+  let out=mut.rs.rules;
+  let next=mut.rs.nextid;
+  lp(let i=0;i<a.suggestions.len;i=i+1){
+    let s:$categoryrule=a.suggestions.get(i);
+    let listed=listedname(rs;s.category);
+    out=out.push($categoryrule{id:"r\(next)";pattern:s.pattern;matchkind:s.matchkind;category:if(str.len(listed)>0){listed}el{s.category};origin:"suggested";enabled:false});
+    next=next+1
+  };
+  <$catruleset{categories:rs.categories;rules:out;nextid:next;error:""}
+};

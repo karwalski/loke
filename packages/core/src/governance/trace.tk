@@ -1,15 +1,17 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.governance.trace;
 
 
 
 
-i=t:shared.types;
-i=gt:core.governance.types;
 i=str:std.str;
+i=db:std.db;
+i=time:std.time;
 i=log:shared.log;
+i=jx:shared.jsonobj;
+i=u8:shared.utf8;
 
 t=$traceentry{
   step:str;
@@ -36,6 +38,27 @@ t=$decisiontrace{
   durationms:u32
 };
 
+(* GA5.5 - the four fields an assessor needs that exist nowhere in $auditevent. They are a
+   separate record passed to `persist`, not four more fields on $decisiontrace: toke's codegen
+   caps a struct at SIXTEEN fields (TKC_MAX_PARAMS, which --max-params does not raise), and
+   $decisiontrace already has sixteen. Past the cap, every read fails as "struct has no
+   field". Filed upstream as T-53.
+
+   `outcome` is the audit event type the request ended in (llm_request, policy_deny,
+   kill_switch_refused, ...). `detectionlayers` names the layers that actually scanned the text
+   ("scanned=regex;skipped=ner,presidio"), so "no entities" after one layer can be told apart
+   from "no entities" after three. `approvaloutcome` is not_required, not_applicable, or for a
+   decision requiring approval (GA5.26) held_pending, held_unrecorded, approved, or
+   refused_<reason> (not_approved, unknown, mismatch, already_used, expired, declined), or
+   refused_no_approval_on_cli for one `loke ask` refused because it takes no approval (F5.3c).
+   `killswitchstate` is the state that was read for this request. *)
+t=$assessorfields{
+  outcome:str;
+  detectionlayers:str;
+  approvaloutcome:str;
+  killswitchstate:str
+};
+
 f=newtrace(requestid:str;correlationid:str;input:str):$decisiontrace{
   <$decisiontrace{
     requestid:requestid;
@@ -57,131 +80,250 @@ f=newtrace(requestid:str;correlationid:str;input:str):$decisiontrace{
   }
 };
 
-f=addstep(trace:$decisiontrace;step:str;detail:str):void{
+(* ── Five functions that recorded nothing ─────────────────────────────────────────
+   Every one of these was a no-op, and the shape is the same in all five:
+
+       trace.piidetected==entitiesfound;      (* a COMPARISON, evaluated and discarded *)
+       trace.steps.push(entry)                (* the new array, discarded (T-24) *)
+
+   toke has no assignment to a struct field at all (T-26), and `==` where `=` was meant is
+   legal — it is an expression statement whose value is thrown away. So the decision trace
+   recorded **no PII finding, no model, no provider, no response and no duration**, and
+   `addstep` added no step: `newtrace` built the struct and nothing ever changed it. `complete`
+   logged "trace complete" over a trace that was still entirely in its initial state.
+
+   That is GA5.5's subject and it is worse than "the trace is not persisted" — it was never
+   populated in memory either. F10.25 recorded this pattern for the legacy `src/` tree and
+   called it legacy-only; it is here too, in the built tree, and in five other modules
+   (`governance/gateway`, `governance/suppression`, `agents/registry`,
+   `agents/observability`, `cli/src/installer`). `scripts/find_discarded_field_compare.py` now
+   fails the gate on it — no existing check covered the class, which is why it survived:
+   `find_field_matches.py` is about a `mt` over a struct field (T-2), a different thing.
+
+   The fix is the only one toke allows: each function REBUILDS the struct and returns it, so
+   a caller has to thread the result. They are `$decisiontrace` rather than `:void` now. That
+   is not a cosmetic change — `:void` was what made the no-op invisible, because a function
+   returning nothing looks like one that works by mutation. There are **no cross-module callers
+   of any of them** (checked), so nothing breaks; the point is that the first caller now gets
+   a trace that records. *)
+f=addstep(trace:$decisiontrace;step:str;detail:str):$decisiontrace{
   let entry=$traceentry{
     step:step;
     detail:detail;
     timestamp:str.nowiso8601()
   };
-  trace.steps.push(entry)
+  <$decisiontrace{
+    requestid:trace.requestid;
+    correlationid:trace.correlationid;
+    originalinput:trace.originalinput;
+    piidetected:trace.piidetected;
+    anonymisationapplied:trace.anonymisationapplied;
+    compressionapplied:trace.compressionapplied;
+    riskclassification:trace.riskclassification;
+    policydecision:trace.policydecision;
+    modelselected:trace.modelselected;
+    provider:trace.provider;
+    promptsent:trace.promptsent;
+    responsereceived:trace.responsereceived;
+    deanonymisationapplied:trace.deanonymisationapplied;
+    finaloutput:trace.finaloutput;
+    steps:trace.steps.push(entry);
+    durationms:trace.durationms
+  }
 };
 
-f=recordpii(trace:$decisiontrace;entitiesfound:str):void{
-  trace.piidetected=entitiesfound;
-  trace.anonymisationapplied=true
+f=recordpii(trace:$decisiontrace;entitiesfound:str):$decisiontrace{
+  <$decisiontrace{
+    requestid:trace.requestid;
+    correlationid:trace.correlationid;
+    originalinput:trace.originalinput;
+    piidetected:entitiesfound;
+    anonymisationapplied:true;
+    compressionapplied:trace.compressionapplied;
+    riskclassification:trace.riskclassification;
+    policydecision:trace.policydecision;
+    modelselected:trace.modelselected;
+    provider:trace.provider;
+    promptsent:trace.promptsent;
+    responsereceived:trace.responsereceived;
+    deanonymisationapplied:trace.deanonymisationapplied;
+    finaloutput:trace.finaloutput;
+    steps:trace.steps;
+    durationms:trace.durationms
+  }
 };
 
-
-f=recordrouting(trace:$decisiontrace;modelid:str;provider:str):void{
-  trace.modelselected=modelid;
-  trace.provider=provider
+f=recordrouting(trace:$decisiontrace;modelid:str;provider:str):$decisiontrace{
+  <$decisiontrace{
+    requestid:trace.requestid;
+    correlationid:trace.correlationid;
+    originalinput:trace.originalinput;
+    piidetected:trace.piidetected;
+    anonymisationapplied:trace.anonymisationapplied;
+    compressionapplied:trace.compressionapplied;
+    riskclassification:trace.riskclassification;
+    policydecision:trace.policydecision;
+    modelselected:modelid;
+    provider:provider;
+    promptsent:trace.promptsent;
+    responsereceived:trace.responsereceived;
+    deanonymisationapplied:trace.deanonymisationapplied;
+    finaloutput:trace.finaloutput;
+    steps:trace.steps;
+    durationms:trace.durationms
+  }
 };
 
-
-f=recordresponse(trace:$decisiontrace;response:str):void{
-  trace.responsereceived=response
+f=recordresponse(trace:$decisiontrace;response:str):$decisiontrace{
+  <$decisiontrace{
+    requestid:trace.requestid;
+    correlationid:trace.correlationid;
+    originalinput:trace.originalinput;
+    piidetected:trace.piidetected;
+    anonymisationapplied:trace.anonymisationapplied;
+    compressionapplied:trace.compressionapplied;
+    riskclassification:trace.riskclassification;
+    policydecision:trace.policydecision;
+    modelselected:trace.modelselected;
+    provider:trace.provider;
+    promptsent:trace.promptsent;
+    responsereceived:response;
+    deanonymisationapplied:trace.deanonymisationapplied;
+    finaloutput:trace.finaloutput;
+    steps:trace.steps;
+    durationms:trace.durationms
+  }
 };
 
-
-f=complete(trace:$decisiontrace;durationms:u32):void{
-  trace.durationms=durationms;
+f=complete(trace:$decisiontrace;durationms:u32):$decisiontrace{
   log.info(
     str.concat("trace complete request_id=";trace.requestid);
     "trace";
     trace.correlationid
-  )
+  );
+  <$decisiontrace{
+    requestid:trace.requestid;
+    correlationid:trace.correlationid;
+    originalinput:trace.originalinput;
+    piidetected:trace.piidetected;
+    anonymisationapplied:trace.anonymisationapplied;
+    compressionapplied:trace.compressionapplied;
+    riskclassification:trace.riskclassification;
+    policydecision:trace.policydecision;
+    modelselected:trace.modelselected;
+    provider:trace.provider;
+    promptsent:trace.promptsent;
+    responsereceived:trace.responsereceived;
+    deanonymisationapplied:trace.deanonymisationapplied;
+    finaloutput:trace.finaloutput;
+    steps:trace.steps;
+    durationms:durationms
+  }
 };
 
 
-f=truncate(s:str;maxlen:u32):str{
+(* GA5.5 - policy decision and risk tier. Both fields were declared and nothing set them, so a
+   trace always said "unknown" for the two things an assessor asks first. *)
+f=recordpolicy(trace:$decisiontrace;policydecision:str;riskclassification:str):$decisiontrace{
+  <$decisiontrace{
+    requestid:trace.requestid;
+    correlationid:trace.correlationid;
+    originalinput:trace.originalinput;
+    piidetected:trace.piidetected;
+    anonymisationapplied:trace.anonymisationapplied;
+    compressionapplied:trace.compressionapplied;
+    riskclassification:riskclassification;
+    policydecision:policydecision;
+    modelselected:trace.modelselected;
+    provider:trace.provider;
+    promptsent:trace.promptsent;
+    responsereceived:trace.responsereceived;
+    deanonymisationapplied:trace.deanonymisationapplied;
+    finaloutput:trace.finaloutput;
+    steps:trace.steps;
+    durationms:trace.durationms
+  }
+};
+
+f=boolint(b:bool):str{
+  if(b){ <"1" }el{ <"0" }
+};
+
+(* GA5.5 - persistence. One row per decision, in decision_trace (migration 30).
+
+   What is written is the DECISION, not the conversation. originalinput, promptsent,
+   responsereceived and finaloutput are deliberately NOT columns. The first and last are the
+   user's text with its PII in place. The middle two are provider traffic. The database is
+   plaintext on disk (X8), so storing any of them would put the data this product exists to
+   protect into a second store with weaker handling than the placeholder map. Their lengths are
+   not stored either, because a length is a figure about content that nobody asked for.
+   `steps` is stored as a count. Its `detail` strings are free text from callers, and nothing
+   guarantees they carry no value.
+
+   Returns a bool, not a result: a caller matching a user-sum result always takes the first arm
+   (T-18), so a failed write would read as a stored one. std.db has one global connection
+   (T-30), so the store open is what selects the database. *)
+f=persist(trace:$decisiontrace;a:$assessorfields):bool{
+  let sql="INSERT INTO decision_trace (request_id,correlation_id,created_at_ms,outcome,policy_decision,risk_classification,entities_detected,detection_layers,anonymisation_applied,compression_applied,model_selected,provider,deanonymisation_applied,approval_outcome,kill_switch_state,duration_ms,step_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+  let now:str=str.fromint(time.nowms());
+  let dur:str=str.fromint(trace.durationms as i64);
+  let steps:str=str.fromint(trace.steps.len as i64);
+  <mt db.exec(sql;@(trace.requestid;trace.correlationid;now;a.outcome;trace.policydecision;trace.riskclassification;trace.piidetected;a.detectionlayers;boolint(trace.anonymisationapplied);boolint(trace.compressionapplied);trace.modelselected;trace.provider;boolint(trace.deanonymisationapplied);a.approvaloutcome;a.killswitchstate;dur;steps)) {
+    $ok:v true;
+    $err:e false
+  }
+};
+
+(* F10.48 - the limit is in BYTES, and the cut never splits a UTF-8 character. A plain
+   `str.slice(s;0;maxlen)` could stop inside a 2-, 3- or 4-byte character, leaving invalid
+   UTF-8 in the trace and in `tojson`. The cut is shared.utf8.prefix (F10.49 moved the
+   boundary rule there, so every byte-limited cut in loke uses the one definition).
+   tests/unit/governance/test_trace_truncate.tk. *)
+f=truncate(s:str;maxlen:i64):str{
   if(str.len(s)>maxlen){
-    let prefix=str.slice(s;0;maxlen);
-    <str.concat(prefix;"...")
+    let prefix=u8.prefix(s;maxlen);
+    <"\(prefix)..."
   }el{
     <s
   }
 };
 
 
-f=jsonescape(s:str):str{
-  let s2=str.replace(s;"\\";"\\\\");
-  let s3=str.replace(s2;"\"";"\\\"");
-  let s4=str.replace(s3;"
-";"\n");
-  let s5=str.replace(s4;"
-";"\r");
-  let s6=str.replace(s5;"	";"\t");
-  <s6
+(* F10.45 - every string goes through `shared.jsonobj.escape`, the project's escaper, which
+   writes backslash, quote, newline, CR and tab as their JSON escapes, every other control
+   character as \u00XX, and returns the value already quoted. This module had its own
+   `jsonescape`, which replaced a raw newline with "\n" - in toke that literal IS a newline -
+   and did the same for CR and tab, so it escaped only backslash and quote and a multi-line
+   prompt produced invalid JSON. tests/unit/governance/test_output_checks.tk hands the output
+   to Python's strict json.loads and compares every decoded field with the original. *)
+f=stepjson(entry:$traceentry):str{
+  <"{\"step\":\(jx.escape(entry.step)),\"detail\":\(jx.escape(entry.detail)),\"timestamp\":\(jx.escape(entry.timestamp))}"
 };
 
 f=tojson(trace:$decisiontrace):str{
-  let promptsafe=jsonescape(truncate(trace.promptsent;200));
-  let responsesafe=jsonescape(truncate(trace.responsereceived;200));
   let anonstr=mut."false";
   if(trace.anonymisationapplied){ anonstr="true" }el{};
   let compressionstr=mut."false";
   if(trace.compressionapplied){ compressionstr="true" }el{};
   let deanonstr=mut."false";
   if(trace.deanonymisationapplied){ deanonstr="true" }el{};
-  let durationstr=str.fromu32(trace.durationms);
 
+  let durationstr=str.fromint(trace.durationms);
   let stepsjson=mut."[";
-  let count=trace.steps.len;
-  let i=mut.0;
-  lp(let lv=0;true;lv=lv){
-    if(!(i<count)){
-      br
-    }el{
-      let entry=str.arrayget(trace.steps;i);
-      let stepobj=str.concat("{\"step\":\"";jsonescape(entry.step));
-      let stepobj=str.concat(stepobj;"\",\"detail\":\"");
-      let stepobj=str.concat(stepobj;jsonescape(entry.detail));
-      let stepobj=str.concat(stepobj;"\",\"timestamp\":\"");
-      let stepobj=str.concat(stepobj;jsonescape(entry.timestamp));
-      let stepobj=str.concat(stepobj;"\"}");
-      if(i=0){
-        stepsjson=str.concat(stepsjson;stepobj)
-      }el{
-        stepsjson=str.concat(str.concat(stepsjson;",");stepobj)
-      };
-      i=i+1
-    }
+  lp(let i=0;i<trace.steps.len;i=i+1){
+    if(i>0){ stepsjson="\(stepsjson)," }el{};
+    stepsjson="\(stepsjson)\(stepjson(trace.steps.get(i)))"
   };
-  stepsjson=str.concat(stepsjson;"]");
 
-  let j=str.concat("{\"requestid\":\"";jsonescape(trace.requestid));
-  let j=str.concat(j;"\",\"correlationid\":\"");
-  let j=str.concat(j;jsonescape(trace.correlationid));
-  let j=str.concat(j;"\",\"piidetected\":\"");
-  let j=str.concat(j;jsonescape(trace.piidetected));
-  let j=str.concat(j;"\",\"anonymisationapplied\":");
-  let j=str.concat(j;anonstr);
-  let j=str.concat(j;",\"compressionapplied\":");
-  let j=str.concat(j;compressionstr);
-  let j=str.concat(j;",\"riskclassification\":\"");
-  let j=str.concat(j;jsonescape(trace.riskclassification));
-  let j=str.concat(j;"\",\"policydecision\":\"");
-  let j=str.concat(j;jsonescape(trace.policydecision));
-  let j=str.concat(j;"\",\"modelselected\":\"");
-  let j=str.concat(j;jsonescape(trace.modelselected));
-  let j=str.concat(j;"\",\"provider\":\"");
-  let j=str.concat(j;jsonescape(trace.provider));
-  let j=str.concat(j;"\",\"promptsent\":\"");
-  let j=str.concat(j;promptsafe);
-  let j=str.concat(j;"\",\"responsereceived\":\"");
-  let j=str.concat(j;responsesafe);
-  let j=str.concat(j;"\",\"deanonymisationapplied\":");
-  let j=str.concat(j;deanonstr);
-  let j=str.concat(j;",\"durationms\":");
-  let j=str.concat(j;durationstr);
-  let j=str.concat(j;",\"steps\":");
-  let j=str.concat(j;stepsjson);
-  let j=str.concat(j;"}");
-  <j
+  let ids="{\"requestid\":\(jx.escape(trace.requestid)),\"correlationid\":\(jx.escape(trace.correlationid)),\"piidetected\":\(jx.escape(trace.piidetected))";
+  let flags=",\"anonymisationapplied\":\(anonstr),\"compressionapplied\":\(compressionstr),\"riskclassification\":\(jx.escape(trace.riskclassification)),\"policydecision\":\(jx.escape(trace.policydecision))";
+  let route=",\"modelselected\":\(jx.escape(trace.modelselected)),\"provider\":\(jx.escape(trace.provider))";
+  let texts=",\"promptsent\":\(jx.escape(truncate(trace.promptsent;200))),\"responsereceived\":\(jx.escape(truncate(trace.responsereceived;200)))";
+  <"\(ids)\(flags)\(route)\(texts),\"deanonymisationapplied\":\(deanonstr),\"durationms\":\(durationstr),\"steps\":\(stepsjson)]}"
 };
 
 f=summary(trace:$decisiontrace):str{
-  let durationstr=str.fromu32(trace.durationms);
+  let durationstr=str.fromint(trace.durationms);
   let s=str.concat("Trace ";trace.requestid);
   let s=str.concat(s;": ");
   let s=str.concat(s;trace.modelselected);

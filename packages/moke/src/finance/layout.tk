@@ -1,0 +1,780 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=moke.finance.layout;
+i=str:std.str;
+i=math:std.math;
+i=ft:moke.finance.types;
+
+(* MK21.4 / MK21.4a - from positioned text to statement rows. Both extraction paths end here:
+   std.pdf's $textrun (MK21.4, exact) and std.ocr's $ocrrun (MK21.4a, recognised) carry the same
+   geometry, a box with its origin at the BOTTOM-LEFT and y increasing upward, so one layout
+   serves both and the only difference is the path and confidence each field is given.
+
+   A statement page is a table, and a content stream need not draw it in row order (the
+   fixture draws it column by column), so rows come from position, never from stream order:
+
+   1. The header is the line holding DATE and DESCRIPTION and at least one of DEBIT, CREDIT,
+      AMOUNT or BALANCE. A page without one has no table and is reported as a rejected row.
+   2. Skew. A scan is rarely square: on the fixture a row falls 27 pixels across the page,
+      more than the 22-pixel line pitch, so an amount lines up with the row below. The date
+      column is left-aligned, so its left edges lie on a line; a least-squares fit of x on y
+      over the runs under the DATE header gives the slope s, and y' = y + s*x puts each row
+      back on one level (x' = x - s*y squares the columns). A text PDF fits s = 0, so the same
+      code is a no-op there. A slope beyond 0.1 (about 5.7 degrees) is not trusted and is
+      taken as 0.
+   3. Lines: runs whose y' lie within half the header's height of each other.
+   4. Columns, by left edge: left of the midpoint between DATE and DESCRIPTION is the date;
+      left of the midpoint between DESCRIPTION and the first amount header is the
+      description; anything further right is an amount, given to the amount header whose
+      RIGHT edge is nearest, because amounts are right-aligned under their header.
+   5. A line with a date starts a row. A line with no date and no amount continues the
+      previous row's description (a wrapped line) when it lies inside the description column
+      and no further below the row's last line than the table's own row spacing allows;
+      otherwise it is a footer or a notice and is rejected with a reason. So is text in the
+      date column that starts with no digit, on a line with no amount. A line with no date
+      but an amount is a carried or brought forward balance: not a transaction, so it is
+      rejected with a reason.
+   6. Above the header, "OPENING BALANCE" and "CLOSING BALANCE" are read as stated balances.
+
+   Confidence (the path is recorded per field, for MK21.5). A pdftext field is exact: 1.0. An
+   OCR field is never 1.0, and the engine's own number cannot be the measure: std.ocr's
+   decision record (toke 135.6) measured Vision at revision 3 / accurate returning 1.0 for
+   every candidate, wrong ones included, and it did so for every run on the fixture scan. So
+   the field's SHAPE decides: a date that is a valid D/M/Y, an amount that is digits with
+   well-placed thousands separators and two decimals, a description of printable ASCII, gets
+   OCRWELLFORMED; anything else gets OCRMALFORMED. Each is multiplied by the weakest engine
+   confidence of the runs that made the field, so a recogniser that does grade itself still
+   lowers it. The two constants are provisional; MK21.5 owns the weighting.
+
+   Nothing here is logged, written or sent: rows exist only in the returned value. *)
+
+t=$posrun{
+  text:str;
+  page:i64;
+  x:f64;
+  y:f64;
+  w:f64;
+  h:f64;
+  conf:f64
+};
+
+(* A run on one page with its deskewed coordinates: left and right are x', yc is y' of the
+   run's centre. ox, oy, ow and oh keep the original box for the field's location. *)
+t=$prun{
+  text:str;
+  conf:f64;
+  ox:f64;
+  oy:f64;
+  ow:f64;
+  oh:f64;
+  left:f64;
+  right:f64;
+  yc:f64
+};
+
+t=$pline{
+  runs:@$prun;
+  y:f64;
+  num:i64
+};
+
+t=$amtcol{
+  name:str;
+  left:f64;
+  right:f64;
+  col:i64
+};
+
+t=$header{
+  found:bool;
+  y:f64;
+  tol:f64;
+  datex:f64;
+  descx:f64;
+  cols:@$amtcol
+};
+
+t=$cents{
+  ok:bool;
+  v:i64
+};
+
+(* Joined runs: the text, the weakest engine confidence, and the union of the boxes. *)
+t=$joined{
+  text:str;
+  conf:f64;
+  x:f64;
+  y:f64;
+  w:f64;
+  h:f64;
+  n:i64
+};
+
+t=$acc{
+  rows:@$rawrow;
+  rejected:@$rejectedrow;
+  opening:$statedbalance;
+  closing:$statedbalance;
+  tables:i64;
+  split:bool;
+  signed:bool;
+  headerline:i64
+};
+
+f=ocrwellformed():f64{
+  <0.9
+};
+
+f=ocrmalformed():f64{
+  <0.3
+};
+
+f=maxskew():f64{
+  <0.1
+};
+
+f=sliceor(s:str;from:i64;to:i64;fallback:str):str{
+  <mt str.slice(s;from;to) {
+    $ok:v v;
+    $sliceerr:e fallback
+  }
+};
+
+f=isdigitcode(c:i64):bool{
+  <c>=48 && c<=57
+};
+
+f=alldigits(s:str):bool{
+  if(s.len==0){
+    <false
+  };
+  lp(let k=0;k<s.len;k=k+1){
+    if(!isdigitcode(str.charcode(s;k))){
+      <false
+    }
+  };
+  <true
+};
+
+f=hasdigit(s:str):bool{
+  lp(let k=0;k<s.len;k=k+1){
+    if(isdigitcode(str.charcode(s;k))){
+      <true
+    }
+  };
+  <false
+};
+
+f=toint(s:str):i64{
+  <mt str.toint(s) {
+    $ok:v v;
+    $parseerr:e 0
+  }
+};
+
+(* A header word, case- and trailing-punctuation-insensitive: OCR read the fixture's CREDIT
+   header as "CREDIT.". *)
+f=headword(text:str):str{
+  let u=mut.str.upper(str.trim(text));
+  lp(let k=0;k<3;k=k+1){
+    if(str.endswith(u;".") || str.endswith(u;":")){
+      u=sliceor(u;0;u.len-1;u)
+    }
+  };
+  <u
+};
+
+f=isamountword(w:str):bool{
+  <str.eq(w;"DEBIT") || str.eq(w;"CREDIT") || str.eq(w;"AMOUNT") || str.eq(w;"BALANCE")
+};
+
+(* ── Field shapes ──────────────────────────────────────────────────────────────── *)
+
+(* D/M/Y with one- or two-digit day and month and a two- or four-digit year, day 1-31 and
+   month 1-12. Which of day and month comes first is MK21.3's mapping question, not this. *)
+f=isdateshape(text:str):bool{
+  let parts=str.split(str.trim(text);"/");
+  if(parts.len!=3){
+    <false
+  };
+  let d=parts.get(0);
+  let mo=parts.get(1);
+  let y=parts.get(2);
+  if(!alldigits(d) || !alldigits(mo) || !alldigits(y)){
+    <false
+  };
+  if(d.len>2 || mo.len>2 || (y.len!=2 && y.len!=4)){
+    <false
+  };
+  let dv=toint(d);
+  let mv=toint(mo);
+  <dv>=1 && dv<=31 && mv>=1 && mv<=12
+};
+
+(* 1234.50 or 1,234.50: digits, thousands separators only between groups of three, and
+   exactly two decimals. A leading "-" or "$" is allowed. *)
+f=amountbody(text:str):str{
+  let t=mut.str.trim(text);
+  if(str.startswith(t;"-")){
+    t=sliceor(t;1;t.len;"")
+  };
+  if(str.startswith(t;"$")){
+    t=sliceor(t;1;t.len;"")
+  };
+  <t
+};
+
+f=isamountshape(text:str):bool{
+  let parts=str.split(amountbody(text);".");
+  if(parts.len!=2){
+    <false
+  };
+  let frac=parts.get(1);
+  if(frac.len!=2 || !alldigits(frac)){
+    <false
+  };
+  let groups=str.split(parts.get(0);",");
+  let first=groups.get(0);
+  if(!alldigits(first)){
+    <false
+  };
+  if(groups.len>1 && first.len>3){
+    <false
+  };
+  lp(let k=1;k<groups.len;k=k+1){
+    let g=groups.get(k);
+    if(g.len!=3 || !alldigits(g)){
+      <false
+    }
+  };
+  <true
+};
+
+(* A stated amount in cents. ok is false for anything isamountshape refuses: a misread
+   figure is not guessed at. *)
+f=parsecents(text:str):$cents{
+  if(!isamountshape(text)){
+    <$cents{ok:false;v:0}
+  };
+  let parts=str.split(str.replace(amountbody(text);",";"");".");
+  let v=toint(parts.get(0))*100+toint(parts.get(1));
+  if(str.startswith(str.trim(text);"-")){
+    <$cents{ok:true;v:0-v}
+  };
+  <$cents{ok:true;v:v}
+};
+
+f=isprintableascii(text:str):bool{
+  lp(let k=0;k<text.len;k=k+1){
+    let c=str.charcode(text;k);
+    if(c<32 || c>126){
+      <false
+    }
+  };
+  <true
+};
+
+f=isshaped(kind:str;text:str):bool{
+  if(str.eq(kind;"date")){
+    <isdateshape(text)
+  };
+  if(str.eq(kind;"description")){
+    <isprintableascii(text)
+  };
+  <isamountshape(text)
+};
+
+(* The confidence rule in the header comment: exact paths are 1.0; OCR is graded by shape. *)
+f=fieldconfidence(path:str;kind:str;text:str;engine:f64):f64{
+  if(ft.isexactpath(path)){
+    <1.0
+  };
+  if(isshaped(kind;text)){
+    <engine*ocrwellformed()
+  };
+  <engine*ocrmalformed()
+};
+
+(* ── Geometry ──────────────────────────────────────────────────────────────────── *)
+
+f=ycentre(r:$posrun):f64{
+  <r.y+r.h/2.0
+};
+
+(* The DATE header on a page: a DATE run with a DESCRIPTION run to its right at about the
+   same height (within twice its height, before deskewing). -1 when the page has none. *)
+f=findanchor(runs:@$posrun;page:i64):i64{
+  lp(let k=0;k<runs.len;k=k+1){
+    let r=runs.get(k);
+    if(r.page==page && str.eq(headword(r.text);"DATE")){
+      lp(let j=0;j<runs.len;j=j+1){
+        let d=runs.get(j);
+        if(d.page==page && d.x>r.x && math.abs(ycentre(d)-ycentre(r))<2.0*r.h && str.eq(headword(d.text);"DESCRIPTION")){
+          <k
+        }
+      }
+    }
+  };
+  <0-1
+};
+
+(* Least squares of left edge on centre height over the date column under the anchor: runs
+   holding a digit whose left edge is within three header heights of DATE's. *)
+f=estimateskew(runs:@$posrun;page:i64;anchor:$posrun):f64{
+  let n=mut.0;
+  let sy=mut.0.0;
+  let sx=mut.0.0;
+  let syy=mut.0.0;
+  let sxy=mut.0.0;
+  let top=ycentre(anchor)-0.5*anchor.h;
+  lp(let k=0;k<runs.len;k=k+1){
+    let r=runs.get(k);
+    let yc=ycentre(r);
+    if(r.page==page && yc<top && math.abs(r.x-anchor.x)<3.0*anchor.h && hasdigit(r.text)){
+      n=n+1;
+      sy=sy+yc;
+      sx=sx+r.x;
+      syy=syy+yc*yc;
+      sxy=sxy+yc*r.x
+    }
+  };
+  if(n<3){
+    <0.0
+  };
+  let fn=n as f64;
+  let vy=syy-sy*sy/fn;
+  if(vy<=0.0){
+    <0.0
+  };
+  let s=(sxy-sx*sy/fn)/vy;
+  if(math.abs(s)>maxskew()){
+    <0.0
+  };
+  <s
+};
+
+f=deskew(r:$posrun;s:f64):$prun{
+  let yc=ycentre(r);
+  <$prun{text:r.text;conf:r.conf;ox:r.x;oy:r.y;ow:r.w;oh:r.h;left:r.x-s*yc;right:r.x+r.w-s*yc;yc:yc+s*(r.x+r.w/2.0)}
+};
+
+(* Insert v into idx, kept in order of key: descending when desc, else ascending. Stable. *)
+f=insertsorted(idx:@i64;keys:@f64;v:i64;desc:bool):@i64{
+  let out=mut.@();
+  let placed=mut.false;
+  lp(let k=0;k<idx.len;k=k+1){
+    let cur=idx.get(k);
+    let before=if(desc){keys.get(v)>keys.get(cur)}el{keys.get(v)<keys.get(cur)};
+    if(!placed && before){
+      out=out.push(v);
+      placed=true
+    };
+    out=out.push(cur)
+  };
+  if(!placed){
+    out=out.push(v)
+  };
+  <out
+};
+
+f=sortbyx(runs:@$prun):@$prun{
+  let keys=mut.@();
+  let idx=mut.@();
+  lp(let k=0;k<runs.len;k=k+1){
+    keys=keys.push(runs.get(k).left)
+  };
+  lp(let k=0;k<runs.len;k=k+1){
+    idx=insertsorted(idx;keys;k;false)
+  };
+  let out=mut.@();
+  lp(let k=0;k<idx.len;k=k+1){
+    out=out.push(runs.get(idx.get(k)))
+  };
+  <out
+};
+
+(* Lines, top first, each sorted left to right and numbered from 1. *)
+f=grouplines(runs:@$prun;tol:f64):@$pline{
+  let keys=mut.@();
+  let idx=mut.@();
+  lp(let k=0;k<runs.len;k=k+1){
+    keys=keys.push(runs.get(k).yc)
+  };
+  lp(let k=0;k<runs.len;k=k+1){
+    idx=insertsorted(idx;keys;k;true)
+  };
+  let lines=mut.@();
+  let cur=mut.@();
+  let cury=mut.0.0;
+  lp(let k=0;k<idx.len;k=k+1){
+    let r=runs.get(idx.get(k));
+    if(cur.len>0 && cury-r.yc>tol){
+      lines=lines.push($pline{runs:sortbyx(cur);y:cury;num:lines.len+1});
+      cur=@()
+    };
+    if(cur.len==0){
+      cury=r.yc
+    };
+    cur=cur.push(r)
+  };
+  if(cur.len>0){
+    lines=lines.push($pline{runs:sortbyx(cur);y:cury;num:lines.len+1})
+  };
+  <lines
+};
+
+(* Join runs left to right. Two runs that touch (a gap under a third of their height) are one
+   string split across text objects and join with nothing between them; otherwise one space. *)
+f=joinruns(runs:@$prun):$joined{
+  if(runs.len==0){
+    <$joined{text:"";conf:0.0;x:0.0;y:0.0;w:0.0;h:0.0;n:0}
+  };
+  let first=runs.get(0);
+  let text=mut.first.text;
+  let conf=mut.first.conf;
+  let x0=mut.first.ox;
+  let y0=mut.first.oy;
+  let x1=mut.first.ox+first.ow;
+  let y1=mut.first.oy+first.oh;
+  lp(let k=1;k<runs.len;k=k+1){
+    let r=runs.get(k);
+    let prev=runs.get(k-1);
+    if(r.left-prev.right<r.oh/3.0){
+      text="\(text)\(r.text)"
+    }el{
+      text="\(text) \(r.text)"
+    };
+    conf=math.min(@(conf;r.conf));
+    x0=math.min(@(x0;r.ox));
+    y0=math.min(@(y0;r.oy));
+    x1=math.max(@(x1;r.ox+r.ow));
+    y1=math.max(@(y1;r.oy+r.oh))
+  };
+  <$joined{text:text;conf:conf;x:x0;y:y0;w:x1-x0;h:y1-y0;n:runs.len}
+};
+
+f=fieldof(j:$joined;kind:str;col:i64;path:str;file:str;filekind:str;page:i64;line:i64):$rawfield{
+  if(j.n==0){
+    <ft.absentfield()
+  };
+  let loc=$sourceloc{file:file;filekind:filekind;sheet:"";page:page;line:line;column:col;x:j.x;y:j.y;w:j.w;h:j.h};
+  <$rawfield{text:j.text;path:path;confidence:fieldconfidence(path;kind;j.text;j.conf);loc:loc}
+};
+
+(* ── The header ────────────────────────────────────────────────────────────────── *)
+
+f=noheader():$header{
+  <$header{found:false;y:0.0;tol:0.0;datex:0.0;descx:0.0;cols:@()}
+};
+
+f=readheader(line:$pline;tol:f64):$header{
+  let datex=mut.0.0;
+  let descx=mut.0.0;
+  let hasdate=mut.false;
+  let hasdesc=mut.false;
+  let cols=mut.@();
+  lp(let k=0;k<line.runs.len;k=k+1){
+    let r=line.runs.get(k);
+    let w=headword(r.text);
+    if(str.eq(w;"DATE")){
+      datex=r.left;
+      hasdate=true
+    }el if(str.eq(w;"DESCRIPTION")){
+      descx=r.left;
+      hasdesc=true
+    }el if(isamountword(w)){
+      cols=cols.push($amtcol{name:str.lower(w);left:r.left;right:r.right;col:3+cols.len})
+    }
+  };
+  if(!hasdate || !hasdesc || cols.len==0){
+    <noheader()
+  };
+  <$header{found:true;y:line.y;tol:tol;datex:datex;descx:descx;cols:cols}
+};
+
+(* ── Rows ──────────────────────────────────────────────────────────────────────── *)
+
+f=zoneof(h:$header;r:$prun):str{
+  if(r.left<(h.datex+h.descx)/2.0){
+    <"date"
+  };
+  if(r.left<(h.descx+h.cols.get(0).left)/2.0){
+    <"description"
+  };
+  let best=mut.0;
+  lp(let k=1;k<h.cols.len;k=k+1){
+    if(math.abs(r.right-h.cols.get(k).right)<math.abs(r.right-h.cols.get(best).right)){
+      best=k
+    }
+  };
+  <h.cols.get(best).name
+};
+
+f=runsinzone(h:$header;line:$pline;zone:str):@$prun{
+  let out=mut.@();
+  lp(let k=0;k<line.runs.len;k=k+1){
+    let r=line.runs.get(k);
+    if(str.eq(zoneof(h;r);zone)){
+      out=out.push(r)
+    }
+  };
+  <out
+};
+
+f=colof(h:$header;name:str):i64{
+  lp(let k=0;k<h.cols.len;k=k+1){
+    if(str.eq(h.cols.get(k).name;name)){
+      <h.cols.get(k).col
+    }
+  };
+  <0
+};
+
+f=present(f1:$rawfield):bool{
+  <f1.path.len>0
+};
+
+(* cells: every present field, in column order. *)
+f=cellsof(r:$rawrow):@$rawfield{
+  let all=@(r.date;r.description;r.amount;r.debit;r.credit;r.balance);
+  let out=mut.@();
+  lp(let c=1;c<=8;c=c+1){
+    lp(let k=0;k<all.len;k=k+1){
+      let f1=all.get(k);
+      if(present(f1) && f1.loc.column==c){
+        out=out.push(f1)
+      }
+    }
+  };
+  <out
+};
+
+f=withcells(r:$rawrow):$rawrow{
+  <$rawrow{loc:r.loc;cells:cellsof(r);date:r.date;description:r.description;amount:r.amount;debit:r.debit;credit:r.credit;balance:r.balance;currency:r.currency}
+};
+
+(* A wrapped line: the description gains the line's text after one space; its confidence is
+   the weaker of the two. *)
+f=continued(r:$rawrow;more:$rawfield):$rawrow{
+  let d=r.description;
+  let text=if(present(d)){"\(d.text) \(more.text)"}el{more.text};
+  let loc=if(present(d)){d.loc}el{more.loc};
+  let conf=if(present(d)){math.min(@(d.confidence;more.confidence))}el{more.confidence};
+  let nd=$rawfield{text:text;path:more.path;confidence:conf;loc:loc};
+  <$rawrow{loc:r.loc;cells:r.cells;date:r.date;description:nd;amount:r.amount;debit:r.debit;credit:r.credit;balance:r.balance;currency:r.currency}
+};
+
+f=startsdigit(text:str):bool{
+  let t=str.trim(text);
+  <t.len>0 && isdigitcode(str.charcode(t;0))
+};
+
+(* The distance from a dated line up to the line before it, as the page's middle such distance.
+   A wrapped line is never further than this from the line above it. The distance under the
+   header is often wider than the rows', so it counts only when there is no other, and then for
+   no more than two header heights. *)
+f=rowspacing(h:$header;lines:@$pline):f64{
+  let gaps=mut.@();
+  let idx=mut.@();
+  let under=mut.4.0*h.tol;
+  let above=mut.h.y;
+  let seen=mut.false;
+  lp(let k=0;k<lines.len;k=k+1){
+    let ln=lines.get(k);
+    if(ln.y<h.y-h.tol){
+      if(startsdigit(joinruns(runsinzone(h;ln;"date")).text)){
+        let gap=above-ln.y;
+        if(seen){
+          gaps=gaps.push(gap);
+          idx=insertsorted(idx;gaps;gaps.len-1;false)
+        }el{
+          under=math.min(@(under;gap));
+          seen=true
+        }
+      };
+      above=ln.y
+    }
+  };
+  if(gaps.len==0){
+    <under
+  };
+  let mid:f64=gaps.get(idx.get((idx.len-1)/2));
+  <mid
+};
+
+(* True when a line's description text sits within the column: from about where the header's
+   DESCRIPTION starts to where the first amount header starts. *)
+f=incolumn(h:$header;runs:@$prun):bool{
+  if(runs.len==0){
+    <false
+  };
+  <runs.get(0).left>=h.descx-2.0*h.tol && runs.get(runs.len-1).right<=h.cols.get(0).left+h.tol
+};
+
+f=reject(file:str;filekind:str;page:i64;line:i64;reason:str):$rejectedrow{
+  <$rejectedrow{loc:$sourceloc{file:file;filekind:filekind;sheet:"";page:page;line:line;column:0;x:0.0;y:0.0;w:0.0;h:0.0};reason:reason;fieldcount:0;expected:0}
+};
+
+(* ── Stated balances ───────────────────────────────────────────────────────────── *)
+
+(* The token after label in text: past any ':', ' ' and '$', up to the next space. *)
+f=valueafter(text:str;label:str):str{
+  let at=str.indexof(str.upper(text);label);
+  if(at<0){
+    <""
+  };
+  let k=mut.at+label.len;
+  lp(let lv=0;k<text.len;lv=lv){
+    let c=str.charcode(text;k);
+    if(c==58 || c==32 || c==36){
+      k=k+1
+    }el{
+      lv=1;
+      k=k+text.len
+    }
+  };
+  let start=at+label.len;
+  let rest=sliceor(text;start;text.len;"");
+  let skipped=str.trim(str.replace(str.replace(rest;":";" ");"$";" "));
+  let sp=str.indexof(skipped;" ");
+  if(sp<0){
+    <skipped
+  };
+  <sliceor(skipped;0;sp;skipped)
+};
+
+f=statedfrom(line:$pline;label:str;path:str;file:str;filekind:str;page:i64):$statedbalance{
+  lp(let k=0;k<line.runs.len;k=k+1){
+    let r=line.runs.get(k);
+    if(str.contains(str.upper(r.text);label)){
+      let inrun=valueafter(r.text;label);
+      let src=if(inrun.len==0 && k+1<line.runs.len){line.runs.get(k+1)}el{r};
+      let text=if(inrun.len==0){str.trim(src.text)}el{inrun};
+      let j=$joined{text:text;conf:src.conf;x:src.ox;y:src.oy;w:src.ow;h:src.oh;n:1};
+      let raw=fieldof(j;"amount";0;path;file;filekind;page;line.num);
+      let c=parsecents(text);
+      <$statedbalance{found:c.ok;cents:c.v;raw:raw}
+    }
+  };
+  <ft.nobalance()
+};
+
+(* ── One page ──────────────────────────────────────────────────────────────────── *)
+
+f=pageruns(runs:@$posrun;page:i64;s:f64):@$prun{
+  let out=mut.@();
+  lp(let k=0;k<runs.len;k=k+1){
+    let r=runs.get(k);
+    if(r.page==page){
+      out=out.push(deskew(r;s))
+    }
+  };
+  <out
+};
+
+f=dopage(acc:$acc;runs:@$posrun;page:i64;path:str;file:str;filekind:str):$acc{
+  let ai=findanchor(runs;page);
+  if(ai<0){
+    let rj=acc.rejected.push(reject(file;filekind;page;0;"no column header (date, description and an amount column) on this page"));
+    <$acc{rows:acc.rows;rejected:rj;opening:acc.opening;closing:acc.closing;tables:acc.tables;split:acc.split;signed:acc.signed;headerline:acc.headerline}
+  };
+  let anchor=runs.get(ai);
+  let s=estimateskew(runs;page;anchor);
+  let tol=0.5*anchor.h;
+  let lines=grouplines(pageruns(runs;page;s);tol);
+  let hy=deskew(anchor;s).yc;
+  let h=mut.noheader();
+  let hline=mut.0;
+  lp(let k=0;k<lines.len;k=k+1){
+    let ln=lines.get(k);
+    if(!h.found && math.abs(ln.y-hy)<=tol){
+      h=readheader(ln;tol);
+      hline=ln.num
+    }
+  };
+  if(!h.found){
+    let rj=acc.rejected.push(reject(file;filekind;page;0;"no column header (date, description and an amount column) on this page"));
+    <$acc{rows:acc.rows;rejected:rj;opening:acc.opening;closing:acc.closing;tables:acc.tables;split:acc.split;signed:acc.signed;headerline:acc.headerline}
+  };
+  let rows=mut.acc.rows;
+  let rejected=mut.acc.rejected;
+  let opening=mut.acc.opening;
+  let closing=mut.acc.closing;
+  let pending=mut.ft.absentfield();
+  let row=mut.$rawrow{loc:ft.noloc();cells:@();date:ft.absentfield();description:ft.absentfield();amount:ft.absentfield();debit:ft.absentfield();credit:ft.absentfield();balance:ft.absentfield();currency:ft.absentfield()};
+  let open=mut.false;
+  let lasty=mut.0.0;
+  let reach=1.25*rowspacing(h;lines);
+  lp(let k=0;k<lines.len;k=k+1){
+    let ln=lines.get(k);
+    if(ln.y>h.y+tol){
+      if(!opening.found && opening.raw.path.len==0){
+        opening=statedfrom(ln;"OPENING BALANCE";path;file;filekind;page)
+      };
+      if(!closing.found && closing.raw.path.len==0){
+        closing=statedfrom(ln;"CLOSING BALANCE";path;file;filekind;page)
+      }
+    }el if(ln.y<h.y-tol){
+      let dj=joinruns(runsinzone(h;ln;"date"));
+      let druns=runsinzone(h;ln;"description");
+      let desc=fieldof(joinruns(druns);"description";2;path;file;filekind;page;ln.num);
+      let debit=fieldof(joinruns(runsinzone(h;ln;"debit"));"amount";colof(h;"debit");path;file;filekind;page;ln.num);
+      let credit=fieldof(joinruns(runsinzone(h;ln;"credit"));"amount";colof(h;"credit");path;file;filekind;page;ln.num);
+      let amount=fieldof(joinruns(runsinzone(h;ln;"amount"));"amount";colof(h;"amount");path;file;filekind;page;ln.num);
+      let balance=fieldof(joinruns(runsinzone(h;ln;"balance"));"amount";colof(h;"balance");path;file;filekind;page;ln.num);
+      let hasamount=present(debit) || present(credit) || present(amount) || present(balance);
+      if(dj.n>0 && (hasamount || startsdigit(dj.text))){
+        if(open){
+          rows=rows.push(withcells(row))
+        };
+        let all=joinruns(ln.runs);
+        let rloc=$sourceloc{file:file;filekind:filekind;sheet:"";page:page;line:ln.num;column:0;x:all.x;y:all.y;w:all.w;h:all.h};
+        row=$rawrow{loc:rloc;cells:@();date:fieldof(dj;"date";1;path;file;filekind;page;ln.num);description:desc;amount:amount;debit:debit;credit:credit;balance:balance;currency:ft.absentfield()};
+        open=true;
+        lasty=ln.y
+      }el if(hasamount){
+        if(open){
+          rows=rows.push(withcells(row))
+        };
+        open=false;
+        rejected=rejected.push(reject(file;filekind;page;ln.num;"a line with an amount and no date: a carried or brought forward balance, not a transaction"))
+      }el if(open && dj.n==0 && incolumn(h;druns) && lasty-ln.y<=reach){
+        row=continued(row;desc);
+        lasty=ln.y
+      }el if(open){
+        rejected=rejected.push(reject(file;filekind;page;ln.num;"a text line with no date, set apart from the description above it"))
+      }el{
+        rejected=rejected.push(reject(file;filekind;page;ln.num;"a text line with no date and no transaction above it"))
+      }
+    }
+  };
+  if(open){
+    rows=rows.push(withcells(row))
+  };
+  let hl=if(acc.tables==0){hline}el{acc.headerline};
+  <$acc{rows:rows;rejected:rejected;opening:opening;closing:closing;tables:acc.tables+1;split:acc.split || colof(h;"debit")>0 || colof(h;"credit")>0;signed:acc.signed || colof(h;"amount")>0;headerline:hl}
+};
+
+(* ── The whole document ────────────────────────────────────────────────────────── *)
+
+f=failedresult(file:str;filekind:str;error:str):$importresult{
+  <$importresult{file:file;filekind:filekind;ok:false;error:error;mapping:ft.emptymapping();rows:@();rejected:@();opening:ft.nobalance();closing:ft.nobalance()}
+};
+
+(* runs from pages 1..npages; path is "pdftext" or "ocr", filekind "pdf" or "image". The
+   mapping is a description of what was found, not a proposal: PDF and OCR rows are filled
+   directly, so no column index applies, and the date format is left for MK21.3 to decide. *)
+f=layout(runs:@$posrun;npages:i64;path:str;file:str;filekind:str):$importresult{
+  let acc=mut.$acc{rows:@();rejected:@();opening:ft.nobalance();closing:ft.nobalance();tables:0;split:false;signed:false;headerline:0};
+  lp(let p=1;p<=npages;p=p+1){
+    acc=dopage(acc;runs;p;path;file;filekind)
+  };
+  if(acc.tables==0){
+    <failedresult(file;filekind;"no transaction table was found: no page has a date, description and amount column header")
+  };
+  let style=if(acc.split){"split"}el{if(acc.signed){"signed"}el{""}};
+  let e=ft.emptymapping();
+  let mp=$columnmapping{date:e.date;description:e.description;amount:e.amount;debit:e.debit;credit:e.credit;balance:e.balance;currency:e.currency;amountstyle:style;dateformat:"";headerline:acc.headerline;confirmed:false};
+  <$importresult{file:file;filekind:filekind;ok:true;error:"";mapping:mp;rows:acc.rows;rejected:acc.rejected;opening:acc.opening;closing:acc.closing}
+};

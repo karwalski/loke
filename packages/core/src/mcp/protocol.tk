@@ -1,15 +1,20 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.mcp.protocol;
 
 i=json:std.json;
+i=jx:shared.jsonobj;
 i=str:std.str;
 i=t:shared.types;
 
+(* `id` is the id read as a number, kept for callers that only ever send numbers. `idraw` is
+   what a reply must echo (F10.60): the id's raw JSON text, a number or a string exactly as the
+   client wrote it, or "" when the request carried no id, which makes it a notification. *)
 t=$jsonrpcrequest{
   jsonrpc:str;
   id:i64;
+  idraw:str;
   method:str;
   paramsraw:str
 };
@@ -35,31 +40,78 @@ t=$toolresult{
   iserror:bool
 };
 
-f=buildrequestfromobj(obj:i64):$jsonrpcrequest{
-  let id=json.i64(obj;"id");
-  let method=json.str(obj;"method");
-  let paramsraw=json.enc(json.getval(obj;"params"));
+(* `obj:$jsonval`, not `obj:i64`. The caller binds it from `json.dec`, so it always was one; the
+   i64 declaration worked because a one-field struct and a handle share an ABI (T-23).
+
+   `paramsraw` used to be `json.enc(json.getval(obj;"params"))`. `json.getval` is one of
+   std.json's untyped `(i64,i64)->i64` helpers and `json.enc` takes a `str`, so that rendered
+   the HANDLE — every MCP request reached the tool layer with its params replaced by a decimal
+   pointer value, and no tool call carrying arguments could ever have worked.
+   `jx.valueraw` returns the raw JSON text of the value, whether it is an object, an array or
+   null, which is what a params field has to carry for the tool layer to decode it. *)
+f=buildrequestfromobj(obj:$jsonval):$jsonrpcrequest{
+  let id=mt json.i64(obj;"id"){$ok:okv okv;$err:errv 0};
+  let method=mt json.str(obj;"method"){$ok:okv okv;$err:errv ""};
+  let paramsraw=jx.valueraw(obj;"params");
   <$jsonrpcrequest{
     jsonrpc:"2.0";
     id:id;
+    idraw:idtext(jx.rawvalue(obj;"id"));
     method:method;
     paramsraw:paramsraw
   }
 };
 
+(* F10.60. JSON-RPC 2.0 allows a string, a number or null as an id, and the reply must carry
+   the same one. `id` above is read with json.i64, so a string id ("abc") and an absent one
+   (a notification) both read as 0, and the server answered them as id 0: a client matching
+   replies by id never saw its answer, and a notification, which must get no reply, got one.
+   This keeps the raw text when it is a string, a number or null, and answers "" for an
+   absent id. Anything else (an object, an array) is not a valid id and reads as "null",
+   which is what JSON-RPC says to answer when the id cannot be determined. *)
+f=idtext(raw:str):str{
+  let v=str.trim(raw);
+  if(str.len(v)==0){ <"" }el{};
+  let c=str.charat(v;0);
+  if(c==34){ <v }el{};
+  if(c==45){ <v }el{};
+  if(c>=48 && c<=57){ <v }el{};
+  <"null"
+};
+
+(* A request with no id is a notification: the server acts on it and sends nothing back. *)
+f=isnotification(r:$jsonrpcrequest):bool{
+  <str.len(r.idraw)==0
+};
+
+(* The id field's text for a reply: the request's raw id, or null when there was none. *)
+f=replyid(idraw:str):str{
+  if(str.len(idraw)==0){ <"null" }el{};
+  <idraw
+};
+
+(* These two take the request's raw id (`idraw`) rather than an i64. okresponse and
+   errorresponse below keep their i64 id for the broker, which does not answer a parsed
+   request. *)
+f=okresponseraw(idraw:str;resultjson:str):str{
+  <"{\"jsonrpc\":\"2.0\",\"id\":\(replyid(idraw)),\"result\":\(resultjson)}"
+};
+
+f=errorresponseraw(idraw:str;code:i32;msg:str):str{
+  <"{\"jsonrpc\":\"2.0\",\"id\":\(replyid(idraw)),\"error\":{\"code\":\(str.fromint(code)),\"message\":\(jx.escape(msg))}}"
+};
+
 f=parserequest(raw:str):$jsonrpcrequest!$lokeerr{
-  let parsed=json.dec(raw);
-  mt parsed {
-    $jsonerr:e $networkerr(str.concat("parse_request: invalid JSON: ";raw));
-    $ok:obj $ok(buildrequestfromobj(obj))
+  <mt json.dec(raw) {
+    $ok:obj $ok(buildrequestfromobj(obj));
+    $jsonerr:e $networkerr(str.concat("parse_request: invalid JSON: ";raw))
   }
 };
 
 f=okresponse(id:i64;resultjson:str):str{
-  let idstr=str.fromint(id);
-  let p1=str.concat("{\"jsonrpc\":\"2.0\",\"id\":";idstr);
+  let p1=str.concat("{\"jsonrpc\":\"2.0\",\"id\":";str.fromint(id));
   let p2=str.concat(p1;",\"result\":");
-  <str.concat(p2;str.concat(resultjson;"}"))
+  <"\(p2)\(resultjson)}"
 };
 
 f=errorresponse(id:i64;code:i32;msg:str):str{
@@ -68,21 +120,27 @@ f=errorresponse(id:i64;code:i32;msg:str):str{
   let p1=str.concat("{\"jsonrpc\":\"2.0\",\"id\":";idstr);
   let p2=str.concat(p1;",\"error\":{\"code\":");
   let p3=str.concat(p2;codestr);
-  let p4=str.concat(p3;",\"message\":\"");
-  let p5=str.concat(p4;msg);
-  <str.concat(p5;"\"}}")
+  (* jx.escape, because `msg` used to be concatenated between two literal quote characters
+     with no escaping at all. Any message containing a quote broke the envelope and the client
+     saw a JSON parse error instead of the diagnosis — and a provider error message, which is
+     the commonest thing to end up in here, routinely quotes the offending value. jx.escape
+     supplies the surrounding quotes, so the literals around it are gone. *)
+  let p4=str.concat(p3;",\"message\":");
+  let p5=str.concat(p4;jx.escape(msg));
+  <str.concat(p5;"}}")
 };
 
+(* X4b.9: every string goes through jx.escape. These builders replaced only `"`, so a
+   backslash in tool output was read as the start of an escape (`C:\tmp` came back as `C:tmp`)
+   and a newline went into the JSON string raw, which a strict MCP client rejects. Tool output
+   is code, paths and stack traces, so both occur all the time. jx.escape returns the string
+   WITH its quotes. *)
 f=toolresultok(text:str):str{
-  let escaped=str.replace(text;"\"";"\\\"");
-  let p1=str.concat("{\"content\":[{\"type\":\"text\",\"text\":\"";escaped);
-  <str.concat(p1;"\"}]}")
+  <"{\"content\":[{\"type\":\"text\",\"text\":\(jx.escape(text))}]}"
 };
 
 f=toolresulterr(msg:str):str{
-  let escaped=str.replace(msg;"\"";"\\\"");
-  let p1=str.concat("{\"content\":[{\"type\":\"text\",\"text\":\"";escaped);
-  <str.concat(p1;"\"}],\"isError\":true}")
+  <"{\"content\":[{\"type\":\"text\",\"text\":\(jx.escape(msg))}],\"isError\":true}"
 };
 
 f=toolslistresult(tools:@$mcptool):str{
@@ -91,20 +149,14 @@ f=toolslistresult(tools:@$mcptool):str{
   let items=mut."";
   lp(let lv=0;true;lv=lv){
     if(!(i<count)){
-      <str.concat("{\"tools\":[";str.concat(items;"]}"))
+      <"{\"tools\":[\(items)]}"
     }el{
       let tool=tools.get(i);
-      let nameescaped=str.replace(tool.name;"\"";"\\\"");
-      let descescaped=str.replace(tool.description;"\"";"\\\"");
-      let entryp1=str.concat("{\"name\":\"";nameescaped);
-      let entryp2=str.concat(entryp1;"\",\"description\":\"");
-      let entryp3=str.concat(entryp2;descescaped);
-      let entryp4=str.concat(entryp3;"\",\"inputSchema\":");
-      let entry=str.concat(entryp4;str.concat(tool.inputschema;"}"));
-      if(i=0){
+      let entry="{\"name\":\(jx.escape(tool.name)),\"description\":\(jx.escape(tool.description)),\"inputSchema\":\(tool.inputschema)}";
+      if(i==0){
         items=entry
       }el{
-        items=str.concat(items;str.concat(",";entry))
+        items="\(items),\(entry)"
       };
       i=i+1
     }
@@ -112,10 +164,5 @@ f=toolslistresult(tools:@$mcptool):str{
 };
 
 f=initresponse(servername:str;version:str):str{
-  let nameescaped=str.replace(servername;"\"";"\\\"");
-  let verescaped=str.replace(version;"\"";"\\\"");
-  let p1=str.concat("{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"";nameescaped);
-  let p2=str.concat(p1;"\",\"version\":\"");
-  let p3=str.concat(p2;verescaped);
-  <str.concat(p3;"\"}}")
+  <"{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\(jx.escape(servername)),\"version\":\(jx.escape(version))}}"
 };

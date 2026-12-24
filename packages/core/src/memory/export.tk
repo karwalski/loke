@@ -1,20 +1,22 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.memory.export;
 
 
 
 
-i=memtypes:core.memory.types;
 i=db:std.db;
-i=fs:std.fs;
+i=fs:std.file;
 i=str:std.str;
 i=log:shared.log;
 i=json:std.json;
+i=jx:shared.jsonobj;
+i=s:core.storage.db;
+i=ty:shared.types;
 
 t=$exportformat{
-  $json:i64;
+  $jsonval:i64;
   $csv:i64;
   $markdown:i64};
 
@@ -29,106 +31,133 @@ t=$memoryexport{
 
 f=csvescape(s:str):str{
   let escaped=str.replace(s;"\"";  "\"\"");
-  <str.concat("\"";str.concat(escaped;"\""))
+  <"\"\(escaped)\""
 };
 
 
 
 f=formatmemorymd(id:str;content:str;tags:str;score:f32;ts:i64):str{
-  let header=str.concat("## ";str.concat(id;"
-"));
-  let metatags=str.concat("**Tags:** ";str.concat(tags;"
-"));
-  let metascore=str.concat("**Score:** ";str.concat(str.fromfloat(score);"
-"));
-  let metats=str.concat("**Timestamp:** ";str.concat(str.fromint(ts);"
-"));
-  let body=str.concat("
-";str.concat(content;"
-
----
-
-"));
-  <str.concat(header;str.concat(metatags;str.concat(metascore;str.concat(metats;body))))
+  let header="## \(id)\n";
+  let metatags="**Tags:** \(tags)\n";
+  let metascore="**Score:** \(str.fromfloat(score))\n";
+  let metats="**Timestamp:** \(str.fromint(ts))\n";
+  let body="\n\(content)\n\n---\n\n";
+  <"\(header)\(metatags)\(metascore)\(metats)\(body)"
 };
 
 
-f=rowtojson(row:i64):str{
-  let id=csvescape(json.str(row;"id"));
-  let wing=json.str(row;"wing");
-  let hall=json.str(row;"hall");
-  let room=json.str(row;"room");
-  let role=json.str(row;"role");
-  let content=json.str(row;"content");
-  let tags=json.str(row;"tags");
-  let score=json.getfloat(row;"score");
-  let ts=json.i64(row;"created_at");
-  
-  let obj=str.concat("{");
-  let obj=str.concat(obj;str.concat("\"id\":";str.concat(csvescape(json.str(row;"id"));",")));
-  let obj=str.concat(obj;str.concat("\"wing\":";str.concat(csvescape(wing);",")));
-  let obj=str.concat(obj;str.concat("\"hall\":";str.concat(csvescape(hall);",")));
-  let obj=str.concat(obj;str.concat("\"room\":";str.concat(csvescape(room);",")));
-  let obj=str.concat(obj;str.concat("\"role\":";str.concat(csvescape(role);",")));
-  let obj=str.concat(obj;str.concat("\"content\":";str.concat(csvescape(content);",")));
-  let obj=str.concat(obj;str.concat("\"tags\":";str.concat(csvescape(tags);",")));
-  let obj=str.concat(obj;str.concat("\"score\":";str.concat(str.fromfloat(score);",")));
-  let obj=str.concat(obj;str.concat("\"created_at\":";str.concat(str.fromint(ts);"}")));
+(* score is read with core.storage.db's rowf64hundredths, not json.getfloat: a $dbrow is
+   not a JSON object, so json.getfloat returned 0 and every exported memory carried
+   score 0.0 whatever its real weight. The other columns here already used the row
+   accessors. *)
+(* ── JSON escaping, and why not json.enc ─────────────────────────────────────────
+   These seven string fields were escaped with `csvescape`, which DOUBLES a quote:
+   `he said "hi"` became `"he said ""hi"""`, which is correct for CSV and invalid JSON. Every
+   JSON export of a memory whose content held a double quote was unparseable — and an
+   assistant reply is about the likeliest place in this product to find one. `rowtocsv2` below
+   is where csvescape belongs and still uses it; it was used here, presumably, because it was
+   the escaper already in the file.
+
+   `json.enc` is the obvious replacement and does not work here, and I cannot say why.
+   Measured, by swapping it in for exactly these seven fields: three assertions in
+   tests/unit/memory/test_export.tk that had been PASSING went red — the export carried
+   neither the id, nor the content, nor the tags — while `validjson` stayed green, so the
+   output remained well-formed and empty.
+
+   What that is NOT: `json.enc` is correct on an ordinary string, and it is correct on a
+   result-typed one. Probed directly at 0b0bc4e, `json.enc(str.slice("hello";0;5))` — a bare
+   `str!SliceErr` where a `str` is wanted — and the same expression with the result matched and
+   unwrapped both returned the 7 characters `"hello"`. So the first explanation I wrote here,
+   that a stdlib function cannot read a `db.rowstr` result, is **false** and has been removed
+   rather than left to mislead the next reader. The cause is specific to values coming out of
+   `db.rowstr` and is not established.
+
+   Rather than guess at that boundary, every string field is escaped with
+   `shared.jsonobj.escape`, the project's one escaper (backslash first, then quote, newline,
+   CR, tab, and every other control character as \u00XX; it returns the value quoted).
+   F10.47: this file kept a one-line local `jsonescape` wrapping it, the same name as the
+   broken escaper F10.45 removed from core.governance.trace, so the wrapper is gone and the
+   fields call `jx.escape` directly. tests/unit/memory/test_export_strict.tk hands the file
+   `exportall` writes to Python's strict UTF-8 decode and `json.loads` and compares every
+   field with the value stored. *)
+
+
+f=rowtojson(row:$dbrow):str{
+  let id=db.rowstr(row;"id");
+  let wing=db.rowstr(row;"wing");
+  let hall=db.rowstr(row;"hall");
+  let room=db.rowstr(row;"room");
+  let role=db.rowstr(row;"role");
+  let content=db.rowstr(row;"content");
+  let tags=db.rowstr(row;"tags");
+  let score=(s.rowf64hundredths(row;"score") as f64) / 100.0;
+  let ts=db.rowi64(row;"created_at");
+
+  let obj="{";
+  let obj="\(obj)\"id\":\(jx.escape(id)),";
+  let obj="\(obj)\"wing\":\(jx.escape(wing)),";
+  let obj="\(obj)\"hall\":\(jx.escape(hall)),";
+  let obj="\(obj)\"room\":\(jx.escape(room)),";
+  let obj="\(obj)\"role\":\(jx.escape(role)),";
+  let obj="\(obj)\"content\":\(jx.escape(content)),";
+  let obj="\(obj)\"tags\":\(jx.escape(tags)),";
+  let obj="\(obj)\"score\":\(str.fromfloat(score)),";
+  (* M1.7f: the sensitivity travels with the memory, so an import can restore it. *)
+  let obj=str.concat(obj;"\"sensitivity\":\(jx.escape(db.rowstr(row;"sensitivity"))),");
+  let obj="\(obj)\"created_at\":\(str.fromint(ts))}";
   <obj
 };
 
 
-f=buildcontentjson(rows:i64):str{
+f=buildcontentjson(rows:@$dbrow):str{
   let lines=mut.@();
   lp(let ri=0;ri<rows.len;ri=ri+1){
-    let row=rows.get(ri);
-    lines=lines.push(str.concat("  ";rowtojson(row)))
+    lines=lines.push(str.concat("  ";rowtojson(rows.get(ri))))
   };
-  <str.concat("[";str.concat(str.join(lines;",");"]"))
+  <str.concat("[";str.concat(str.join(",";lines);"]"))
 };
 
-f=rowtocsv2(row:i64):str{
-  let r=mut.csvescape(json.str(row;"id"));
-  r=str.concat(r;str.concat(",";csvescape(json.str(row;"wing"))));
-  r=str.concat(r;str.concat(",";csvescape(json.str(row;"hall"))));
-  r=str.concat(r;str.concat(",";csvescape(json.str(row;"room"))));
-  r=str.concat(r;str.concat(",";csvescape(json.str(row;"role"))));
-  r=str.concat(r;str.concat(",";csvescape(json.str(row;"content"))));
-  r=str.concat(r;str.concat(",";csvescape(json.str(row;"tags"))));
-  r=str.concat(r;str.concat(",";str.fromfloat(json.getfloat(row;"score"))));
-  r=str.concat(r;str.concat(",";str.fromint(json.i64(row;"created_at"))));
-  <r
+f=rowtocsv2(row:$dbrow):str{
+  let id=db.rowstr(row;"id");
+  let wing=db.rowstr(row;"wing");
+  let hall=db.rowstr(row;"hall");
+  let room=db.rowstr(row;"room");
+  let role=db.rowstr(row;"role");
+  let content=db.rowstr(row;"content");
+  let tags=db.rowstr(row;"tags");
+  let score=(s.rowf64hundredths(row;"score") as f64) / 100.0;
+  let ts=db.rowi64(row;"created_at");
+  <"\(csvescape(id)),\(csvescape(wing)),\(csvescape(hall)),\(csvescape(room)),\(csvescape(role)),\(csvescape(content)),\(csvescape(tags)),\(str.fromfloat(score)),\(str.fromint(ts))"
 };
 
-f=buildcontentcsv(rows:i64):str{
+f=buildcontentcsv(rows:@$dbrow):str{
   let header="\"id\",\"wing\",\"hall\",\"room\",\"role\",\"content\",\"tags\",\"score\",\"created_at\"";
   let datalines=mut.@();
   lp(let ri=0;ri<rows.len;ri=ri+1){
-    let row=rows.get(ri);
-    datalines=datalines.push(rowtocsv2(row))
+    datalines=datalines.push(rowtocsv2(rows.get(ri)))
   };
-  <str.concat(header;str.concat("\n";str.join(datalines;"\n")))
+  <str.concat(header;str.concat("\n";str.join("\n";datalines)))
 };
 
-f=buildcontentmd(rows:i64):str{
+f=buildcontentmd(rows:@$dbrow):str{
   let title="# Memory Palace Export\n\n";
   let blocks=mut.@();
   lp(let ri=0;ri<rows.len;ri=ri+1){
-    let row=rows.get(ri);
+    let row:$dbrow=rows.get(ri);
     blocks=blocks.push(formatmemorymd(
-      json.str(row;"id");
-      json.str(row;"content");
-      json.str(row;"tags");
-      json.getfloat(row;"score");
-      json.i64(row;"created_at")
+      db.rowstr(row;"id");
+      db.rowstr(row;"content");
+      db.rowstr(row;"tags");
+      ((s.rowf64hundredths(row;"score") as f64) / 100.0) as f32;
+      db.rowi64(row;"created_at")
     ))
   };
-  <str.concat(title;str.join(blocks;""))
+  <str.concat(title;str.join("";blocks))
 };
 
-f=buildcontent(rows:i64;format:$exportformat):str{
-  mt format {
-    $json:v buildcontentjson(rows);
+f=buildcontent(rows:@$dbrow;format:$exportformat):str{
+  <mt format {
+    $jsonval:v buildcontentjson(rows);
     $csv:v buildcontentcsv(rows);
     $markdown:v buildcontentmd(rows)
   }
@@ -136,28 +165,29 @@ f=buildcontent(rows:i64;format:$exportformat):str{
 
 
 f=formatlabel(format:$exportformat):str{
-  mt format {
-    $json:v "json";
+  <mt format {
+    $jsonval:v "json";
     $csv:v "csv";
     $markdown:v "markdown"
   }
 };
 
 
+(* M1.7e. memory_drawers.created_at holds two representations: epoch seconds (storedrawer,
+   M1.7a, and importjson) and older datetime TEXT. Both queries below normalise it to epoch
+   seconds, using the expression decay.sweepsql uses (M1.7c). Before this, every export
+   read the TEXT with db.rowi64, which is strtoll, so each drawer was exported as `2026`,
+   and exportrange compared TEXT against digits, so its window meant nothing. *)
 f=exportall(palace:i64;outpath:str;format:$exportformat;now:i64):$memoryexport{
-  let rows=mt db.query(
-    palace.conn;
-    "SELECT md.id,md.wing,md.hall,md.room,md.role,md.content,md.created_at, COALESCE(ms.tags,'') as tags, COALESCE(ms.score,1.0) as score FROM memory_drawers md LEFT JOIN memory_scores ms ON md.id=ms.id ORDER BY md.created_at ASC"
-  ) {
+  let rows=mt db.many("SELECT md.id,md.wing,md.hall,md.room,md.role,md.content,CASE WHEN md.created_at<>'' AND md.created_at NOT GLOB '*[^0-9]*' THEN CAST(md.created_at AS INTEGER) ELSE CAST(strftime('%s',md.created_at) AS INTEGER) END AS created_at,md.sensitivity, COALESCE(ms.tags,'') as tags, COALESCE(ms.score,1.0) as score FROM memory_drawers md LEFT JOIN memory_scores ms ON md.id=ms.id ORDER BY 7 ASC";@()) {
     $ok:rows rows;
     $err:v @()
   };
-  if(rows.len = 0){
+  if(rows.len == 0){
     log.warn("export_all: db query failed";"export";"system");
     <$memoryexport{count:0;path:outpath;format:formatlabel(format);ts:now}
   }el{};
-  let content=buildcontent(rows;format);
-  let writeok=mt fs.write(outpath;content) {
+  let writeok=mt fs.write(outpath;buildcontent(rows;format)) {
     $ok:v true;
     $err:v false
   };
@@ -165,28 +195,23 @@ f=exportall(palace:i64;outpath:str;format:$exportformat;now:i64):$memoryexport{
     log.warn(str.concat("export write failed: ";outpath);"export";"system");
     <$memoryexport{count:0;path:outpath;format:formatlabel(format);ts:now}
   }el{};
-  log.info(str.concat("exported ";str.concat(str.fromint(rows.len);str.concat(" memories to: ";outpath)));"export";"system");
-  <$memoryexport{count:rows.len;path:outpath;format:formatlabel(format);ts:now}
+  log.info("exported \(str.fromint(rows.len)) memories to: \(outpath)";"export";"system");
+  <$memoryexport{count:rows.len as i32;path:outpath;format:formatlabel(format);ts:now}
 };
 
 
 f=exportrange(palace:i64;fromts:i64;tots:i64;outpath:str;format:$exportformat;now:i64):$memoryexport{
   let froms=str.fromint(fromts);
   let tos=str.fromint(tots);
-  let rows=mt db.queryparams(
-    palace.conn;
-    "SELECT md.id,md.wing,md.hall,md.room,md.role,md.content,md.created_at, COALESCE(ms.tags,'') as tags, COALESCE(ms.score,1.0) as score FROM memory_drawers md LEFT JOIN memory_scores ms ON md.id=ms.id WHERE md.created_at >= ? AND md.created_at <= ? ORDER BY md.created_at ASC";
-    @(froms;tos)
-  ) {
+  let rows=mt db.many("SELECT md.id,md.wing,md.hall,md.room,md.role,md.content,CASE WHEN md.created_at<>'' AND md.created_at NOT GLOB '*[^0-9]*' THEN CAST(md.created_at AS INTEGER) ELSE CAST(strftime('%s',md.created_at) AS INTEGER) END AS created_at,md.sensitivity, COALESCE(ms.tags,'') as tags, COALESCE(ms.score,1.0) as score FROM memory_drawers md LEFT JOIN memory_scores ms ON md.id=ms.id WHERE (CASE WHEN md.created_at<>'' AND md.created_at NOT GLOB '*[^0-9]*' THEN CAST(md.created_at AS INTEGER) ELSE CAST(strftime('%s',md.created_at) AS INTEGER) END) >= CAST(? AS INTEGER) AND (CASE WHEN md.created_at<>'' AND md.created_at NOT GLOB '*[^0-9]*' THEN CAST(md.created_at AS INTEGER) ELSE CAST(strftime('%s',md.created_at) AS INTEGER) END) <= CAST(? AS INTEGER) ORDER BY 7 ASC";@(froms;tos)) {
     $ok:rows rows;
     $err:v @()
   };
-  if(rows.len = 0){
+  if(rows.len == 0){
     log.warn("export_range: db query failed";"export";"system");
     <$memoryexport{count:0;path:outpath;format:formatlabel(format);ts:now}
   }el{};
-  let content=buildcontent(rows;format);
-  let writeok=mt fs.write(outpath;content) {
+  let writeok=mt fs.write(outpath;buildcontent(rows;format)) {
     $ok:v true;
     $err:v false
   };
@@ -194,64 +219,91 @@ f=exportrange(palace:i64;fromts:i64;tots:i64;outpath:str;format:$exportformat;no
     log.warn(str.concat("export_range write failed: ";outpath);"export";"system");
     <$memoryexport{count:0;path:outpath;format:formatlabel(format);ts:now}
   }el{};
-  log.info(str.concat("exported range ";str.concat(froms;str.concat(" to ";str.concat(tos;str.concat(": ";outpath)))));"export";"system");
-  <$memoryexport{count:rows.len;path:outpath;format:formatlabel(format);ts:now}
+  log.info("exported range \(froms) to \(tos): \(outpath)";"export";"system");
+  <$memoryexport{count:rows.len as i32;path:outpath;format:formatlabel(format);ts:now}
 };
 
 
 
 
+(* M1.7f. The sensitivity an imported memory is stored with. An export written before this
+   carried none, and a value that is not one of the four levels cannot be trusted. Either way
+   the memory is treated as CONFIDENTIAL and flagged, never as PUBLIC. A RESTRICTED memory
+   that came back PUBLIC and unflagged was invisible to "forget my personal data"
+   (privacy.forgetpii selects pii_flagged=1). Flagging a harmless memory costs little.
+   Missing a personal one is the defect this fixes. *)
+f=importsensitivity(given:str):str{
+  if(str.eq(given;"PUBLIC") || str.eq(given;"INTERNAL") || str.eq(given;"CONFIDENTIAL") || str.eq(given;"RESTRICTED")){
+    <given
+  }el{};
+  <"CONFIDENTIAL"
+};
+
+f=importitem(item:$jsonval):bool{
+  let id=jx.strvalue(item;"id";"");
+  if(str.len(id) == 0){
+    log.warn("import_json: skipped an element with no id";"export";"system");
+    <false
+  }el{};
+  let wing=jx.strvalue(item;"wing";"");
+  let hall=jx.strvalue(item;"hall";"");
+  let room=jx.strvalue(item;"room";"");
+  let role=jx.strvalue(item;"role";"");
+  let content=jx.strvalue(item;"content";"");
+  let tags=jx.strvalue(item;"tags";"");
+  let scores=jx.numtext(item;"score";"1.0");
+  let tss=jx.numtext(item;"created_at";str.fromint(ty.nowi64()));
+  let sens=importsensitivity(jx.strvalue(item;"sensitivity";""));
+  let pii=mut."0";
+  if(str.eq(sens;"CONFIDENTIAL") || str.eq(sens;"RESTRICTED")){ pii="1" }el{};
+  let insertok=mt db.exec("INSERT INTO memory_drawers (id,wing,hall,room,role,content,created_at,sensitivity) VALUES (?,?,?,?,?,?,?,?)";@(id;wing;hall;room;role;content;tss;sens)) {
+    $ok:v true;
+    $err:v false
+  };
+  if(insertok){
+    mt db.exec("INSERT OR IGNORE INTO memory_scores (id,tags,score,created_at,accessed_at,pii_flagged) VALUES (?,?,?,?,?,?)";@(id;tags;scores;tss;tss;pii)) {
+      $ok:v 0;
+      $err:v 0
+    };
+    <true
+  }el{
+    log.warn(str.concat("import_json: skipped duplicate id: ";id);"export";"system");
+    <false
+  }
+};
+
+(* LS1.1k — each element is read with the JSON accessors. Until 2026-09-24 this read
+   `json.parsearray` elements with `db.rowstr`, a ROW accessor; std.db declares the row
+   accessors `(i64,i64)->i64` under `gen:"abi"`, so nothing refused a JSON value and every
+   field came back empty — and the test that first ran it crashed. The file is wrapped in an
+   object so `json.arr`, the typed accessor, yields each element as a `$jsonval`; strings are
+   decoded by `shared.jsonobj.strvalue` because `json.str` loses escapes (T-47), and numbers
+   are bound as their JSON text.
+
+   The drawer INSERT is a plain INSERT, not OR IGNORE: an id already in the palace is a
+   duplicate and must not be counted as imported. The score row carries the file's
+   `created_at` (M1.7c), so the memory ages from when it was made, not from the import. *)
 f=importjson(palace:i64;path:str):i32{
   let raw=mt fs.read(path) {
     $ok:raw raw;
     $err:v ""
   };
-  if(str.len(raw) = 0){
+  if(str.len(raw) == 0){
     log.warn(str.concat("import_json: could not read file: ";path);"export";"system");
     <0 as i32
   }el{};
-  let items=mt json.parsearray(raw) {
-    $ok:items items;
-    $err:v @()
+  let items=mt json.arr($jsonval{raw:str.join("";@("{\"items\":";raw;"}"))};"items") {
+    $ok:a a;
+    $jsonerr:e @()
   };
-  if(items.len = 0){
+  if(items.len == 0){
     log.warn(str.concat("import_json: failed to parse JSON array from: ";path);"export";"system");
     <0 as i32
   }el{};
   let count=mut.0;
   lp(let ii=0;ii<items.len;ii=ii+1){
-    let item=items.get(ii);
-    let id=json.str(item;"id");
-    let wing=json.str(item;"wing");
-    let hall=json.str(item;"hall");
-    let room=json.str(item;"room");
-    let role=json.str(item;"role");
-    let content=json.str(item;"content");
-    let tags=json.str(item;"tags");
-    let scores=str.fromfloat(json.getfloat(item;"score"));
-    let tss=str.fromint(json.i64(item;"created_at"));
-    let insertok=mt db.execparams(
-      palace.conn;
-      "INSERT OR IGNORE INTO memory_drawers (id,wing,hall,room,role,content,created_at) VALUES (?,?,?,?,?,?,?)";
-      @(id;wing;hall;room;role;content;tss)
-    ) {
-      $ok:v true;
-      $err:v false
-    };
-    if(insertok){
-      mt db.execparams(
-        palace.conn;
-        "INSERT OR IGNORE INTO memory_scores (id,tags,score,accessed_at) VALUES (?,?,?,?)";
-        @(id;tags;scores;tss)
-      ) {
-        $ok:v void;
-        $err:v void
-      };
-      count=count + 1
-    }el{
-      log.warn(str.concat("import_json: skipped duplicate id: ";id);"export";"system")
-    }
+    if(importitem(items.get(ii))){ count=count + 1 }el{}
   };
-  log.info(str.concat("imported ";str.concat(str.fromint(count);" memories from JSON"));"export";"system");
+  log.info("imported \(str.fromint(count)) memories from JSON";"export";"system");
   <count
 };

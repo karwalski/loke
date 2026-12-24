@@ -1,0 +1,100 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=test.auth.oauthrequests;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=process:std.process;
+i=sh:shared.types;
+i=oauth:loke.core.auth.oauth;
+i=refresh:loke.core.auth.refresh;
+i=pkce:loke.core.auth.pkce;
+i=tstore:loke.core.auth.tokenstore;
+
+(* GA5.34 — what core.auth.oauth writes to loke's log, and how it encodes the authorise URL
+   and the token request.
+
+   beginauthorise logged the whole authorise URL, so the state (the CSRF secret the callback
+   is checked against) and the code challenge were in ~/.loke/loke.log. The query and the
+   form bodies were built from raw values, so a redirect URI, a scope list or a code holding
+   &, +, = or a space reached the server as something else.
+
+   The token requests go to scripts/lib/http_recorder.py on loopback and are judged by what
+   arrived. tests/integration/test_hosted_tls.tk drives the same functions over TLS and into
+   a throwaway keychain. The log is the one under this test's throwaway HOME. *)
+
+f=readfile(p:str):str{
+  <mt file.read(p) { $ok:v v; $err:e "" }
+};
+
+f=pause():i64{
+  let hd=mt process.spawn(@("sleep";"0.1")) { $ok:h h; $err:e 0 };
+  if(hd==0){}el{ process.wait(hd); };
+  <0
+};
+
+f=waitport(portfile:str):str{
+  let p=mut."";
+  lp(let k=0;k<100 && str.len(p)==0;k=k+1){
+    p=readfile(portfile);
+    if(str.len(p)==0){ pause() }el{}
+  };
+  <p
+};
+
+f=config(tokenurl:str):$oauthconfig{
+  <$oauthconfig{adapterid:"calendar-test";clientid:"client&id=1";authoriseurl:"https://auth.invalid/authorise";tokenurl:tokenurl;scopes:"read write+all";revokeurl:"";callbackport:8740}
+};
+
+f=notokens():$tokenset{
+  <$tokenset{accesstoken:"";refreshtoken:"";expiresat:0;scopes:""}
+};
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+  let hex:str=str.randhex(8);
+  let base="/tmp/loke_oauthreq_\(hex)";
+  let logp="\(base).log";
+  let rec=mt process.spawn(@("python3";"scripts/lib/http_recorder.py";logp;"\(base).port")) { $ok:h h; $err:e 0 };
+  let port=waitport("\(base).port");
+  if(t.assert(rec!=0 && str.len(port)>0;"the recorder came up")){pass=pass+1}el{fail=fail+1};
+  let cfg=config("http://127.0.0.1:\(port)/oauth/token");
+
+  (* ── The authorise URL ───────────────────────────────────────────────────── *)
+  if(t.asserteq(oauth.buildauthoriseurl(cfg;"st&ate";"chal=lenge";"http://localhost:8740/callback");"https://auth.invalid/authorise?response_type=code&client_id=client%26id%3d1&redirect_uri=http%3a%2f%2flocalhost%3a8740%2fcallback&scope=read%20write%2ball&state=st%26ate&code_challenge=chal%3dlenge&code_challenge_method=S256";"every value in the authorise query is encoded")){pass=pass+1}el{fail=fail+1};
+
+  (* ── The token requests ──────────────────────────────────────────────────── *)
+  let got=mt oauth.exchangecode(cfg;"co/de+1&x=2";"verifier~1";"http://localhost:8740/callback") {
+    $ok:v v;
+    $oautherr:e notokens()
+  };
+  if(t.asserteq(got.accesstoken;"recorder-access-token";"the exchange is answered")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(readfile(logp);"POST /oauth/token grant_type=authorization_code&code=co%2fde%2b1%26x%3d2&redirect_uri=http%3a%2f%2flocalhost%3a8740%2fcallback&client_id=client%26id%3d1&code_verifier=verifier~1");"every value in the token request arrived encoded")){pass=pass+1}el{fail=fail+1};
+  let rr=refresh.dorefresh(cfg.tokenurl;cfg.clientid;"re/fresh+1&x=2");
+  if(t.assert(rr.ok;"the refresh is answered")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(readfile(logp);"POST /oauth/token grant_type=refresh_token&refresh_token=re%2ffresh%2b1%26x%3d2&client_id=client%26id%3d1");"and every value in the refresh request")){pass=pass+1}el{fail=fail+1};
+
+  if(t.asserteq(oauth.revokeform("to/ken+1&x=2");"token=to%2fken%2b1%26x%3d2";"and the token in a revocation")){pass=pass+1}el{fail=fail+1};
+
+  (* ── The log ─────────────────────────────────────────────────────────────── *)
+  let auth=oauth.beginauthorise(cfg);
+  mt oauth.completeauthorise(cfg;auth;"forged-state-value";"callback-code-value") { $ok:v 0; $oautherr:e 0 };
+  let lokelog=readfile(sh.lokefile("loke.log"));
+  if(t.assert(str.contains(lokelog;"calendar-test");"the log names the adapter being authorised")){pass=pass+1}el{fail=fail+1};
+  (* "state=" too: the sanitiser redacts a digit run inside some states, which would hide the
+     rest of a logged one from the first test. *)
+  if(t.assert(str.len(auth.stateparam)>0 && !str.contains(lokelog;auth.stateparam) && !str.contains(lokelog;"state=");"THE STATE IS NOT IN THE LOG")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!str.contains(lokelog;auth.codeverifier) && !str.contains(lokelog;pkce.generatechallenge(auth.codeverifier));"nor the verifier or its challenge")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!str.contains(lokelog;"forged-state-value") && !str.contains(lokelog;"callback-code-value") && !str.contains(lokelog;"co/de+1") && !str.contains(lokelog;"co%2fde");"nor a callback's state or code")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!str.contains(lokelog;"recorder-access-token") && !str.contains(lokelog;"recorder-refresh-token") && !str.contains(lokelog;"re/fresh") && !str.contains(lokelog;"re%2ffresh");"nor a token")){pass=pass+1}el{fail=fail+1};
+
+  if(rec!=0){ process.kill(rec); process.wait(rec); }el{};
+  file.delete(logp);
+  file.delete("\(logp).bodies");
+  file.delete("\(logp).headers");
+  file.delete("\(base).port");
+  <fail
+};

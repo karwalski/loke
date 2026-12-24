@@ -1,14 +1,16 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.router.selector;
 
 
 
-i=t:shared.types;
 i=reg:core.models.registry;
+i=strat:core.router.strategy;
 i=str:std.str;
 i=log:shared.log;
+i=t:shared.types;
+i=cost:core.providers.cost;
 
 t=$selectioncriteria{
   task:$tasktype;
@@ -30,7 +32,7 @@ t=$selectionresult{
 
 
 f=providertostr(p:$provider):str{
-  mt p {
+  <mt p {
     $anthropic:v "anthropic" ;
     $openai:v "openai" ;
     $google:v "google" ;
@@ -45,28 +47,26 @@ f=providertostr(p:$provider):str{
 
 f=tolerancefromstr(s:str):$latencytolerance{
   if(str.eq(s;"patient")){
-    <$patient
+    <$latencytolerance{$patient:0}
+  }el if(str.eq(s;"background")){
+    <$latencytolerance{$background:0}
   }el{
-    if(str.eq(s;"background")){
-      <$background
-    }el{
-      <$instant
-    }
+    <$latencytolerance{$instant:0}
   }
 };
 
 
 f=tierfromtolerance(tolerance:$latencytolerance):$modeltier{
-  mt tolerance {
-    $instant:v $interactive ;
-    $patient:v $considered ;
-    $background:v $background 
+  <mt tolerance {
+    $instant:v $modeltier{$interactive:0} ;
+    $patient:v $modeltier{$considered:0} ;
+    $background:v $modeltier{$background:0} 
   }
 };
 
 
 f=tiertostr(tier:$modeltier):str{
-  mt tier {
+  <mt tier {
     $interactive:v "interactive" ;
     $considered:v "considered" ;
     $background:v "background" 
@@ -75,7 +75,7 @@ f=tiertostr(tier:$modeltier):str{
 
 
 f=senstostr(level:$sensitivitylevel):str{
-  mt level {
+  <mt level {
     $public:v "PUBLIC" ;
     $internal:v "INTERNAL" ;
     $confidential:v "CONFIDENTIAL" ;
@@ -84,6 +84,13 @@ f=senstostr(level:$sensitivitylevel):str{
 };
 
 
+(* The strategy that produced a reason is appended to it rather than woven into
+   buildreason, so the existing reason shape — which tests match on with str.contains — is
+   unchanged and the strategy is additional information rather than a different sentence. *)
+f=withstrategy(reason:str;stratname:str):str{
+  <"\(reason) [strategy: \(stratname)]"
+};
+
 f=buildreason(modelid:str;localonly:bool;sensitivitystr:str;tierstr:str):str{
   let localpart=mut."cloud-eligible (sensitivity: ";
   if(localonly){localpart="local-only (sensitivity: "}el{};
@@ -91,34 +98,86 @@ f=buildreason(modelid:str;localonly:bool;sensitivitystr:str;tierstr:str):str{
   let closepart=str.concat(senspart;", tier: ");
   let tierpart=str.concat(closepart;tierstr);
   let reasonmid=str.concat(tierpart;") => ");
-  let reason=str.concat(reasonmid;modelid);
-  <reason
+  <str.concat(reasonmid;modelid)
 };
 
 
 
 
-f=select(criteria:$selectioncriteria;registry:i64):$selectionresult!$lokeerr{
-  
-  let isrestricted=criteria.sensitivity=$restricted;
+(* LS1.1j / GA1.7 — selectmodel is the form a caller can trust; select cannot be.
+
+   select returned $selectionresult!$lokeerr. toke takes the FIRST arm of a match on a
+   result whose error side is a user-declared sum, whatever the value is (T-18), so no
+   caller of select could tell a chosen model from a failed selection. For
+   sensitivity-scored routing that is the worst failure available: a failed selection read
+   as a success names a garbage provider, and restricted data would be sent to whatever
+   endpoint that turned out to be. It is why nothing was ever wired to this function.
+
+   Worse than a wrong answer, in fact. Reading any field off the mis-bound value
+   segfaults rather than returning nonsense, verified with a probe this session. And
+   select had a second bug on top of T-18: its internal `mt` on reg.findbest was written
+   with the $lokeerr arm FIRST, so `foundok` was false even when a model had been found,
+   every path fell through, and select returned $err for EVERY input. Both halves of the
+   request path downstream of it were dead.
+
+   selectmodel answers with a plain struct. An empty modelid means "nothing was
+   selected", tested with isselected, and the reason string carries the message the
+   caller can log even though it cannot match on it. The capability lookup now goes
+   through reg.bestfortask, which is plain for the same reason. *)
+f=noselection(reason:str):$selectionresult{
+  <$selectionresult{
+    modelid:"";
+    provider:"";
+    reason:reason;
+    islocal:false;
+    estimatedcost:0.0;
+    tier:$modeltier{$interactive:0}
+  }
+};
+
+f=isselected(r:$selectionresult):bool{
+  <str.len(r.modelid)>0
+};
+
+(* X8.6 — selectmodelwith is selectmodel plus a named strategy.
+
+   docs/claims.md D3 advertised four router strategies — cheapest-adequate, fastest,
+   best-quality, local-first — and a grep for all four names returned zero matches. They
+   live in core.router.strategy now, and this is the selection path that applies them. The
+   four names are spelled once, in strat.strategyname, so the claim and the code cannot
+   drift apart again.
+
+   The safety logic is unchanged and comes FIRST, before any strategy is consulted: a
+   RESTRICTED request is forced local-only whatever the strategy asks for, and if no local
+   candidate meets the constraints it is refused rather than allowed to fall back to cloud.
+   A strategy chooses BETWEEN permitted models; it can never widen what is permitted. That
+   ordering is the whole safety property, so it is not a strategy arm.
+
+   Two things this path honours that the old one silently dropped: criteria.maxcostper1k,
+   which $selectioncriteria has always carried and which reg.bestfortask never read, and
+   the cheapest-adequate quality floor.
+
+   criteria.requiretools is STILL ignored, here and everywhere. $modelcapability carries a
+   supportstools flag and no selection path in this repository consults it, so a caller that
+   sets requiretools:true can be handed qwen2.5:7b, whose entry says supportstools:false.
+   That is a defect, not a design; it is recorded rather than quietly filtered, because
+   fixing it changes which model existing callers get and belongs in its own change. *)
+f=selectmodelwith(criteria:$selectioncriteria;registry:$registry;strategy:$routingstrategy):$selectionresult{
+
+  (* senseq, not ==: a sensitivity that arrived through $routingcriteria compares
+     unequal to a locally constructed $restricted (T-14). *)
+  let isrestricted=t.senseq(criteria.sensitivity;t.restricted());
   let localonly=mut.criteria.preferlocal;
   if(isrestricted){localonly=true}el{};
 
-  
   let tier=tierfromtolerance(criteria.tolerance);
+  let stratname=strat.strategyname(strategy);
 
-  
-  let found=reg.findbest(registry;criteria.task;localonly;tier);
-  let foundok=mt found {
-    $lokeerr:e false;
-    $ok:v true
-  };
-  if(foundok){
-    let cap=mt found { $ok:cap cap; $lokeerr:e 0 };
+  let found=strat.bestbystrategy(registry;criteria.task;localonly;tier;strategy;criteria.maxcostper1k);
+  if(reg.iscapability(found)){
+    let cap:$modelcapability=found;
     let providerstr=providertostr(cap.provider);
-    let sensstr=senstostr(criteria.sensitivity);
-    let tierstr=tiertostr(tier);
-    let reason=buildreason(cap.modelid;localonly;sensstr;tierstr);
+    let reason=withstrategy(buildreason(cap.modelid;localonly;senstostr(criteria.sensitivity);tiertostr(tier));stratname);
     log.info(reason;"selector";"");
     <$selectionresult{
       modelid:cap.modelid;
@@ -129,26 +188,23 @@ f=select(criteria:$selectioncriteria;registry:i64):$selectionresult!$lokeerr{
       tier:tier
     }
   }el{};
+
+  (* A cloud-eligible request that found nothing has nowhere left to look. Only a
+     local-only request has a fallback, and a RESTRICTED one must not take it. *)
   if(!localonly){
-    <$err($modelerr("selector: no model available for task"))
+    <noselection(withstrategy("selector: no model available for task";stratname))
   }el{};
   if(isrestricted){
-    <$err($modelerr("selector: no local model available for RESTRICTED sensitivity"))
+    <noselection(withstrategy("selector: no local model available for RESTRICTED sensitivity";stratname))
   }el{};
-  let retry=reg.findbest(registry;criteria.task;false;tier);
-  let retryok=mt retry {
-    $lokeerr:e2 false;
-    $ok:v true
+
+  let retry=strat.bestbystrategy(registry;criteria.task;false;tier;strategy;criteria.maxcostper1k);
+  if(reg.iscapability(retry)){}el{
+    <noselection(withstrategy("selector: no model available after cloud fallback";stratname))
   };
-  if(!retryok){
-    <$err($modelerr("selector: no model available after cloud fallback"))
-  }el{};
-  let cap2=mt retry { $ok:cap cap; $lokeerr:e 0 };
+  let cap2:$modelcapability=retry;
   let providerstr2=providertostr(cap2.provider);
-  let sensstr2=senstostr(criteria.sensitivity);
-  let tierstr2=tiertostr(tier);
-  let reason2=buildreason(cap2.modelid;false;sensstr2;tierstr2);
-  let cloudreason=str.concat("cloud fallback: ";reason2);
+  let cloudreason=withstrategy(str.concat("cloud fallback: ";buildreason(cap2.modelid;false;senstostr(criteria.sensitivity);tiertostr(tier)));stratname);
   log.info(cloudreason;"selector";"");
   <$selectionresult{
     modelid:cap2.modelid;
@@ -160,35 +216,43 @@ f=select(criteria:$selectioncriteria;registry:i64):$selectionresult!$lokeerr{
   }
 };
 
+(* best-quality is the ranking core.models.registry.bestfortask already applied — highest
+   qualityscore among the candidates that meet the tier's speed floor — so delegating here
+   with that strategy leaves every existing caller's outcome unchanged. *)
+f=selectmodel(criteria:$selectioncriteria;registry:$registry):$selectionresult{
+  <selectmodelwith(criteria;registry;strat.bestquality())
+};
+
+(* LS1.1j, completed 2026-09-27 — select, the $selectionresult!$lokeerr wrapper over
+   selectmodel, is gone. No production module called it; the one remaining use was the
+   T-18 witness in tests/unit/router/test_selection_outcome.tk, which now builds its own
+   result locally. New callers use selectmodel or selectmodelwith, and isselected. *)
 
 
 
-f=estimatecost(modelid:str;inputtokens:u32;outputtokens:u32;registry:i64):f64{
-  let found=reg.byid(registry;modelid);
-  let foundok=mt found {
-    $lokeerr:e false;
-    $ok:v true
-  };
-  if(!foundok){ <0.0 }el{};
-  let cap=mt found { $ok:c c; $lokeerr:e 0 };
+
+(* Three defects here, all found while converting select.
+
+   1. T-18 again. `foundok` read the FIRST arm of a match on reg.byid's result, which was
+      the $lokeerr arm, so foundok was false for every model that exists and estimatecost
+      returned 0.0 unconditionally. The lookup now goes through reg.capabilitybyid, which
+      answers with a plain struct.
+   2. `(inputtokens/1000) as f64` divided two u32s BEFORE the cast, so any request under a
+      thousand tokens costed at exactly zero — the cast was applied to an integer quotient
+      that was already 0. The cast now comes first.
+   3. T-20: an f64 RETURNED across a module boundary was corrupted. toke 3.1.0 fixed it
+      (B5), so estimatecost's f64 may be returned to another module, and
+      estimatecosthundredths, the integer form that existed only to cross one and had no
+      caller, is gone (LS1.1h).
+
+   LS1.1y: the rates are no longer held here. A model the registry has, hosted, is priced
+   by core.providers.cost, the one cost table, by its provider; this module used to carry a
+   copy that priced gpt-4o at $5 / $15 per million where the provider charges $2.50 / $10.
+   A model the registry does not have still costs 0.0: it cannot be selected, and a
+   fabricated figure for it would be worse than none. *)
+f=estimatecost(modelid:str;inputtokens:u32;outputtokens:u32;registry:$registry):f64{
+  let cap=reg.capabilitybyid(registry;modelid);
+  if(reg.iscapability(cap)){}el{ <0.0 };
   if(cap.local){ <0.0 }el{};
-  let costin=mut.0.001;
-  if(str.contains(modelid;"claude-3-5-sonnet")){costin=0.003}el{
-    if(str.contains(modelid;"claude-3-5-haiku")){costin=0.001}el{
-      if(str.contains(modelid;"gpt-4o-mini")){costin=0.00015}el{
-        if(str.contains(modelid;"gpt-4o")){costin=0.005}el{}
-      }
-    }
-  };
-  let costout=mut.0.003;
-  if(str.contains(modelid;"claude-3-5-sonnet")){costout=0.015}el{
-    if(str.contains(modelid;"claude-3-5-haiku")){costout=0.005}el{
-      if(str.contains(modelid;"gpt-4o-mini")){costout=0.0006}el{
-        if(str.contains(modelid;"gpt-4o")){costout=0.015}el{}
-      }
-    }
-  };
-  let inputcost=((inputtokens/1000) as f64)*costin;
-  let outputcost=((outputtokens/1000) as f64)*costout;
-  <inputcost+outputcost
+  <cost.calccost(cap.provider;modelid;inputtokens;outputtokens)
 };

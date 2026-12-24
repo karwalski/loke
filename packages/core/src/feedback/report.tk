@@ -1,5 +1,5 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.feedback.report;
 
@@ -9,8 +9,11 @@ m=core.feedback.report;
 i=t:shared.types;
 i=http:std.http;
 i=json:std.json;
+i=jx:shared.jsonobj;
 i=log:shared.log;
+i=reach:shared.reachability;
 i=str:std.str;
+i=u8:shared.utf8;
 
 t=$reporttype{
   name:str
@@ -34,14 +37,13 @@ f=typequality():str{ <"quality" };
 
 
 f=newreport(reporttype:str;description:str;steps:str;expected:str):$issuereport{
-  let id=str.hexid(8);
   <$issuereport{
-    id:id;
+    id:str.hexid(8);
     reporttype:reporttype;
     description:description;
     stepstoreproduce:steps;
     expected:expected;
-    version:"0.1.0";
+    version:"0.4.0";
     platform:"macOS";
     createdat:t.nowms()
   }
@@ -50,50 +52,30 @@ f=newreport(reporttype:str;description:str;steps:str;expected:str):$issuereport{
 
 f=formatgithubbody(r:$issuereport):str{
   let typeline=str.concat("**Type:** ";r.reporttype);
-  let metaline=str.concat(
-    str.concat("**Version:** ";r.version);
-    str.concat(" | **Platform:** ";r.platform)
-  );
+  let metaline="**Version:** \(r.version) | **Platform:** \(r.platform)";
   let descsection=str.concat("## Description
 ";r.description);
   let stepssection=str.concat("## Steps to Reproduce
 ";r.stepstoreproduce);
   let expectedsection=str.concat("## Expected Behaviour
 ";r.expected);
-  let footer="*Reported via loke feedback pipeline*";
-  <str.concat(
-    str.concat(
-      str.concat(
-        str.concat(
-          str.concat(
-            str.concat(
-              str.concat(
-                str.concat(typeline;"
-");
-                str.concat(metaline;"
-
-"));
-              str.concat(descsection;"
-
-"));
-            str.concat(stepssection;"
-
-"));
-          str.concat(expectedsection;"
-
-"));
-        "---
-");
-      footer)
-    ;"")
+  <"\(typeline)\n\(metaline)\n\n\(descsection)\n\n\(stepssection)\n\n\(expectedsection)\n\n---\n*Reported via loke feedback pipeline*"
 };
 
 
 
-f=submithandleresponse(r:i64):bool{
-  if(r.status = 201){
+(* VM1.6i. Already a success on GitHub's 201 alone. What it logged was the whole response,
+   which is GitHub's copy of the issue and so the user's own report text; it logs the
+   issue's address now. *)
+f=issueurlof(r:$httpresp):str{
+  let body=mt str.frombytes(r.body) { $ok:s s; $err:e "" };
+  <mt json.dec(body) { $ok:j jx.strvalue(j;"html_url";""); $jsonerr:e "" }
+};
+
+f=submithandleresponse(r:$httpresp):bool{
+  if(r.status == 201){
     log.info(
-      str.concat("issue report submitted: ";r.body);
+      str.concat("issue report submitted: ";issueurlof(r));
       "feedback.report";
       "system"
     );
@@ -108,41 +90,63 @@ f=submithandleresponse(r:i64):bool{
   }
 };
 
-f=submithandleerr(e:i64):bool{
+f=submithandleerr(e:$httperr):bool{
   log.warn(
-    str.concat("issue report submission failed: ";e.message);
+    "issue report submission failed: \(e.msg)";
     "feedback.report";
     "system"
   );
   <false
 };
 
+(* The issue title carries the first 60 BYTES of the description, never cut inside a UTF-8
+   character (F10.49). `description.slice(0;60)` did both worse: it split characters, and a
+   description SHORTER than 60 bytes came back empty, so the title was just the type. *)
+f=issuetitle(r:$issuereport):str{
+  <"[\(r.reporttype)] \(u8.prefix(r.description;60))"
+};
+
 f=submittogithub(r:$issuereport;owner:str;repo:str;token:str):bool{
+  <submittogithubat(r;"https://api.github.com/repos/\(owner)/\(repo)/issues";token)
+};
+
+(* VM1.6g. The send, with the issues URL as a parameter so that a test can stand a TLS
+   recorder on loopback in for api.github.com; submittogithub passes the one production URL,
+   built from the owner and repository alone. The loopback rule below is applied here, so
+   the parameter cannot route round it. *)
+f=submittogithubat(r:$issuereport;url:str;token:str):bool{
   let body=formatgithubbody(r);
-  let title=str.concat(
-    str.concat("[";r.reporttype);
-    str.concat("] ";r.description.slice(0;60))
-  );
-  let payload=json.obj(@(
-    json.kv("title";json.str(title));
-    json.kv("body";json.str(body));
-    json.kv("labels";json.arr(@(json.str(r.reporttype);json.str("user-report"))))
-  ));
-  let url=str.concat(
-    str.concat(
-      str.concat(
-        str.concat("https://api.github.com/repos/";owner);
-      "/");
-    repo);
-  "/issues");
+  let title=issuetitle(r);
+  (* json.obj takes a raw JSON string, json.kv builds one pair, and json.arr is a
+     GETTER that reads an array out of a document — none of them compose into an
+     object literal. The payload is built as text and escaped with jx.escape, as the
+     headers two lines down are. json.enc, which this used, left the multi-line issue
+     body's newlines raw (MK6.13). *)
+  let payload="{\"title\":\(jx.escape(title)),\"body\":\(jx.escape(body)),\"labels\":[\(jx.escape(r.reporttype)),\"user-report\"]}";
   let authheader=str.concat("token ";token);
-  let resp=http.post(url;json.enc(payload);@(
-    http.header("Authorization";authheader);
-    http.header("Content-Type";"application/json");
-    http.header("Accept";"application/vnd.github+json")
-  ));
-  mt resp {
-    $ok:r submithandleresponse(r);
+  (* F10.39, toke 3.1.0. This was `http.postheaders(http.client(url);"";bytes;headersjson)`,
+     the client-first four-argument shape that toke 0b0bc4e compiled and that sent NOTHING
+     (T-48): the request never left the machine and the match took its error arm. 3.1.0
+     rejects that shape (E4026), and the typed three-argument call that replaces it really
+     sends. Migrating the call must not quietly start sending to a host it never reached, so a
+     non-loopback URL takes the error path without a byte sent, which is what callers observed
+     before.
+
+     VM1.6g, measured at toke 3.1.0: this call verifies the server's certificate and its name
+     (tests/integration/test_hosted_tls.tk drives this function at a TLS recorder on loopback:
+     the request arrives with its authorization header from a trusted certificate, and nothing
+     arrives from a self-signed one). So the hold is no longer the client's (T-58 was lifted
+     for the providers on 2026-10-01). It is a product decision with a privacy review, because
+     an issue report is user text sent to a public tracker: F10.41. *)
+  if(!reach.isloopbackurl(url)){
+    log.warn("issue report submission refused: only a loopback url is sent to (F10.39)";"feedback.report";"system");
+    <false
+  }el{};
+  (* The arm binding is `httpr`, not `r`: the enclosing function's parameter is
+     already `r:$issuereport`, and the collision made submithandleresponse receive the
+     report instead of the response. *)
+  <mt http.postheaders(url;payload;@(@("authorization";authheader);@("content-type";"application/json");@("accept";"application/vnd.github+json"))) {
+    $ok:httpr submithandleresponse(httpr);
     $err:e submithandleerr(e)
   }
 };

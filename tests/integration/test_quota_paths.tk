@@ -1,0 +1,366 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=test.integration.quotapaths;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=std:std;
+i=db:std.db;
+i=process:std.process;
+i=jx:shared.jsonobj;
+i=sh:shared.types;
+i=pipe:core.privacy.pipeline;
+i=sp:core.privacy.systemprompt;
+i=sdb:core.storage.db;
+i=dl:core.audit.disclosure;
+i=q:core.governance.quota;
+i=sg:core.governance.spendgate;
+i=rtr:core.router.router;
+i=fb:core.router.fallback;
+i=hr:core.audit.hoprecord;
+i=disp:core.providers.dispatcher;
+i=pt:core.providers.types;
+i=nd:core.nocustody.dispatch;
+i=px:cli.proxy;
+i=h:page.api.pipeline;
+i=reach:shared.reachability;
+
+(* GA5.33 - the spending quota is asked before every send that reaches a model, refuses when it
+   cannot be read, and counts what was sent.
+
+   The paths, each driven through its production module with scripts/lib/http_recorder.py
+   standing in for the provider on loopback:
+     1. loke ask           core.router.fallback.dispatchchain
+     2. the CLI proxy      cli.proxy.handlerequestwith
+     3. no-custody         core.nocustody.dispatch.attempt
+     4. the browser path   page.api.pipeline.walkchainat, per hop, local and Anthropic
+   Judged on what ARRIVED at the stand-in, on the refusal, on its quota_exceeded audit row, and
+   on the usage recorded in quota_usage. *)
+
+(* F5.3: dispatchchain records every hop that sends, from the privacy run's facts. These
+   requests carry no identifier, so their facts say so. *)
+f=nofacts(cid:str):$hopfacts{
+  <$hopfacts{requestid:cid;usecase:"cli-ask";sensitivity:"public";risktier:"low";entitytypes:"none";entitiestotal:0;layers:"scanned=regex;skipped=";fallbackreason:"user_choice";fallbackby:"user";sessionid:"none";policy:"not_evaluated";approval:"not_applicable";surrogatescope:"per_request";surrogatestyle:"opaque_token"}
+};
+
+f=readfile(p:str):str{
+  <mt file.read(p) { $ok:v v; $err:e "" }
+};
+
+f=pause():i64{
+  let hd=mt process.spawn(@("sleep";"0.1")) { $ok:h h; $err:e 0 };
+  if(hd==0){}el{ process.wait(hd); };
+  <0
+};
+
+f=waitport(portfile:str):str{
+  let p=mut."";
+  lp(let k=0;k<100 && str.len(p)==0;k=k+1){
+    p=readfile(portfile);
+    if(str.len(p)==0){ pause() }el{}
+  };
+  <p
+};
+
+f=openfreshstore():i64{
+  let dir=str.concat(std.homedir();"/.loke/test-quota-paths");
+  file.mkdir(dir);
+  file.delete(str.concat(dir;"/loke.db"));
+  file.delete(str.concat(dir;"/loke.db-wal"));
+  file.delete(str.concat(dir;"/loke.db-shm"));
+  <mt sdb.openstore(dir) {
+    $ok:s 1;
+    $err:e 0
+  }
+};
+
+f=localonly():$pipelineconfig{
+  <pipe.newconfig(reach.deadurl();reach.deadurl())
+};
+
+f=deadurl():str{
+  <reach.deadurl()
+};
+
+f=hop(id:str;p:$provider):$routingdecision{
+  <$routingdecision{
+    model:$modelspec{
+      id:id;
+      provider:p;
+      contextwindow:8000 as u32;
+      costper1kinput:0.0;
+      costper1koutput:0.0;
+      tier:$modeltier{$interactive:0}
+    };
+    reason:"hand-built hop";
+    tier:$modeltier{$interactive:0};
+    estimatedcost:0.0;
+    estimatedlatencyms:0 as u32
+  }
+};
+
+f=chainof(hops:@$routingdecision;sens:$sensitivitylevel):$fallbackchain{
+  <$fallbackchain{chainhops:hops;chainsens:sens;chainnote:""}
+};
+
+f=request():$completionrequest{
+  <$completionrequest{
+    modelid:"";
+    messages:@(pt.usermsg("an anonymised prompt"));
+    systemprompt:"";
+    maxtokens:64 as u32;
+    temperature:0.0;
+    stream:false
+  }
+};
+
+f=nokeys():$apikeys{
+  <$apikeys{anthropic:"";openai:""}
+};
+
+f=allow():$policydecision{
+  <$policydecision{$allow:""}
+};
+
+(* Every POST the stand-in has received. *)
+f=posts(logp:str):i64{
+  let lines=str.split(readfile(logp);"\n");
+  let n=mut.0;
+  lp(let i=0;i<lines.len;i=i+1){
+    let ln:str=lines.get(i);
+    if(str.startswith(ln;"POST ")){ n=n+1 }el{}
+  };
+  <n
+};
+
+(* The no-custody request: a dataset, its profile, and a question about it. *)
+f=ncrequest():str{
+  let profile="DATASET: accounts | ROWS: 2 | COLS: 2\nCOLS: customer(text,nulls=0%,distinct=2,unique) region(text,nulls=0%,distinct=2,low)";
+  <"{\"dataset_name\":\"accounts\",\"headers\":[\"customer\",\"region\"],\"rows\":[[\"Harriet Oyelaran\",\"north\"],[\"Bartholomew Quist\",\"south\"]],\"profile\":\(jx.escape(profile))}"
+};
+
+f=ncquestion():str{
+  <"DATASET: accounts | ROWS: 2 | COLS: 2\n\nWhich region has the most customers?"
+};
+
+f=cloudhop():$routingdecision{
+  <hop("claude-probe";$provider{$anthropic:0})
+};
+
+f=setglobal(store:i64;tokens:i64;cost:f32):bool{
+  <q.setrule(store;$quotarule{id:"global";scope:"global";limittokens:tokens;limitcostusd:cost;period:"all-time"})
+};
+
+f=exec(sql:str):bool{
+  <mt db.exec(sql;@()) { $ok:v true; $err:e false }
+};
+
+f=n(sql:str):i64{
+  <sdb.scalari64(sql;@();"n";0-1)
+};
+
+f=used():i64{
+  <n("SELECT COALESCE(SUM(used_tokens),0) AS n FROM quota_usage")
+};
+
+f=microused():i64{
+  <n("SELECT CAST(ROUND(COALESCE(SUM(used_cost_usd),0)*1000000) AS INTEGER) AS n FROM quota_usage")
+};
+
+f=clearusage():bool{
+  <exec("DELETE FROM quota_usage")
+};
+
+f=refusals():i64{
+  <n("SELECT COUNT() AS n FROM audit_log WHERE event_type='quota_exceeded'")
+};
+
+f=freshrun():$pipelinerun{
+  <sp.runforward("Summarise the notes from the Thursday planning meeting.";"";localonly())
+};
+
+f=startrec(base:str;mode:str):$handle{
+  file.delete("\(base).log");
+  file.delete("\(base).port");
+  <mt process.spawn(@("env";"RECORDER_MODELS=fake:latest";"RECORDER_ANTHROPIC_USAGE=1000,200";"python3";"scripts/lib/http_recorder.py";"\(base).log";"\(base).port";mode)) { $ok:h h; $err:e 0 }
+};
+
+f=stoprec(rec:$handle;base:str):i64{
+  if(rec==0){}el{ process.kill(rec); process.wait(rec); };
+  file.delete("\(base).log");
+  file.delete("\(base).log.headers");
+  file.delete("\(base).log.bodies");
+  file.delete("\(base).port");
+  <0
+};
+
+f=browser(store:i64;hops:@$routingdecision;obase:str;aurl:str):str{
+  let run=freshrun();
+  let cfg=rtr.namedconfig(deadurl();"best-quality";false;true);
+  <h.walkchainat(store;run;chainof(hops;$sensitivitylevel{$public:0});cfg;h.privacyfields(run);sh.nowms();allow();"user_choice";"user";dl.nosession();"";20;obase;aurl;"sk-ant-not-a-real-key-000000")
+};
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+  let store=openfreshstore();
+  if(t.assert(store>0;"the test store opens")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(sdb.tableexists("quota_rules") && sdb.tableexists("quota_usage");"the migrations create the quota tables")){pass=pass+1}el{fail=fail+1};
+  let hex:str=str.randhex(8);
+  let ob="/tmp/loke_quota_ollama_\(hex)";
+  let sb="/tmp/loke_quota_silent_\(hex)";
+  let orec=startrec(ob;"harness");
+  let srec=startrec(sb;"silent");
+  let oport=waitport("\(ob).port");
+  let sport=waitport("\(sb).port");
+  if(t.assert(str.len(oport)>0 && str.len(sport)>0;"the stand-ins came up")){pass=pass+1}el{fail=fail+1};
+  let obase="http://127.0.0.1:\(oport)";
+  let aurl="\(obase)/v1/messages";
+  let surl="http://127.0.0.1:\(sport)/v1/messages";
+  let logp="\(ob).log";
+  let slogp="\(sb).log";
+  let live=disp.new(nokeys();obase);
+  let cfg=rtr.newconfig(deadurl());
+  let local=@(hop("fake";$provider{$ollama:0}));
+  let chain=chainof(@(hop("fake:latest";$provider{$ollama:0}));$sensitivitylevel{$public:0});
+  let pcfg=px.defaultconfig("ollama");
+  let body="{\"prompt\":\"Summarise the notes from the Thursday planning meeting.\"}";
+  let guarded=$completionrequest{modelid:"";messages:@(pt.usermsg("an anonymised prompt"));systemprompt:"LOKE_GUARDIAN_v1.0.0";maxtokens:64 as u32;temperature:0.0;stream:false};
+
+  (* ── No rule: unlimited, and nothing is counted ─────────────────────────────────── *)
+  let c0=posts(logp);
+  let c1=fb.dispatchchain(store;"cli-ask";live;chain;cfg;guarded;"";nofacts("q-ask-norule"));
+  if(t.assert(fb.answered(c1) && posts(logp)==c0+1;"CONTROL: with no rule, loke ask is answered (GA5.23: a fresh install is not locked out)")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(used()==0;"and no usage is counted against a rule that does not exist")){pass=pass+1}el{fail=fail+1};
+
+  (* ── A quota the request would exceed: every path refuses ───────────────────────── *)
+  if(t.assert(setglobal(store;5;0.0 as f32);"a quota of five tokens is set")){pass=pass+1}el{fail=fail+1};
+  let e0=posts(logp);
+  let r0=refusals();
+  let xask=fb.dispatchchain(store;"cli-ask";live;chain;cfg;guarded;"";nofacts("q-ask-over"));
+  if(t.assert(posts(logp)==e0 && !fb.answered(xask);"LOKE ASK SENDS NOTHING THAT WOULD EXCEED THE QUOTA")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(xask.chainfailures;"spending quota") && str.contains(xask.chainfailures;"5 tokens");"and the failure names the quota and its limit")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(refusals()==r0+1;"and it is audited as quota_exceeded")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(dl.sentbytes("q-ask-over")<0;"with no disclosure record, because nothing was sent")){pass=pass+1}el{fail=fail+1};
+  let e1=posts(logp);
+  let xpx=px.answerwith(body;pcfg;localonly();store;live);
+  if(t.assert(xpx.status==429 && str.contains(xpx.body;"\"error\":\"quota_exceeded\"") && str.contains(xpx.body;"would exceed the all-time spending quota (0 of 5 tokens used)");"the proxy answers 429 with the quota's own reason (\(xpx.body))")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(posts(logp)==e1 && refusals()==r0+2;"THE PROXY SENDS NOTHING THAT WOULD EXCEED THE QUOTA, and the refusal is audited")){pass=pass+1}el{fail=fail+1};
+  let e2=posts(logp);
+  let xnc=nd.attempt(ncrequest();ncquestion();"";store;obase;"q-nc-over";"rid-q-nc";"sess-q");
+  if(t.assert(posts(logp)==e2 && str.eq(nd.refusalof(xnc);"quota_exceeded") && nd.statusof(xnc)==429;"THE NO-CUSTODY DISPATCH SENDS NOTHING THAT WOULD EXCEED THE QUOTA, and answers 429")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(refusals()==r0+3;"audited too")){pass=pass+1}el{fail=fail+1};
+  let e3=posts(logp);
+  let xbr=browser(store;local;obase;aurl);
+  if(t.assert(posts(logp)==e3 && str.startswith(xbr;"429") && str.contains(xbr;"\"quota_exceeded\":true") && str.contains(xbr;"spending quota");"A BROWSER HOP SENDS NOTHING THAT WOULD EXCEED THE QUOTA: 429, saying why")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(refusals()==r0+4;"audited too")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(used()==0;"and a refused request counts nothing")){pass=pass+1}el{fail=fail+1};
+
+  (* ── GA5.37: room for the input but not for the longest reply ───────────────────── *)
+  (* RED BEFORE THE FIX: only the input was asked about, so each of these was sent. *)
+  setglobal(store;2000;0.0 as f32);
+  let p0=posts(logp);
+  let lask=fb.dispatchchain(store;"cli-ask";live;chain;cfg;$completionrequest{modelid:"";messages:@(pt.usermsg("an anonymised prompt"));systemprompt:"LOKE_GUARDIAN_v1.0.0";maxtokens:2048 as u32;temperature:0.0;stream:false};"";nofacts("q-ask-reply"));
+  let lpx=px.answerwith(body;pcfg;localonly();store;live);
+  let lnc=nd.attempt(ncrequest();ncquestion();"";store;obase;"q-nc-reply";"rid-q-ncr";"sess-q");
+  let lbr=browser(store;local;obase;aurl);
+  if(t.assert(posts(logp)==p0 && !fb.answered(lask) && lpx.status==429 && nd.statusof(lnc)==429 && str.startswith(lbr;"429");"NO PATH SENDS A REQUEST WHOSE LONGEST REPLY WOULD PASS THE QUOTA")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(lbr;"longest reply") && used()==0;"the refusal says why, and holds nothing")){pass=pass+1}el{fail=fail+1};
+
+  (* ── A quota that fits: sent, and what the provider reported is counted ─────────── *)
+  setglobal(store;1000000;0.0 as f32);
+  let f1=fb.dispatchchain(store;"cli-ask";live;chain;cfg;guarded;"";nofacts("q-ask-fits"));
+  if(t.assert(fb.answered(f1) && used()==21;"loke ask counts the 12 and 9 tokens the model reported (\(used()))")){pass=pass+1}el{fail=fail+1};
+  clearusage();
+  let f2=px.handlerequestwith(body;pcfg;localonly();store;live);
+  if(t.assert(used()==21 && !str.contains(f2;"error");"so does the proxy (\(used()))")){pass=pass+1}el{fail=fail+1};
+  clearusage();
+  let f3=nd.attempt(ncrequest();ncquestion();"";store;obase;"q-nc-fits";"rid-q-nc2";"sess-q");
+  if(t.assert(nd.dispatched(f3) && used()==21;"so does the no-custody dispatch (\(used()))")){pass=pass+1}el{fail=fail+1};
+  clearusage();
+  let f4=browser(store;local;obase;aurl);
+  if(t.assert(str.startswith(f4;"200") && used()==21;"so does a browser hop (\(used()))")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(microused()==0;"and a local model costs nothing")){pass=pass+1}el{fail=fail+1};
+
+  let capped=str.split(readfile(logp);"\"num_predict\":").len-1;
+  if(t.assert(capped==4 && str.contains(readfile(logp);"\"num_predict\":64}") && str.contains(readfile(logp);"\"num_predict\":2048}") && str.contains(readfile(logp);"\"num_predict\":4096}");"GA5.37: under a token quota each local request carries its reply limit (\(capped))")){pass=pass+1}el{fail=fail+1};
+
+  (* claude-probe is unknown to core.providers.cost: $3 / $15 a million, so 1000 in and 200 out
+     are 3000 + 3000 millionths of a dollar. *)
+  clearusage();
+  let f5=browser(store;@(cloudhop());obase;aurl);
+  if(t.assert(str.startswith(f5;"200") && used()==1200 && microused()==6000;"a hosted hop counts its reported tokens at the cost table's rate (\(used()), \(microused()))")){pass=pass+1}el{fail=fail+1};
+
+  (* ── A cost quota, spent: the hosted hop is refused, the free local one answers ──── *)
+  (* GA5.37: the longest reply, 4,096 tokens at $15 a million, is 6.1 cents, held before each
+     send, so a seven-cent quota has room for a third request only while less than 0.9 is spent. *)
+  clearusage();
+  setglobal(store;0;0.07 as f32);
+  browser(store;@(cloudhop());obase;aurl);
+  browser(store;@(cloudhop());obase;aurl);
+  if(t.assert(microused()==12000;"two hosted answers at 0.6 cents are settled at what they used (\(microused()))")){pass=pass+1}el{fail=fail+1};
+  let g0=posts(logp);
+  let g1=browser(store;@(cloudhop());obase;aurl);
+  if(t.assert(posts(logp)==g0 && str.startswith(g1;"429");"THE NEXT HOSTED REQUEST IS REFUSED: its longest reply would pass the quota")){pass=pass+1}el{fail=fail+1};
+  let g2=browser(store;@(cloudhop();hop("fake";$provider{$ollama:0}));obase;aurl);
+  if(t.assert(str.startswith(g2;"200") && str.contains(g2;"(quota)") && str.contains(g2;"\"answered_by\":\"ollama:fake\"");"and a chain falls to the local model, which adds no cost")){pass=pass+1}el{fail=fail+1};
+
+  (* ── Usage but no text: a failure to the caller, counted as reported ────────────── *)
+  (* RED BEFORE THE FIX: the counts were read off the failure, so 1000 and 2048 reported tokens
+     were counted as the estimated input alone. *)
+  clearusage();
+  setglobal(store;1000000;0.0 as f32);
+  let eb="/tmp/loke_quota_empty_\(hex)";
+  let erec=startrec(eb;"emptyusage");
+  let eport=waitport("\(eb).port");
+  let eurl="http://127.0.0.1:\(eport)";
+  let m1=fb.dispatchchain(store;"cli-ask";disp.new(nokeys();eurl);chain;cfg;guarded;"";nofacts("q-ask-empty"));
+  if(t.assert(!fb.answered(m1) && used()==3048;"LOKE ASK COUNTS THE TOKENS REPORTED FOR A REPLY WITH NO TEXT (\(used()))")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(n("SELECT tokens_in_reported*10000+tokens_out_reported AS n FROM disclosure_log WHERE correlation_id='q-ask-empty'")==10002048;"and the disclosure record carries them")){pass=pass+1}el{fail=fail+1};
+  stoprec(erec;eb);
+  let oai="{\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":900},\"choices\":[{\"message\":{\"content\":\"\"}}]}";
+  if(t.assert(disp.reportedtokens($provider{$openai:0};oai;true)==7 && disp.reportedtokens($provider{$openai:0};oai;false)==900;"OpenAI's counts are read from such a reply")){pass=pass+1}el{fail=fail+1};
+  let ant="{\"usage\":{\"input_tokens\":8,\"output_tokens\":901},\"content\":[]}";
+  if(t.assert(disp.reportedtokens($provider{$anthropic:0};ant;true)==8 && disp.reportedtokens($provider{$anthropic:0};ant;false)==901;"and Anthropic's")){pass=pass+1}el{fail=fail+1};
+
+  (* ── No answer: the estimate is counted, not zero ───────────────────────────────── *)
+  clearusage();
+  setglobal(store;1000000;0.0 as f32);
+  let s1=browser(store;@(cloudhop());obase;surl);
+  if(t.assert(str.startswith(s1;"502") && posts(slogp)==1 && used()>0;"a hosted send that came back empty counts its estimate (\(used())), not zero")){pass=pass+1}el{fail=fail+1};
+
+  clearusage();
+  if(t.assert(sg.maxreply()==h.maxoutputtokens();"the browser path and the quota agree on the longest reply")){pass=pass+1}el{fail=fail+1};
+  let h1=sg.hold(store;"anthropic";"claude-probe";50;4096);
+  if(t.assert(used()==4146;"a hosted request holds its input and its longest reply (\(used()))")){pass=pass+1}el{fail=fail+1};
+  sg.settle(h1;"anthropic";"claude-probe";"{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}";"";0;0;50;4096);
+  if(t.assert(used()==0;"an error document, which reports a refusal, counts nothing")){pass=pass+1}el{fail=fail+1};
+  let h2=sg.hold(store;"ollama";"fake";50;4096);
+  sg.settle(h2;"ollama";"fake";"{}";"twelve chars";0;0;50;4096);
+  if(t.assert(used()==53;"an answer without counts is estimated on both sides (\(used()))")){pass=pass+1}el{fail=fail+1};
+
+  (* ── A quota that cannot be read refuses, on every path ─────────────────────────── *)
+  clearusage();
+  if(t.assert(exec("ALTER TABLE quota_rules RENAME COLUMN scope TO scope_away");"the rules cannot be read")){pass=pass+1}el{fail=fail+1};
+  let u0=posts(logp);
+  let uask=fb.dispatchchain(store;"cli-ask";live;chain;cfg;guarded;"";nofacts("q-ask-unread"));
+  px.handlerequestwith(body;pcfg;localonly();store;live);
+  let unc=nd.attempt(ncrequest();ncquestion();"";store;obase;"q-nc-unread";"rid-q-nc3";"sess-q");
+  let ubr=browser(store;local;obase;aurl);
+  if(t.assert(posts(logp)==u0;"WITH THE RULES UNREADABLE NO PATH SENDS ANYTHING")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(uask.chainfailures;"could not be read") && str.contains(unc;"could not be read") && str.contains(ubr;"could not be read");"and each says the quota could not be read")){pass=pass+1}el{fail=fail+1};
+  exec("ALTER TABLE quota_rules RENAME COLUMN scope_away TO scope");
+  if(t.assert(exec("ALTER TABLE quota_usage RENAME COLUMN period_key TO period_away");"the usage cannot be read")){pass=pass+1}el{fail=fail+1};
+  let v0=posts(logp);
+  let vask=fb.dispatchchain(store;"cli-ask";live;chain;cfg;guarded;"";nofacts("q-ask-unread2"));
+  if(t.assert(posts(logp)==v0 && !fb.answered(vask);"WITH THE USAGE UNREADABLE NOTHING IS SENT EITHER")){pass=pass+1}el{fail=fail+1};
+  exec("ALTER TABLE quota_usage RENAME COLUMN period_away TO period_key");
+  let w0=fb.dispatchchain(store;"cli-ask";live;chain;cfg;guarded;"";nofacts("q-ask-back"));
+  if(t.assert(fb.answered(w0);"CONTROL: readable again, loke ask is answered")){pass=pass+1}el{fail=fail+1};
+
+  stoprec(orec;ob);
+  stoprec(srec;sb);
+  <fail
+};

@@ -1,14 +1,15 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.mcp.discovery;
 
-i=t:shared.types;
-i=http:std.http;
 i=json:std.json;
+i=jx:shared.jsonobj;
 i=str:std.str;
 i=log:shared.log;
 i=time:std.time;
+i=t:shared.types;
+i=reach:shared.reachability;
 
 t=$discoveredserver{
   host:str;
@@ -26,68 +27,73 @@ t=$discoveryresult{
 };
 
 f=wellknownports():@i32{
-  <@(11434 as i32;11435 as i32;11436 as i32;11437 as i32;3000 as i32;8080 as i32;8000 as i32;5000 as i32)
+  <@(11434 as i32;11436 as i32;11437 as i32;11460 as i32;3000 as i32;8080 as i32;8000 as i32;5000 as i32)
 };
 
+(* VM1.6f. These read the answers through the typed accessors and shared.jsonobj. They used
+   json.getval, json.str and json.getarr on an i64 handle, which is the untyped shape that
+   crashes on a str; it never mattered while no answer ever arrived. *)
 f=extractserverinfo(initraw:str):@str{
-  let name="unknown";
-  let version="unknown";
-  let parsed=json.dec(initraw);
-  mt parsed {
-    $jsonerr:e @(name;version);
-    $ok:obj extractinfofromobj(obj;name;version)
+  <mt json.dec(initraw) {
+    $ok:obj extractinfofromobj(obj;"unknown";"unknown");
+    $jsonerr:e @("unknown";"unknown")
   }
 };
 
-f=extractinfofromobj(obj:i64;defname:str;defversion:str):@str{
-  let resultval=json.getval(obj;"result");
-  let infoval=json.getval(resultval;"serverInfo");
-  let name=json.str(infoval;"name");
-  let version=json.str(infoval;"version");
-  let rname=mut.defname;
-  if(str.len(name) > 0){ rname=name };
-  let rversion=mut.defversion;
-  if(str.len(version) > 0){ rversion=version };
-  <@(rname;rversion)
+f=extractinfofromobj(obj:$jsonval;defname:str;defversion:str):@str{
+  let infoval=jx.nested(jx.nested(obj;"result");"serverInfo");
+  <@(jx.strvalue(infoval;"name";defname);jx.strvalue(infoval;"version";defversion))
 };
 
 f=counttoolsfromraw(toolsraw:str):i32{
-  let toolsparsed=json.dec(toolsraw);
-  mt toolsparsed {
-    $jsonerr:e 0;
-    $ok:toolsobj counttoolsfromobj(toolsobj)
+  <mt json.dec(toolsraw) {
+    $ok:toolsobj counttoolsfromobj(toolsobj);
+    $jsonerr:e 0 as i32
   }
 };
 
-f=counttoolsfromobj(toolsobj:i64):i32{
-  let resultval=json.getval(toolsobj;"result");
-  let toolsarr=json.getarr(resultval;"tools");
-  <toolsarr.len
+f=counttoolsfromobj(toolsobj:$jsonval):i32{
+  <mt json.arr(jx.nested(toolsobj;"result");"tools") {
+    $ok:a a.len as i32;
+    $jsonerr:e 0 as i32
+  }
 };
 
+(* The $ok arm comes first in every match in this file, deliberately.
+
+   toke binds a result's match arms by POSITION, not by label (T-31): ok selects arm 0 and
+   err selects arm 1 whatever the arms are called. So with $httperr written first the match
+   is INVERTED — a server that answered ran the error arm and reported name="unknown" with
+   toolscount=0, and a server that did not answer ran the $ok arm and bound the error
+   payload as if it were the response body.
+
+   The two matches above this comment had exactly that defect until the T-31 sweep; this
+   comment used to claim only these two were deliberate, which is how they were missed.
+   scripts/find_err_arm_first.py now fails the gate on any result match whose $ok arm is
+   not first, so the ordering is enforced rather than remembered.
+
+   probeport also only reaches buildserver once net.portavailable has confirmed something
+   is listening, because http.get cannot detect a closed port at all (T-15). Two separate
+   compiler bugs, two separate workarounds; when T-31 is fixed the arm order stops
+   mattering, and T-15 still will. *)
+(* VM1.6f. Both requests below were `http.postheaders(http.client(url);"";...)`, and the
+   runtime reads postheaders' first argument as a URL string, so neither was sent (T-48):
+   every server discovery found was named "unknown" with no tools. probeport only calls this
+   for a port on this machine, so reach.localpost is the client. An empty answer reads as
+   "unknown" and 0 tools, as a failed request did. *)
 f=buildserver(host:str;port:i32;baseurl:str):$discoveredserver{
-  let initurl=str.concat(baseurl;"/mcp");
-  let initbody="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"loke-discovery\",\"version\":\"0.1.0\"}}}";
-  let initresp=http.post(initurl;initbody;"application/json");
-  let info=mt initresp {
-    $httperr:e @("unknown";"unknown");
-    $ok:initraw extractserverinfo(initraw)
-  };
+  let initraw=reach.localpost(baseurl;"/mcp";"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"loke-discovery\",\"version\":\"0.1.0\"}}}");
+  let info=mut.@("unknown";"unknown");
+  if(str.len(initraw)>0){ info=extractserverinfo(initraw) }el{};
   let servername=info.get(0);
   let serverversion=info.get(1);
 
-  let toolsurl=str.concat(baseurl;"/mcp");
-  let toolsbody="{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":null}";
-  let toolsresp=http.post(toolsurl;toolsbody;"application/json");
-  let toolscount=mt toolsresp {
-    $httperr:e 0;
-    $ok:toolsraw counttoolsfromraw(toolsraw)
-  };
+  let toolsraw=reach.localpost(baseurl;"/mcp";"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":null}");
+  let toolscount=mut.0 as i32;
+  if(str.len(toolsraw)>0){ toolscount=counttoolsfromraw(toolsraw) }el{};
 
   log.debug(
-    str.concat(
-      str.concat("discovered MCP server at ";baseurl);
-      str.concat(" name=";servername));
+    "discovered MCP server at \(baseurl) name=\(servername)";
     "mcp-discovery";
     "system"
   );
@@ -100,45 +106,58 @@ f=buildserver(host:str;port:i32;baseurl:str):$discoveredserver{
   }
 };
 
-f=probeport(host:str;port:i32):$discoveredserver!$lokeerr{
-  let ports=str.fromint(port);
-  let baseurl=str.concat(str.concat("http://";host);str.concat(":";ports));
-  let healthurl=str.concat(baseurl;"/health");
+(* A liveness probe that cannot lie, and a sentinel instead of a result.
 
-  let healthresp=http.get(healthurl);
-  mt healthresp {
-    $httperr:e $networkerr("port not responding");
-    $ok:raw $ok(buildserver(host;port;baseurl))
+   This used to be `$discoveredserver!$lokeerr` and match on http.get. Two things made
+   it always report nothing:
+
+   - toke takes the FIRST arm of a match on a result whatever the value is (T-18), so
+     the `$httperr` arm ran even for a live server and every probe returned an error;
+   - http.get cannot detect a closed port anyway — it returns $ok carrying a nil
+     response (T-15), which is why shared.reachability exists.
+
+   So the port is tested by net.portavailable, which BINDS and therefore answers
+   honestly, and the answer comes back as a plain struct. An empty `name` means nothing
+   was listening: a caller checks it with an `if`, not with a match it cannot trust. *)
+f=noserver():$discoveredserver{
+  <$discoveredserver{host:"";port:0 as i32;name:"";version:"";toolscount:0 as i32}
+};
+
+f=probeport(host:str;port:i32):$discoveredserver{
+  let ports=str.fromint(port);
+  let baseurl="http://\(host):\(ports)";
+  if(reach.localserviceup(baseurl)){
+    <buildserver(host;port;baseurl)
+  }el{
+    <noserver()
   }
+};
+
+f=isserver(s:$discoveredserver):bool{
+  <str.len(s.name)>0
 };
 
 f=scanlocalhost():$discoveryresult{
   let startms=time.nowms();
-  let servers=@($discoveredserver);
+  let servers=mut.@($discoveredserver);
   let ports=wellknownports();
   lp(let ii114=0;ii114<ports.len;ii114=ii114+1){
-    let port=ports.get(ii114);
-    let found=probeport("localhost";port);
-    mt found {
-      $lokeerr:e 0;
-      $ok:s
-        servers=@(servers;s)
-    };
-
+    let found=probeport("localhost";ports.get(ii114));
+    (* `servers==@(servers;s)` — a comparison, discarded, wrapped around a nesting
+       array literal, inside a match arm that never ran. Three separate reasons this
+       loop accumulated nothing. *)
+    if(isserver(found)){servers=servers.push(found)}el{}
   };
-  let endms=time.nowms();
-  let elapsed=endms-startms;
+  let elapsed=time.nowms()-startms;
   let foundcount=servers.len;
   log.info(
-    str.concat(
-      str.concat("MCP scan complete: found ";str.fromint(foundcount));
-      " servers");
+    "MCP scan complete: found \(str.fromint(foundcount)) servers";
     "mcp-discovery";
     "system"
   );
   <$discoveryresult{
     servers:servers;
-    scannedports:ports.len;
+    scannedports:ports.len as i32;
     found:foundcount;
     scanms:elapsed
   }
@@ -153,104 +172,51 @@ f=scanrange(startport:i32;endport:i32):$discoveryresult{
     limit=startport+cap-1 as i32
   }el{};
 
-  let result=scanrangefrom(startport;limit;servers;0 as i32;startms);
-  <result
+  <scanrangefrom(startport;limit;servers;0 as i32;startms)
 };
 
 f=scanrangefrom(port:i32;limit:i32;acc:@$discoveredserver;scanned:i32;startms:i64):$discoveryresult{
   if(port > limit){
-    let endms=time.nowms();
-    let elapsed=endms-startms;
-    let foundcount=acc.len;
     <$discoveryresult{
       servers:acc;
       scannedports:scanned;
-      found:foundcount;
-      scanms:elapsed
+      found:acc.len as i32;
+      scanms:(time.nowms()-startms)
     }
   }el{
     let found=probeport("localhost";port);
-    let nextacc=mt found {
-      $lokeerr:e acc;
-      $ok:s @(acc;s)
-    };
+    let nextacc=mut.acc;
+    if(isserver(found)){nextacc=acc.push(found)}el{};
     <scanrangefrom(port+1 as i32;limit;nextacc;scanned+1 as i32;startms)
   }
 };
 
-f=padright(s:str;width:i32):str{
-  let len=str.len(s);
-  if(len > width){
-    <s
-  }el{
-    let diff=width-len;
-    let spaces="                                        ";
-    let pad=str.slice(spaces;0;diff);
-    <str.concat(s;pad)
-  }
-};
 
 f=formatresult(result:$discoveryresult):str{
   let header=str.concat(
     str.concat(
       str.concat(
         str.concat(
-          padright("Host";16);
-          padright("Port";8));
-        padright("Name";24));
-      padright("Version";16));
+          t.strpad("Host";16);
+          t.strpad("Port";8));
+        t.strpad("Name";24));
+      t.strpad("Version";16));
     "Tools
 "
   );
-  let separator=str.concat(
-    str.concat(
-      str.concat(
-        str.concat(
-          str.concat("---------------- ";
-            "-------- ");
-          "------------------------ ");
-        "---------------- ");
-      "-----
-");
-    "")
+  let separator="---------------- -------- ------------------------ ---------------- -----\n"
   ;
   let rows=mut."";
   lp(let ii213=0;ii213<result.servers.len;ii213=ii213+1){
     let s=result.servers.get(ii213);
     let ports=str.fromint(s.port);
     let toolss=str.fromint(s.toolscount);
-    let row=str.concat(
-      str.concat(
-        str.concat(
-          str.concat(
-            str.concat(
-              padright(s.host;16);
-              padright(ports;8));
-            padright(s.name;24));
-          padright(s.version;16));
-        toolss);
-      "
-")
-    ;
-    rows=str.concat(rows;row)
+    rows=str.concat(rows;"\(t.strpad(s.host;16))\(t.strpad(ports;8))\(t.strpad(s.name;24))\(t.strpad(s.version;16))\(toolss)\n")
 
   };
   let scanneds=str.fromint(result.scannedports);
   let founds=str.fromint(result.found);
   let mss=str.fromint(result.scanms);
-  let summary=str.concat(
-    str.concat(
-      str.concat(
-        str.concat("Found ";founds);
-        str.concat(" MCP servers on ";scanneds));
-      str.concat(" ports scanned (";mss));
-    "ms)");
-  <str.concat(
-    str.concat(
-      str.concat(
-        str.concat(header;separator);
-        rows);
-      "
-");
-    summary)
+  let summary="Found \(founds) MCP servers on \(scanneds) ports scanned (\(mss)ms)";
+  <"\(header)\(separator)\(rows)\n\(summary)"
 };

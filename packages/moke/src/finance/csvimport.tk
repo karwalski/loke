@@ -1,0 +1,452 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=moke.finance.csvimport;
+i=str:std.str;
+i=csv:std.csv;
+i=ft:moke.finance.types;
+i=mp:moke.finance.mapping;
+
+(* MK21.3 - read a bank CSV export into cells, with a PROPOSED column mapping.
+
+   readcsv is the first half of the import: every row becomes a $rawrow whose cells are the
+   fields exactly as found (path "csv", confidence 1.0, each with its physical line and
+   column), and the mapping proposed from the header and the rows rides along unconfirmed.
+   The caller shows it, the user corrects it, and moke.finance.mapping.applymapping fills the
+   named fields only once it is confirmed.
+
+   It reads through std.csv's STRICT reader (csv.readeropts), not the lax one: an unterminated
+   quote or an undecodable byte fails the file with the line it happened on rather than turning
+   into plausible rows. A file that is not UTF-8 is read as CP1252, which is what a legacy bank
+   export is (anz-shaped.csv's en dash). Ragged rows are read under the "report" policy: each
+   one is rejected with its own line, from csv.raggedreport, instead of being padded or failing
+   the whole file.
+
+   A bank puts title, account and blank lines above its header, so the header is looked for
+   (MK21.28) and need not be the first record. It is the record whose names map a date and an
+   amount and which fits the most transactions below it; failing that, the one directly above
+   the first record holding a date and an amount, if it names every column that record fills.
+   With neither the file has no header. Every line above is reported in rejected, never dropped
+   unsaid. Lines without a delimiter can also leave std.csv unable to name one, so then each
+   delimiter is tried and the one that yields the most transactions is taken.
+
+   std.csv names the line of a refusal and of a ragged row but not of an ordinary row, so the
+   line is counted here: one per record, plus each line break inside a quoted field, and
+   re-anchored on every ragged report.
+
+   Session-only: the bytes come from the caller, and nothing is written, logged or sent. An
+   error or a rejection reason carries a kind, a line and a field count, never a value. *)
+
+(* One csv.next, flattened so the loop can act on either outcome. *)
+t=$csvstep{
+  ok:bool;
+  fields:@str;
+  kind:str;
+  line:i64
+};
+
+(* One record as read. txn is true when it holds a date and an amount. *)
+t=$csvrecord{
+  line:i64;
+  fields:@str;
+  txn:bool
+};
+
+(* A file's records, or why it could not be read and std.csv's kind for that. *)
+t=$csvread{
+  why:str;
+  kind:str;
+  records:@$csvrecord
+};
+
+(* Where the table is: the header's index (-1 for none), the first row's, and the width. *)
+t=$csvtable{
+  header:i64;
+  first:i64;
+  width:i64
+};
+
+(* The most rows one statement may have. A bank export is hundreds; this bounds a file that
+   is not one. *)
+f=maxrows():i64{
+  <200000
+};
+
+f=failed(file:str;why:str):$importresult{
+  <$importresult{file:file;filekind:"csv";ok:false;error:why;mapping:ft.emptymapping();rows:@();rejected:@();opening:ft.nobalance();closing:ft.nobalance()}
+};
+
+(* utf-8 unless the bytes are not, and then cp1252. *)
+f=encodingfor(data:@(byte)):str{
+  if(mt csv.readeropts(data;csv.opts(",";"";"utf-8";"";"report";false)) {
+    $ok:r closed(r);
+    $csverr:e str.eq(e.kind;"encoding")
+  }){
+    <"cp1252"
+  }el{};
+  <"utf-8"
+};
+
+f=closed(r:$csvreader):bool{
+  csv.close(r);
+  <false
+};
+
+f=step(r:$csvreader):$csvstep{
+  <mt csv.next(r) {
+    $ok:row $csvstep{ok:true;fields:row.fields;kind:"";line:0};
+    $csverr:e $csvstep{ok:false;fields:@();kind:e.kind;line:e.line as i64}
+  }
+};
+
+(* "line 12: 5 fields, expected 4" -> 12; 0 when the report is not in that form. *)
+f=reportline(s:str):i64{
+  let colon=str.indexof(s;":");
+  if(!str.startswith(s;"line ") || colon<6){
+    <0
+  }el{};
+  let digits=mp.cut(s;5;colon);
+  if(!mp.isdigits(digits) || digits.len>12){
+    <0
+  }el{};
+  <mp.digitsval(digits)
+};
+
+f=breaks(fields:@str):i64{
+  let n=mut.0;
+  lp(let i=0;i<fields.len;i=i+1){
+    n=n+str.split(fields.get(i);"\n").len-1
+  };
+  <n
+};
+
+(* A header has no field that reads as an amount or a date, and at least one with text. *)
+f=looksheader(fields:@str):bool{
+  let text=mut.false;
+  lp(let i=0;i<fields.len;i=i+1){
+    let s:str=fields.get(i);
+    if(mp.isnumeric(s) || mp.guessdateformat(@(s)).len>0){
+      <false
+    }el{};
+    if(str.trim(s).len>0){
+      text=true
+    }el{}
+  };
+  <text
+};
+
+f=cellsof(file:str;line:i64;fields:@str):@$rawfield{
+  let out=mut.@();
+  lp(let c=0;c<fields.len;c=c+1){
+    out=out.push(ft.exactfield(fields.get(c);"csv";ft.lineloc(file;"csv";line;c+1)))
+  };
+  <out
+};
+
+(* A row as read: its cells, and every named field absent until a mapping is applied. *)
+f=cellrow(file:str;line:i64;fields:@str):$rawrow{
+  <$rawrow{loc:ft.lineloc(file;"csv";line;0);cells:cellsof(file;line;fields);date:ft.absentfield();description:ft.absentfield();amount:ft.absentfield();debit:ft.absentfield();credit:ft.absentfield();balance:ft.absentfield();currency:ft.absentfield()}
+};
+
+f=raggedreason(got:i64;want:i64;hasheader:bool):str{
+  let g=str.fromint(got);
+  let w=str.fromint(want);
+  if(hasheader){
+    <"\(g) fields, header has \(w)"
+  }el{};
+  <"\(g) fields, expected \(w)"
+};
+
+f=skipreason(rec:$csvrecord;hasheader:bool):str{
+  if(!hasheader){
+    <"a line above the first transaction, skipped"
+  }el{};
+  if(rec.txn){
+    <"a line with a date and an amount above the column header, skipped"
+  }el{};
+  <"a line above the column header, skipped"
+};
+
+f=istxn(fields:@str):bool{
+  let date=mut.false;
+  let amount=mut.false;
+  lp(let i=0;i<fields.len;i=i+1){
+    let s:str=fields.get(i);
+    if(mp.guessdateformat(@(s)).len>0){
+      date=true
+    }el if(mp.isnumeric(s)){
+      amount=true
+    }el{}
+  };
+  <date && amount
+};
+
+f=isblank(fields:@str):bool{
+  lp(let i=0;i<fields.len;i=i+1){
+    if(str.trim(fields.get(i)).len>0){
+      <false
+    }el{}
+  };
+  <true
+};
+
+(* True when the header is as wide as the row and names every column the row fills. *)
+f=names(header:@str;row:@str):bool{
+  if(header.len!=row.len){
+    <false
+  }el{};
+  lp(let i=0;i<row.len;i=i+1){
+    if(str.trim(row.get(i)).len>0 && str.trim(header.get(i)).len==0){
+      <false
+    }el{}
+  };
+  <true
+};
+
+f=same(a:@str;b:@str):bool{
+  if(a.len!=b.len){
+    <false
+  }el{};
+  lp(let i=0;i<a.len;i=i+1){
+    if(!str.eq(a.get(i);b.get(i))){
+      <false
+    }el{}
+  };
+  <true
+};
+
+f=namesmoney(fields:@str):bool{
+  let nm=mp.namemapping(fields);
+  <nm.date>=0 && nm.amountstyle.len>0 && looksheader(fields)
+};
+
+(* The header by its names, -1 when there is none. A summary block can also name a date and an
+   amount, so the one that fits the most transactions below it wins, the first of equals. Only
+   the first twenty are compared: a header repeated on every page is one of them. *)
+f=namedheader(recs:@$csvrecord):i64{
+  let best=mut.0-1;
+  let bestfits=mut.0;
+  let tried=mut.0;
+  lp(let i=0;i<recs.len && tried<20;i=i+1){
+    let h=recs.get(i);
+    if(namesmoney(h.fields)){
+      tried=tried+1;
+      let fits=mut.0;
+      lp(let j=i+1;j<recs.len;j=j+1){
+        let r=recs.get(j);
+        if(r.txn && names(h.fields;r.fields)){
+          fits=fits+1
+        }el{}
+      };
+      if(best<0 || fits>bestfits){
+        best=i;
+        bestfits=fits
+      }el{}
+    }el{}
+  };
+  <best
+};
+
+(* The commonest width among the transactions, 0 when there are none. *)
+f=txnwidth(recs:@$csvrecord):i64{
+  let widths=mut.@();
+  lp(let i=0;i<recs.len;i=i+1){
+    let r=recs.get(i);
+    if(r.txn && !mp.used(widths;r.fields.len)){
+      widths=widths.push(r.fields.len)
+    }el{}
+  };
+  let best=mut.0;
+  let most=mut.0;
+  lp(let k=0;k<widths.len;k=k+1){
+    let n=mut.0;
+    lp(let j=0;j<recs.len;j=j+1){
+      let q=recs.get(j);
+      if(q.txn && q.fields.len==widths.get(k)){
+        n=n+1
+      }el{}
+    };
+    if(n>most){
+      most=n;
+      best=widths.get(k)
+    }el{}
+  };
+  <best
+};
+
+(* The table when no transaction and no known name says where it is: the first record with text
+   is the header, or the first row when it holds a date or a figure. *)
+f=firsttable(recs:@$csvrecord):$csvtable{
+  lp(let i=0;i<recs.len;i=i+1){
+    let r=recs.get(i);
+    if(looksheader(r.fields)){
+      <$csvtable{header:i;first:i+1;width:r.fields.len}
+    }el{};
+    if(!isblank(r.fields)){
+      <$csvtable{header:0-1;first:i;width:r.fields.len}
+    }el{}
+  };
+  <$csvtable{header:0-1;first:recs.len;width:0}
+};
+
+f=findtable(recs:@$csvrecord):$csvtable{
+  let named=namedheader(recs);
+  if(named>=0){
+    <$csvtable{header:named;first:named+1;width:recs.get(named).fields.len}
+  }el{};
+  let width=txnwidth(recs);
+  if(width==0){
+    <firsttable(recs)
+  }el{};
+  let at=mut.0-1;
+  lp(let i=0;i<recs.len && at<0;i=i+1){
+    let r=recs.get(i);
+    if(r.txn && r.fields.len==width){
+      at=i
+    }el{}
+  };
+  (* Rows of the table that lack a date or an amount may come before the first that has both. *)
+  let first=mut.at;
+  let up=mut.true;
+  lp(let i=at-1;i>=0 && up;i=i-1){
+    let r=recs.get(i);
+    if(isblank(r.fields) || (r.fields.len==width && !looksheader(r.fields))){
+      first=i
+    }el{
+      up=false
+    }
+  };
+  if(first>0){
+    let h=recs.get(first-1);
+    if(looksheader(h.fields) && names(h.fields;recs.get(at).fields)){
+      <$csvtable{header:first-1;first:first;width:width}
+    }el{}
+  }el{};
+  <$csvtable{header:0-1;first:first;width:width}
+};
+
+f=readrecords(r:$csvreader):$csvread{
+  let recs=mut.@();
+  let line=mut.1;
+  let seen=mut.0;
+  let done=mut.false;
+  let why=mut."";
+  lp(let it=0;!done && it<=maxrows();it=it+1){
+    if(csv.atend(r)){
+      done=true
+    }el{
+      let st=step(r);
+      if(!st.ok){
+        done=true;
+        if(!str.eq(st.kind;"eof")){
+          why="the file could not be read as CSV (\(st.kind), line \(str.fromint(st.line)))"
+        }el{}
+      }el{
+        let report=csv.raggedreport(r);
+        if(report.len>seen){
+          let at=reportline(report.get(report.len-1));
+          if(at>0){
+            line=at
+          }el{};
+          seen=report.len
+        }el{};
+        recs=recs.push($csvrecord{line:line;fields:st.fields;txn:istxn(st.fields)});
+        line=line+1+breaks(st.fields)
+      }
+    };
+    if(it==maxrows()){
+      why="the file has more rows than one statement can"
+    }el{}
+  };
+  csv.close(r);
+  <$csvread{why:why;kind:"";records:recs}
+};
+
+f=readwith(data:@(byte);enc:str;delim:str):$csvread{
+  <mt csv.readeropts(data;csv.opts(delim;"";enc;"";"report";false)) {
+    $ok:r readrecords(r);
+    $csverr:e $csvread{why:"the file could not be read as CSV (\(e.kind), line \(str.fromint(e.line as i64)))";kind:e.kind;records:@()}
+  }
+};
+
+f=txncount(recs:@$csvrecord):i64{
+  let n=mut.0;
+  lp(let i=0;i<recs.len;i=i+1){
+    if(recs.get(i).txn){
+      n=n+1
+    }el{}
+  };
+  <n
+};
+
+(* The records under the delimiter std.csv detects. When it detects none, or one that yields no
+   transaction, the delimiter that yields the most; std.csv's own answer when none or two do. *)
+f=readall(data:@(byte)):$csvread{
+  let enc=encodingfor(data);
+  let sniffed=readwith(data;enc;"");
+  if(txncount(sniffed.records)>0 || (sniffed.why.len>0 && !str.eq(sniffed.kind;"delimiter"))){
+    <sniffed
+  }el{};
+  let best=mut.sniffed;
+  let most=mut.0;
+  let tied=mut.false;
+  let delims=@(",";";";"\t";"|");
+  lp(let k=0;k<delims.len;k=k+1){
+    let got=readwith(data;enc;delims.get(k));
+    let n=txncount(got.records);
+    if(got.why.len==0 && n>most){
+      best=got;
+      most=n;
+      tied=false
+    }el if(got.why.len==0 && n>0 && n==most){
+      tied=true
+    }el{}
+  };
+  if(tied){
+    <sniffed
+  }el{};
+  <best
+};
+
+f=fromrecords(file:str;recs:@$csvrecord):$importresult{
+  let tb=findtable(recs);
+  let hasheader=tb.header>=0;
+  let header=mut.@();
+  let headerline=mut.0;
+  let rows=mut.@();
+  let samples=mut.@();
+  let rejected=mut.@();
+  lp(let i=0;i<recs.len;i=i+1){
+    let rec=recs.get(i);
+    if(i==tb.header){
+      header=rec.fields;
+      headerline=rec.line
+    }el if(i<tb.first){
+      rejected=rejected.push($rejectedrow{loc:ft.lineloc(file;"csv";rec.line;0);reason:skipreason(rec;hasheader);fieldcount:0;expected:0})
+    }el if(rec.fields.len!=tb.width){
+      rejected=rejected.push($rejectedrow{loc:ft.lineloc(file;"csv";rec.line;0);reason:raggedreason(rec.fields.len;tb.width;hasheader);fieldcount:rec.fields.len;expected:tb.width})
+    }el if(hasheader && same(header;rec.fields)){
+      rejected=rejected.push($rejectedrow{loc:ft.lineloc(file;"csv";rec.line;0);reason:"the column header repeated, skipped";fieldcount:0;expected:0})
+    }el{
+      rows=rows.push(cellrow(file;rec.line;rec.fields));
+      samples=samples.push(rec.fields)
+    }
+  };
+  if(rows.len==0){
+    <failed(file;"the file has no rows to import")
+  }el{};
+  <$importresult{file:file;filekind:"csv";ok:true;error:"";mapping:mp.proposemapping(header;samples;headerline);rows:rows;rejected:rejected;opening:ft.nobalance();closing:ft.nobalance()}
+};
+
+(* Read one CSV statement held in memory. file is the name shown to the user and recorded in
+   every location; it is not opened. *)
+f=readcsv(file:str;data:@(byte)):$importresult{
+  if(data.len==0){
+    <failed(file;"the file is empty")
+  }el{};
+  let got=readall(data);
+  if(got.why.len>0){
+    <failed(file;got.why)
+  }el{};
+  <fromrecords(file;got.records)
+};

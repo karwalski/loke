@@ -1,9 +1,12 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.privacy.evaluation;
 
 i=str:std.str;
+i=json:std.json;
+i=sh:shared.types;
+i=ph:core.privacy.placeholder;
 
 t=$evaluationresult{
   layerid:str;
@@ -22,18 +25,80 @@ t=$comparisonmatrix{
   totaltexts:i64
 };
 
+(* AD1.2. A labelled entity or a detection, in BYTE offsets; see the entity-level scoring
+   section below. *)
+t=$labelspan{
+  kind:str;
+  start:i64;
+  end:i64
+};
+
+(* AD1.2. Entity-level counts for one layer or combination of layers, accumulated across
+   texts. regions and spurious count merged detection regions; spurious is the false positives. *)
+t=$entityscore{
+  labelled:i64;
+  matched:i64;
+  directlabelled:i64;
+  directmatched:i64;
+  regions:i64;
+  spurious:i64
+};
+
+(* Basis points, because a threshold is compared exactly.
+
+   These were introduced because at toke 0b0bc4e a bare f64 RETURN was corrupted across a
+   module boundary (T-20), so a recall floor expressed as 0.90 could not be asserted from a
+   test at all. toke 3.1.0 fixed that (B5, LS1.1h). Basis points stay because the integer is
+   the honest unit: a recall floor is a policy threshold, 93.2% has three digits of meaning,
+   not seventeen, and 9000 compares with 9000 exactly.
+
+   Rounds rather than truncating — `9999.6` basis points is 100%, not 99.99%. *)
+f=ratiobp(num:i64;den:i64):i64{
+  if(den==0){
+    <0
+  }el{
+    <((num * 10000) + (den / 2)) / den
+  }
+};
+
+f=precisionbp(tp:i64;fp:i64):i64{
+  <ratiobp(tp;tp+fp)
+};
+
+f=recallbp(tp:i64;fn2:i64):i64{
+  <ratiobp(tp;tp+fn2)
+};
+
+f=f1bp(pbp:i64;rbp:i64):i64{
+  if(pbp+rbp==0){
+    <0
+  }el{
+    <(2 * pbp * rbp) / (pbp + rbp)
+  }
+};
+
+f=bplabel(bp:i64):str{
+  (* 9550 -> "95.50%". Integer arithmetic throughout, so the rendering cannot drift from
+     the value the assertion used. *)
+  let whole=bp / 100;
+  let frac=bp - (whole * 100);
+  let fracstr:str=mut.str.fromi64(frac);
+  if(frac<10){fracstr=str.concat("0";fracstr)}el{};
+  <"\(str.fromint(whole)).\(fracstr)%"
+};
+
 f=computeprecision(tp:i64;fp:i64):f64{
-  if(tp+fp=0){<0.0}el{};
+  if(tp+fp==0){<0.0}el{};
   <(tp as f64)/((tp+fp) as f64)
 };
 
 f=computerecall(tp:i64;fn2:i64):f64{
-  if(tp+fn2=0){<0.0}el{};
+  if(tp+fn2==0){<0.0}el{};
   <(tp as f64)/((tp+fn2) as f64)
 };
 
 f=computef1(precision:f64;recall:f64):f64{
-  if(precision+recall=0.0){<0.0}el{};
+  if(precision+recall==0.0){<0.0}el{};
   <2.0*precision*recall/(precision+recall)
 };
 
@@ -54,5 +119,417 @@ f=evaluatelayer(layerid:str;detected:i64;labelled:i64;matched:i64):$evaluationre
 };
 
 f=formatresult(r:$evaluationresult):str{
-  <str.concat(r.layerid;str.concat(": P=";str.concat(str.fromfloat(r.precision);str.concat(" R=";str.concat(str.fromfloat(r.recall);str.concat(" F1=";str.fromfloat(r.f1)))))))
+  <"\(r.layerid): P=\(str.fromfloat(r.precision)) R=\(str.fromfloat(r.recall)) F1=\(str.fromfloat(r.f1))"
+};
+
+(* $comparisonmatrix was declared when this module was written and never constructed, which
+   is most of why AD1.2 could not be measured: there was no shape to put a per-layer result
+   into. These three give it one. *)
+f=newmatrix(totallabelled:i64;totaltexts:i64):$comparisonmatrix{
+  <$comparisonmatrix{layers:@($evaluationresult);totallabelled:totallabelled;totaltexts:totaltexts}
+};
+
+f=addlayer(m:$comparisonmatrix;r:$evaluationresult):$comparisonmatrix{
+  (* Returns the new matrix. A callee cannot mutate its caller's struct, and `.push` returns
+     the new array rather than appending in place — the defect class that made thirteen
+     accumulations in this repository silently do nothing (LS1.1a). *)
+  <$comparisonmatrix{layers:m.layers.push(r);totallabelled:m.totallabelled;totaltexts:m.totaltexts}
+};
+
+f=evaluatelayerbp(layerid:str;detected:i64;labelled:i64;matched:i64):$evaluationresult{
+  (* The same arithmetic as evaluatelayer, with the ratios computed in basis points and then
+     divided locally into the f64 fields. The f64 fields are kept because $evaluationresult
+     crosses as a struct, where they survive; what must not cross is a bare f64 return. *)
+  let tp=matched;
+  let fp=mut.detected-matched;
+  let fn2=mut.labelled-matched;
+  if(fp<0){fp=0}el{};
+  if(fn2<0){fn2=0}el{};
+  let pbp=precisionbp(tp;fp);
+  let rbp=recallbp(tp;fn2);
+  let fbp=f1bp(pbp;rbp);
+  <$evaluationresult{
+    layerid:layerid;detections:detected;
+    truepositives:tp;falsepositives:fp;falsenegatives:fn2;
+    precision:(pbp as f64)/10000.0;
+    recall:(rbp as f64)/10000.0;
+    f1:(fbp as f64)/10000.0
+  }
+};
+
+(* ── AD1.2 / AD1.3: entity-level scoring ─────────────────────────────────────
+
+   Everything above scores COUNTS a caller has already worked out. What was missing is the
+   step that works them out: deciding, for one text, which labelled entities a detector
+   caught and which of its detections were spurious. Each caller wrote that loop for itself
+   (tests/integration/test_detection_recall.tk had its own), so two scorers could disagree
+   about what a hit is without anyone noticing. It lives here now, once.
+
+   The unit is the ENTITY, not the token and not the detection:
+
+     recall     labelled entities overlapped by at least one detection, over labelled
+                entities. Any overlap counts and the detector's type label is ignored. That
+                is the leakage question: masking is by span, so a span that was masked did
+                not leave the device, whatever the layer called it.
+     precision  detections that overlap SOME real PII, over detections. It is reported as
+                the utility cost of the recall, never as the headline.
+
+   A false positive is a detection overlapping no real PII. "Real PII" includes entities of
+   types loke claims no detector for (ACN, ...): masking one of those is a lucky
+   catch, not a utility cost. The caller leaves them out of the recall denominator, because
+   scoring loke against types it has no detector for conflates two different problems.
+
+   Spans are BYTE offsets, because that is what loke's detectors report (regex.tk recovers
+   them with str.indexof). The privacy-filter sidecar counts Unicode code points, and
+   bytestart converts. The corpus's own offsets are not trusted at all: placelabel finds each
+   labelled value in the text as loke decoded it, for the reason given there. $labelspan and $entityscore are declared at the top of the module. *)
+
+f=emptyscore():$entityscore{
+  <$entityscore{labelled:0;matched:0;directlabelled:0;directmatched:0;regions:0;spurious:0}
+};
+
+f=spanoverlaps(astart:i64;aend:i64;bstart:i64;bend:i64):bool{
+  <astart<bend && bstart<aend
+};
+
+f=coveredby(spans:@$labelspan;start:i64;end:i64):bool{
+  let found=mut.false;
+  lp(let i=0;i<spans.len;i=i+1){
+    let s:$labelspan=spans.get(i);
+    if(spanoverlaps(s.start;s.end;start;end)){ found=true }el{}
+  };
+  <found
+};
+
+(* The byte offset at which code point number charoff begins. A UTF-8 continuation byte
+   (0x80-0xBF) does not start a code point, so it is walked over without being counted. An
+   offset past the end answers the text's byte length. *)
+f=bytestart(text:str;charoff:i64):i64{
+  let n=str.len(text) as i64;
+  let seen=mut.0;
+  let at=mut.n;
+  let done=mut.false;
+  lp(let b=0;b<n && !done;b=b+1){
+    let c=str.charat(text;b);
+    if(c>=128 && c<192){}el if(seen==charoff){
+      at=b;
+      done=true
+    }el{
+      seen=seen+1
+    }
+  };
+  <at
+};
+
+(* How many code points the text holds: every byte that is not a UTF-8 continuation byte. The
+   length bytestart's offsets are counted against. *)
+f=charcount(text:str):i64{
+  let n=str.len(text) as i64;
+  let seen=mut.0;
+  lp(let b=0;b<n;b=b+1){
+    let c=str.charat(text;b);
+    if(c>=128 && c<192){}el{ seen=seen+1 }
+  };
+  <seen
+};
+
+(* Direct identifiers: a value that names one person on its own. The set is the one
+   docs/specifications/regulatory-defaults.md gives for its presets (full name, email,
+   phone, national or tax ID, passport), in the corpus's type names. Card numbers, ABNs,
+   IP addresses, URLs and API keys are sensitive, but none names a person by itself, so
+   none is held to this floor. *)
+f=isdirectidentifier(kind:str):bool{
+  let k=sh.strlower(kind);
+  <str.eq(k;"person") || str.eq(k;"email") || str.eq(k;"phone_au") || str.eq(k;"phone_us")
+   || str.eq(k;"au_tfn") || str.eq(k;"ssn_us") || str.eq(k;"au_medicare")
+   || str.eq(k;"passport") || str.eq(k;"driver_licence") || str.eq(k;"au_crn")
+   || str.eq(k;"uk_nhs_number") || str.eq(k;"uk_nino") || str.eq(k;"uk_driving_licence")
+   || str.eq(k;"sg_nric")
+};
+
+(* THE RECALL FLOOR ON DIRECT IDENTIFIERS: 99.00%, held in basis points so it is compared
+   exactly (see the note on basis points above).
+
+   Why this number. A missed direct identifier is the failure this product exists to
+   prevent: it names a person to a third party. So the floor is as high as the shipped
+   regex layer can hold on tests/fixtures/pii-corpus (seed 20260919) and no lower.
+
+   RG1.7 (2026-10-01) raised it from 92.50%, on a measurement. The four AU_TFN misses that
+   held it there were the hyphen-separated form, which patautfn now accepts (still
+   checksum-gated), and RG1.7 added Medicare as a scored direct identifier with its own
+   formats. On the corpus as RG1.7 left it the layer finds 71 of 71 direct identifiers
+   (the old detector found 54 of the same 71), so losing ONE takes it to 98.59% and fails.
+   RG1.7a (2026-10-01) added CRN, passport and driver licence cases, scored as direct
+   identifiers (au_crn joins the list above), and left the floor where it is: the layer
+   finds 81 of 81, so losing one takes it to 98.77% and fails.
+   The UK and Singapore detectors (RG1.7a, completed 2026-10-01) added NHS number, NINO, GB driver number and NRIC/FIN cases, scored
+   as direct identifiers (national, health and licence IDs; a sort code, like a BSB, is
+   not), and left the floor where it is: the layer finds 93 of 93, so losing one takes it
+   to 98.92% and fails.
+   Lowering it to make a build pass is the regression it exists to catch; a new corpus
+   case loke misses lowers it only with the case named here.
+
+   It applies to the direct identifiers the layers under test are responsible for. In CI
+   that is the regex layer alone. PERSON, which only a model layer finds, is measured by
+   AD1.3 (tests/integration/test_layer_marginal.tk) but not floored: that layer needs a
+   local model CI does not have, and its answers vary between runs. *)
+f=directrecallfloorbp():i64{
+  <9900
+};
+
+(* Measuring nothing is not meeting a floor: zero labelled entities fails. *)
+f=meetsfloor(matched:i64;labelled:i64;floorbp:i64):bool{
+  <labelled>0 && recallbp(matched;labelled-matched)>=floorbp
+};
+
+(* Two layers' detections, all of them. What a combination of layers catches is judged on
+   this, never on a merged list: merging drops a detection that overlaps one already kept,
+   and the dropped one may be the only one covering some entity. *)
+f=joinspans(a:@$labelspan;b:@$labelspan):@$labelspan{
+  let out=mut.@($labelspan);
+  let na=a.len as i64;
+  lp(let i=0;i<na+(b.len as i64);i=i+1){
+    if(i<na){ out=out.push(a.get(i)) }el{ out=out.push(b.get(i-na)) }
+  };
+  <out
+};
+
+(* Detections as REGIONS, which is how the utility cost is counted: overlapping detections
+   are one masked region, the union of their spans. Without this, two layers flagging the
+   same decoy would count two false positives where one region was masked.
+
+   The union, not the first one kept: dropping a detection that overlaps a kept one would
+   judge the region by the kept part alone, and call it spurious when the dropped part is
+   the bit that covers the PII. *)
+f=absorb(spans:@$labelspan;d:$labelspan):@$labelspan{
+  (* spans are pairwise disjoint, so a span skipped before cur grew cannot overlap what it
+     grew by: that growth lies inside a span it absorbed, which the skipped one does not
+     touch. One pass is therefore enough. *)
+  let out=mut.@($labelspan);
+  let cs=mut.d.start;
+  let ce=mut.d.end;
+  lp(let i=0;i<spans.len;i=i+1){
+    let s:$labelspan=spans.get(i);
+    if(spanoverlaps(s.start;s.end;cs;ce)){
+      if(s.start<cs){ cs=s.start }el{};
+      if(s.end>ce){ ce=s.end }el{}
+    }el{
+      out=out.push(s)
+    }
+  };
+  <out.push($labelspan{kind:d.kind;start:cs;end:ce})
+};
+
+f=mergedetections(kept:@$labelspan;add:@$labelspan):@$labelspan{
+  let out=mut.kept;
+  lp(let i=0;i<add.len;i=i+1){
+    out=absorb(out;add.get(i))
+  };
+  <out
+};
+
+f=countcovered(scored:@$labelspan;dets:@$labelspan;directonly:bool):i64{
+  let n=mut.0;
+  lp(let i=0;i<scored.len;i=i+1){
+    let e:$labelspan=scored.get(i);
+    if(!directonly || isdirectidentifier(e.kind)){
+      if(coveredby(dets;e.start;e.end)){ n=n+1 }el{}
+    }el{}
+  };
+  <n
+};
+
+f=isdirectspan(s:$labelspan):bool{
+  <isdirectidentifier(s.kind)
+};
+
+f=countdirect(scored:@$labelspan):i64{
+  let n=mut.0;
+  lp(let i=0;i<scored.len;i=i+1){
+    if(isdirectspan(scored.get(i))){ n=n+1 }el{}
+  };
+  <n
+};
+
+f=countspurious(dets:@$labelspan;realpii:@$labelspan):i64{
+  let n=mut.0;
+  lp(let i=0;i<dets.len;i=i+1){
+    let d:$labelspan=dets.get(i);
+    if(!coveredby(realpii;d.start;d.end)){ n=n+1 }el{}
+  };
+  <n
+};
+
+(* The kind each layer gave every detection that overlaps no real PII, one entry per
+   detection and BEFORE merging: which types a layer's false positives come from (AD1.3).
+   Regions are what the cost is counted in (scoretext); this is the attribution, so a
+   region made of two spurious detections contributes two entries here. A region is
+   spurious only when every detection in it is, so the length of this list is never below
+   the spurious regions scoretext counts for the same detections. *)
+f=spuriouskinds(dets:@$labelspan;realpii:@$labelspan):@str{
+  let out=mut.@();
+  lp(let i=0;i<dets.len;i=i+1){
+    let d:$labelspan=dets.get(i);
+    if(!coveredby(realpii;d.start;d.end)){ out=out.push(d.kind) }el{}
+  };
+  <out
+};
+
+f=countkind(kinds:@str;kind:str):i64{
+  let n=mut.0;
+  lp(let i=0;i<kinds.len;i=i+1){
+    if(str.eq(kinds.get(i);kind)){ n=n+1 }el{}
+  };
+  <n
+};
+
+f=seenbefore(kinds:@str;upto:i64):bool{
+  let found=mut.false;
+  lp(let j=0;j<upto;j=j+1){
+    if(str.eq(kinds.get(j);kinds.get(upto))){ found=true }el{}
+  };
+  <found
+};
+
+f=spaceafter(sofar:str):str{
+  if(str.len(sofar)>0){ <" " }el{};
+  <""
+};
+
+(* "KIND=n KIND=n", each kind once, in the order first seen. Empty for no kinds. *)
+f=kindtally(kinds:@str):str{
+  let out=mut."";
+  lp(let i=0;i<kinds.len;i=i+1){
+    if(!seenbefore(kinds;i)){
+      out="\(out)\(spaceafter(out))\(kinds.get(i))=\(numtext(countkind(kinds;kinds.get(i))))"
+    }el{}
+  };
+  <out
+};
+
+(* Scores one text into acc. scored is the labelled entities recall is computed over;
+   realpii is every labelled entity that is genuinely PII (scored plus the types with no
+   detector), which a detection must overlap not to be a false positive. dets is every
+   detection of every layer being scored (joinspans); recall is judged on all of them, and
+   detections and false positives are counted as merged regions. *)
+f=scoretext(scored:@$labelspan;realpii:@$labelspan;dets:@$labelspan;acc:$entityscore):$entityscore{
+  let merged=mergedetections(@();dets);
+  <$entityscore{
+    labelled:acc.labelled+(scored.len as i64);
+    matched:acc.matched+countcovered(scored;dets;false);
+    directlabelled:acc.directlabelled+countdirect(scored);
+    directmatched:acc.directmatched+countcovered(scored;dets;true);
+    regions:acc.regions+(merged.len as i64);
+    spurious:acc.spurious+countspurious(merged;realpii)
+  }
+};
+
+(* Entity-level precision: detections that overlap real PII, over detections. Not
+   tp/(tp+fp) with tp counted on the labelled side, because one detection can cover two
+   entities and two detections one, so the two sides are different units. *)
+f=entityprecisionbp(s:$entityscore):i64{
+  <ratiobp(s.regions-s.spurious;s.regions)
+};
+
+f=entityrecallbp(s:$entityscore):i64{
+  <recallbp(s.matched;s.labelled-s.matched)
+};
+
+f=directrecallbp(s:$entityscore):i64{
+  <recallbp(s.directmatched;s.directlabelled-s.directmatched)
+};
+
+f=addscores(a:$entityscore;b:$entityscore):$entityscore{
+  <$entityscore{
+    labelled:a.labelled+b.labelled;
+    matched:a.matched+b.matched;
+    directlabelled:a.directlabelled+b.directlabelled;
+    directmatched:a.directmatched+b.directmatched;
+    regions:a.regions+b.regions;
+    spurious:a.spurious+b.spurious
+  }
+};
+
+(* ── Reading the corpus and the layers into spans ─────────────────────────── *)
+
+(* The labelled entities of one corpus case (tests/fixtures/pii-corpus), in byte offsets.
+   scoredonly keeps the entities recall is computed over: labelled expected_detected and not
+   NOT_PII. Without it, every entity that is genuinely PII, which is what a false positive
+   is judged against. NOT_PII decoys are never returned: they exist to be NOT detected. *)
+f=corpuslabels(text:str;ents:@$jsonval;scoredonly:bool):@$labelspan{
+  let out=mut.@($labelspan);
+  lp(let i=0;i<ents.len;i=i+1){
+    let e=ents.get(i);
+    let kind=mt json.str(e;"type") { $ok:s s; $err:x "" };
+    let value=mt json.str(e;"value") { $ok:s s; $err:x "" };
+    let cstart=mt json.i64(e;"start") { $ok:n n; $err:x 0-1 };
+    let cend=mt json.i64(e;"end") { $ok:n n; $err:x 0-1 };
+    if(str.len(kind)>0 && !str.eq(kind;"NOT_PII") && cstart>=0 && cend>cstart && (!scoredonly || (mt json.bool(e;"expected_detected"){$ok:okv okv;$err:errv false}))){
+      out=out.push(placelabel(text;kind;value;cstart;cend))
+    }el{}
+  };
+  <out
+};
+
+(* Where a labelled entity is in the text AS LOKE READ IT. The corpus's offsets count code
+   points in the text Python wrote, and that is not always the text toke decodes: std.json
+   turns the escape for an em dash into the five letters "u2014" (T-47, measured 2026-09-28
+   on this corpus), so in the twelve texts containing one every later offset is four bytes
+   out. The generator guarantees each labelled value occurs exactly once in its text, so the
+   value is located instead; the converted offset is used only when it cannot be. *)
+f=placelabel(text:str;kind:str;value:str;cstart:i64;cend:i64):$labelspan{
+  let at=mut.(0-1);
+  if(str.len(value)>0){ at=str.indexof(text;value) }el{};
+  if(at>=0){ <$labelspan{kind:kind;start:at;end:at+(str.len(value) as i64)} }el{};
+  <$labelspan{kind:kind;start:bytestart(text;cstart);end:bytestart(text;cend)}
+};
+
+(* What a detection layer that reports spans found, as spans. *)
+f=entityspans(ents:@$piientity):@$labelspan{
+  let out=mut.@($labelspan);
+  lp(let i=0;i<ents.len;i=i+1){
+    let e:$piientity=ents.get(i);
+    out=out.push($labelspan{kind:e.entitytype;start:e.start as i64;end:e.end as i64})
+  };
+  <out
+};
+
+(* What a layer that reports only VALUES found (core.privacy.ner leaves start and end at 0),
+   as the spans the pipeline would mask: placeholder.applytotext replaces the value wherever
+   it occurs, so every occurrence is a span; a second spelling only where it is a word of its
+   own (placeholder.reaches). A value that does not occur in the text masks
+   nothing and yields no span; it is neither a hit nor a utility cost. *)
+f=valuespans(text:str;ents:@$piientity):@$labelspan{
+  let out=mut.@($labelspan);
+  let n=str.len(text) as i64;
+  lp(let i=0;i<ents.len;i=i+1){
+    let e:$piientity=ents.get(i);
+    let vlen=str.len(e.value) as i64;
+    if(vlen>0){
+      let from=mut.0;
+      lp(let k=0;from<n;k=k+1){
+        let off=str.indexof(mt str.slice(text;from;n){$ok:okv okv;$err:errv ""};e.value);
+        if(off<0){
+          from=n
+        }el{
+          if(ph.reaches(text;e;from+off)){ out=out.push($labelspan{kind:e.entitytype;start:from+off;end:from+off+vlen}) }el{};
+          from=from+off+vlen
+        }
+      }
+    }el{}
+  };
+  <out
+};
+
+(* A count as text, for interpolation. A str.fromi64 call written directly inside an
+   interpolation is read as an i64 at this pin and prints the string's address (measured
+   2026-09-28: "matched=36322935744"); returned from a function declared str, it is a str. *)
+f=numtext(n:i64):str{
+  <str.fromi64(n)
+};
+
+(* One line a script can parse and a person can read. Recall comes first: it is the
+   headline. *)
+f=scoreline(layerid:str;s:$entityscore):str{
+  <"layer=\(layerid) recall=\(bplabel(entityrecallbp(s))) matched=\(numtext(s.matched)) labelled=\(numtext(s.labelled)) direct_recall=\(bplabel(directrecallbp(s))) direct_matched=\(numtext(s.directmatched)) direct_labelled=\(numtext(s.directlabelled)) precision=\(bplabel(entityprecisionbp(s))) detections=\(numtext(s.regions)) false_positives=\(numtext(s.spurious))"
 };

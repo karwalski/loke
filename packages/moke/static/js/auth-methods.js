@@ -14,7 +14,9 @@
 (function () {
   'use strict';
 
-  var LOKE_URL = window.LOKE_URL || 'http://127.0.0.1:11430';
+  // BG1.4: credentials are loke's settings, which go to loke directly and never through
+  // moke's origin (see base.tkt), so this is loke's own address whatever window.LOKE_URL is.
+  var LOKE_URL = window.LOKE_DIRECT ?? 'http://127.0.0.1:11430';
 
   // ── Auth type definitions ─────────────────────────────────────────────
 
@@ -236,23 +238,19 @@
       body += '&scope=' + encodeURIComponent(scopes.trim());
     }
 
-    var resp = await fetch(LOKE_URL + '/api/proxy', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    // moke's proxy (MK19.9, moke-proxy.js), not loke's port: loke has no /api/proxy.
+    if (!window.MokeProxy) throw new Error('moke-proxy.js is not loaded on this page');
+    var data;
+    try {
+      data = await window.MokeProxy.json({
         url:     tokenUrl,
         method:  'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body:    body
-      })
-    });
-
-    if (!resp.ok) {
-      var errText = await resp.text();
-      throw new Error('OAuth token request failed (' + resp.status + '): ' + errText);
+      });
+    } catch (e) {
+      throw new Error('OAuth token request failed: ' + e.message);
     }
-
-    var data = await resp.json();
 
     // Attach a local timestamp so we can check expiry later
     data._fetched_at = Date.now();

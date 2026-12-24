@@ -1,103 +1,271 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
-m=browser.pages.api.settings;
+m=page.api.settings;
 i=http:std.http;
 i=str:std.str;
 i=json:std.json;
+i=jx:shared.jsonobj;
 i=file:std.file;
+i=std:std;
 i=kc:core.storage.keychain;
+i=org:shared.origin;
+i=reach:shared.reachability;
 
+(* LS1.4a. What respond answers: the POST handler's status and body, built without a
+   request so that they can be tested. *)
+t=$settingsreply{
+  status:i64;
+  body:str
+};
+
+(* Derived from the home directory, not hardcoded. This read
+   a literal absolute path under one developer's home directory — so on any
+   other account the settings file was never found, every read fell through to "{}",
+   and saved settings silently did nothing. *)
+(* str.concat, not interpolation. A string returned by std.homedir() is TRUNCATED when
+   interpolated — "\(std.homedir())/x" yields 12 characters where str.concat yields the
+   correct 21 — so every path built that way pointed at a directory that does not
+   exist, and db.open failed on it. Interpolating a local or a parameter is fine; it is
+   specifically the value this stdlib call returns. Filed as T-21. *)
 f=settingspath():str{
-  <"/Users/matthew.watt/.loke/settings.json"
+  <str.concat(std.homedir();"/.loke/settings.json")
 };
 
 (* mask an API key for display: show first 4 chars then **** *)
 f=maskkey(key:str):str{
   if(str.len(key)<5){<""}el{};
-  <str.concat(str.slice(key;0;4);"****")
+  <str.concat(mt str.slice(key;0;4){$ok:okv okv;$err:errv ""};"****")
 };
 
-(* remove an API key field from the JSON settings file *)
-f=removekeyfromjson(field:str):bool{
-  let content=mt file.read(settingspath()) {$ok:v v; $err:e "{}"};
-  let parsed=json.dec(content);
-  let ak=json.str(parsed;"anthropic_api_key");
-  let ok=json.str(parsed;"openai_api_key");
-  let port=json.str(parsed;"port");
-  let ollamaurl=json.str(parsed;"ollama_url");
-  (* rebuild JSON without the specified field *)
+(* LS1.4a. The settings file's text with `field` taken out and every other entry kept,
+   each value exactly as it was written: a number stays a number, a nested object stays
+   whole. Returned open, as "{k:v,k:v" with no closing brace, so that a caller can add an
+   entry or close it. "" when the text is not a JSON object, so that a caller can refuse to
+   write rather than replace a file it could not read. Empty text is the empty object.
+
+   removekeyfromjson used to rebuild the file from the four fields it knew by name (the two
+   API keys, port and ollama_url), so saving an API key also discarded every other setting. *)
+f=withoutkey(existing:str;field:str):str{
+  let trimmed:str=str.trim(existing);
+  let text=if(str.len(trimmed)==0){"{}"}el{trimmed};
+  if(!str.startswith(text;"{")){ <"" }el{};
+  <mt json.dec(text) {
+    $ok:o entriesexcept(o;field);
+    $jsonerr:e ""
+  }
+};
+
+f=entriesexcept(o:$jsonval;field:str):str{
+  let ks=jx.keys(o);
   let out=mut."{";
-  let needcomma=mut.false;
-  if(!str.eq(field;"anthropic_api_key")){
-    if(str.len(ak)>0){
-      out=str.concat(out;str.concat("\"anthropic_api_key\":";json.enc(ak)));
-      needcomma=true
+  lp(let i=0;i<ks.len;i=i+1){
+    let k:str=ks.get(i);
+    if(!str.eq(k;field)){
+      if(!str.eq(out;"{")){ out=str.concat(out;",") }el{};
+      out="\(out)\(jx.escape(k)):\(jx.rawvalue(o;k))"
     }el{}
+  };
+  <out
+};
+
+(* LS1.4a. Read-modify-write: the settings text with `key` set to the string `value` and
+   every other entry kept. "" when the existing text is not a JSON object. *)
+f=mergesetting(existing:str;key:str;value:str):str{
+  let entries=withoutkey(existing;key);
+  if(str.len(entries)==0){ <"" }el{};
+  let pair="\(jx.escape(key)):\(jx.escape(value))";
+  if(str.eq(entries;"{")){ <"{\(pair)}" }el{};
+  <"\(entries),\(pair)}"
+};
+
+(* The settings file's text: "{}" when there is no file, "" when there is one and it cannot
+   be read. A read error is not taken for an empty file, because the write that follows
+   would then replace settings this process merely failed to read. *)
+f=currentsettings():str{
+  <currentsettingsat(settingspath())
+};
+
+f=currentsettingsat(path:str):str{
+  if(!file.exists(path)){ <"{}" }el{};
+  <mt file.read(path) {$ok:v v; $err:e ""}
+};
+
+(* Remove an API key field from the JSON settings file, keeping every other entry. A file
+   that cannot be read, or is not a JSON object, is left as it is. *)
+f=removekeyfromjson(field:str):bool{
+  <removekeyfromjsonat(settingspath();field)
+};
+
+f=removekeyfromjsonat(path:str;field:str):bool{
+  let entries=withoutkey(currentsettingsat(path);field);
+  if(str.len(entries)==0){ <false }el{};
+  <mt file.write(path;str.concat(entries;"}")) {$ok:v true; $err:e false}
+};
+
+(* LS1.4a. Whether `key` looks like a credential. Only the two provider keys have a home,
+   the OS keychain (GA2.1); any other key that looks like a secret is refused rather than
+   written to the settings file in plain text. *)
+f=issecretkey(key:str):bool{
+  let k:str=str.lower(key);
+  <str.endswith(k;"_api_key") || str.endswith(k;"apikey") || str.contains(k;"secret") || str.contains(k;"token") || str.contains(k;"password") || str.contains(k;"credential")
+};
+
+
+(* The body is built without a request so it can be tested. The masking is the part
+   worth asserting: a settings endpoint that returned a key in full would be a
+   disclosure, and there was no test for it because the test could not compile. *)
+f=keyfordisplay(service:str;jsonfield:str):str{
+  <maskordefault(apikeyat(settingspath();service;jsonfield))
+};
+
+(* The value of `field` in a settings file's text, "" when it is absent or the text is not
+   JSON. json.str answers a NULL string, not "", for an absent field; normalised here so
+   that no caller holds a null key. *)
+f=legacykey(settingstext:str;field:str):str{
+  let fromjson=mt json.str(mt json.dec(settingstext){$ok:okv okv;$jsonerr:errv jx.emptyobj()};field){$ok:okv okv;$err:errv ""};
+  if(str.len(fromjson)>0){ <fromjson }el{ <"" }
+};
+
+(* GA2.1. A provider key, read the one way every reader reads it (the request path through
+   page.api.pipeline, the settings screen through keyfordisplay), and MIGRATED on that read.
+
+   /api/settings has put a newly saved key in the OS keychain since GA2.1 was first built,
+   but nothing moved a key that was already in settings.json: it stayed there in plain text
+   for good, and was read from there. Now the first read that finds a key in the file and
+   none in the keychain moves it:
+     1. the keychain must have answered "notfound" for the key. Any other failure (locked,
+        denied, no keychain) says nothing about whether a key is stored, and a write over a
+        key this process could not read could replace a different one, so nothing moves;
+     2. the key is written with kc.setapikey and READ BACK, and must come back equal;
+     3. only then is the field taken out of the file, every other setting kept.
+   If any step fails the file is left exactly as it was and the key is still answered from
+   it, so a refusing keychain costs the user nothing they had. The next read tries again.
+
+   A key in BOTH places: the keychain's wins, as before. When the file's copy is the same
+   key, it is a plaintext duplicate and is removed. When it is a DIFFERENT key it is left
+   where it is: which one the user meant is not something to guess, and deleting it could
+   lose the one they wanted (recorded as open on GA2.1).
+
+   No value is logged here; core.storage.keychain.setkey logs the account name only. *)
+f=apikeyat(path:str;service:str;field:str):str{
+  let fromkeychain=kc.getapikey(service);
+  let kind=kc.lastkind();
+  let legacy=legacykey(currentsettingsat(path);field);
+  if(str.len(fromkeychain)>0){
+    if(str.len(legacy)>0 && str.eq(legacy;fromkeychain)){ removekeyfromjsonat(path;field); }el{};
+    <fromkeychain
   }el{};
-  if(!str.eq(field;"openai_api_key")){
-    if(str.len(ok)>0){
-      if(needcomma){out=str.concat(out;",")}el{};
-      out=str.concat(out;str.concat("\"openai_api_key\":";json.enc(ok)));
-      needcomma=true
-    }el{}
+  if(str.len(legacy)==0){ <"" }el{};
+  if(str.eq(kind;"notfound")){
+    finishmigration(path;field;legacy;kc.setapikey(service;legacy);kc.getapikey(service));
   }el{};
-  if(str.len(port)>0){
-    if(needcomma){out=str.concat(out;",")}el{};
-    out=str.concat(out;str.concat("\"port\":";port));
-    needcomma=true
-  }el{};
-  if(str.len(ollamaurl)>0){
-    if(needcomma){out=str.concat(out;",")}el{};
-    out=str.concat(out;str.concat("\"ollama_url\":";json.enc(ollamaurl)))
-  }el{};
-  out=str.concat(out;"}");
-  mt file.write(settingspath();out) {$ok:v true; $err:e false}
+  <legacy
+};
+
+(* The last step of a migration, with the keychain's answers passed in so that a refusal
+   can be tested without a keychain that refuses: the field leaves the file only when the
+   write succeeded AND the key read back is the key written. True when it left. *)
+f=finishmigration(path:str;field:str;value:str;stored:bool;readback:str):bool{
+  if(!stored){ <false }el{};
+  if(str.len(readback)==0 || !str.eq(readback;value)){ <false }el{};
+  <removekeyfromjsonat(path;field)
+};
+
+f=maskordefault(key:str):str{
+  if(str.len(key)>4){
+    <maskkey(key)
+  }el{
+    <"not set"
+  }
+};
+
+f=settingsjson():str{
+  <"{\"anthropic\":\"\(keyfordisplay("anthropic";"anthropic_api_key"))\",\"openai\":\"\(keyfordisplay("openai";"openai_api_key"))\",\"port\":11430,\"ollama_url\":\"http://127.0.0.1:11434\"}"
 };
 
 f=get(req:i64):i64{
-  (* try keychain first for API keys *)
-  let ak=mut.kc.getapikey("anthropic");
-  let ok=mut.kc.getapikey("openai");
-  (* fall back to JSON if keychain returns empty (migration path) *)
-  if(str.len(ak)<1){
-    let content=mt file.read(settingspath()) {$ok:v v; $err:e "{}"};
-    let parsed=json.dec(content);
-    ak=json.str(parsed;"anthropic_api_key")
+  (* GA2.6, GA2.7: foreign Origin or non-loopback Host. See shared.origin. *)
+  if(org.requestrefused(req)){ <org.refuse() }el{};
+  <http.res(200;settingsjson())
+};
+
+f=reply(status:i64;body:str):$settingsreply{
+  <$settingsreply{status:status;body:body}
+};
+
+f=refusal(status:i64;message:str):$settingsreply{
+  <reply(status;"{\"ok\":false,\"error\":\(jx.escape(message))}")
+};
+
+(* An API key goes to the OS keychain and is then taken out of the settings file (the
+   migration path). If the keychain refuses it, the file is not touched and the caller is
+   told so, rather than answered ok with the key stored nowhere. *)
+f=savekey(service:str;field:str;value:str):$settingsreply{
+  if(!kc.setapikey(service;value)){
+    <refusal(500;"the key could not be stored in the OS keychain")
   }el{};
-  if(str.len(ok)<1){
-    let content=mt file.read(settingspath()) {$ok:v v; $err:e "{}"};
-    let parsed=json.dec(content);
-    ok=json.str(parsed;"openai_api_key")
+  removekeyfromjson(field);
+  <reply(200;"{\"ok\":true}")
+};
+
+(* LS1.4a. The body is {"key":"...","value":"..."}, both strings. A non-secret setting is
+   merged into the settings file (read it, change one key, write it back), so every other
+   setting survives; it used to be written as {key:value} over the whole file. A body of any
+   other shape is refused before the file is read. No response echoes a value.
+
+   Concurrency. The server is a pool of pre-forked workers, std.file has no typed rename
+   (file.rename is an untyped ABI name), so the write is not atomic and two POSTs are not
+   serialised. Two concurrent POSTs of different keys can both read the old file, and the
+   later write then loses the earlier key: a lost update. A POST that reads the file while
+   another is half-way through writing it finds no JSON object and is refused with 500
+   without writing. Before LS1.4a every POST lost every other key, so no interleaving is
+   worse than it was. *)
+f=respond(rawbody:str):$settingsreply{
+  let pbody=mt json.dec(rawbody) {$ok:o o; $jsonerr:e jx.emptyobj()};
+  let key=jx.strvalue(pbody;"key";"");
+  if(str.len(key)==0){
+    <refusal(400;"a setting needs a string key")
   }el{};
-  (* mask keys for display *)
-  let akdisplay=mut."not set";
-  if(str.len(ak)>4){ akdisplay=maskkey(ak) }el{};
-  let okdisplay=mut."not set";
-  if(str.len(ok)>4){ okdisplay=maskkey(ok) }el{};
-  <http.res(200;str.concat("{\"anthropic\":\"";str.concat(akdisplay;str.concat("\",\"openai\":\"";str.concat(okdisplay;"\",\"port\":11430,\"ollama_url\":\"http://127.0.0.1:11434\"}")))))
+  if(!str.startswith(jx.rawvalue(pbody;"value");"\"")){
+    <refusal(400;"a setting needs a string value")
+  }el{};
+  let value=jx.strvalue(pbody;"value";"");
+  (* store API keys in OS keychain, not in JSON *)
+  if(str.eq(key;"anthropic_api_key")){
+    <savekey("anthropic";"anthropic_api_key";value)
+  }el{};
+  if(str.eq(key;"openai_api_key")){
+    <savekey("openai";"openai_api_key";value)
+  }el{};
+  if(issecretkey(key)){
+    <refusal(400;"secrets are not stored in the settings file: only anthropic_api_key and openai_api_key are accepted, and they go to the OS keychain")
+  }el{};
+  (* MK6.21. An Ollama or Presidio address is one loke sends text to in clear, and one off this
+     machine is not a supported configuration (shared.config.addresserror), so it is refused
+     here rather than saved. *)
+  if((str.eq(key;"ollama_url") || str.eq(key;"presidio_url")) && !reach.isloopbackurl(value)){
+    <refusal(400;"\(key) must be an address on this machine (127.0.0.1, localhost or [::1]): loke sends text to it in clear")
+  }el{};
+  (* non-secret settings still go to JSON, merged into what is there *)
+  let existing=currentsettings();
+  if(str.len(existing)==0){
+    <refusal(500;"the settings file could not be read; it was not changed")
+  }el{};
+  let merged=mergesetting(existing;key;value);
+  if(str.len(merged)==0){
+    <refusal(500;"the settings file is not a JSON object; it was not changed")
+  }el{};
+  file.mkdir(str.concat(std.homedir();"/.loke"));
+  <mt file.write(settingspath();merged) {
+    $ok:v reply(200;"{\"ok\":true}");
+    $err:e refusal(500;"the settings file could not be written")
+  }
 };
 
 f=post(req:i64):i64{
-  let rawbody=mt http.body(req) {$ok:v v; $err:e ""};
-  let pbody=json.dec(rawbody);
-  let key=json.str(pbody;"key");
-  let value=json.str(pbody;"value");
-  (* store API keys in OS keychain, not in JSON *)
-  if(str.eq(key;"anthropic_api_key")){
-    kc.setapikey("anthropic";value);
-    removekeyfromjson("anthropic_api_key");
-    <http.res(200;"{\"ok\":true}")
-  }el{};
-  if(str.eq(key;"openai_api_key")){
-    kc.setapikey("openai";value);
-    removekeyfromjson("openai_api_key");
-    <http.res(200;"{\"ok\":true}")
-  }el{};
-  (* non-secret settings still go to JSON *)
-  let existing=mt file.read(settingspath()) {$ok:v v; $err:e "{}"};
-  let eparsed=json.dec(existing);
-  let out=str.concat("{";str.concat(json.enc(key);str.concat(":");str.concat(json.enc(value);"}"))));
-  mt file.write(settingspath();out) {$ok:v v; $err:e ""};
-  <http.res(200;"{\"ok\":true}")
+  (* GA2.6, GA2.7: foreign Origin or non-loopback Host. See shared.origin. *)
+  if(org.requestrefused(req)){ <org.refuse() }el{};
+  let r=respond(mt http.body(req) {$ok:v v; $err:e ""});
+  <http.res(r.status;r.body)
 };

@@ -1,5 +1,5 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.memory.privacy;
 
@@ -7,11 +7,12 @@ m=core.memory.privacy;
 
 
 
-i=memtypes:core.memory.types;
 i=db:std.db;
 i=str:std.str;
 i=log:shared.log;
 i=json:std.json;
+i=s:core.storage.db;
+i=sh:shared.types;
 
 t=$privacyprefs{
   optouttopics:@str;
@@ -27,6 +28,11 @@ t=$forgetresult{
 
 
 
+(* json.decode, not json.parse. `json.parse` mangles to tk_json_parse_w, which does
+   not exist; the linker binds it to tk_json_parse — an unrelated runtime helper that
+   parses an int array, a boolean or a number and returns an int64, not a Json*. So
+   every json.parse in this repository returned garbage that json.getopt and json.str
+   then read as a document, silently. Filed as T-17 in docs/upstream/toke-issues.md. *)
 f=defaultprivacyprefs():$privacyprefs{
   <$privacyprefs{
     optouttopics:@();
@@ -36,11 +42,14 @@ f=defaultprivacyprefs():$privacyprefs{
   }
 };
 
-f=parseprefsobj(obj:i64):$privacyprefs{
-  let topics=json.strarray(obj;"opt_out_topics");
-  let maxdays=json.i64(obj;"max_retention_days");
-  let forgetpii=json.bool(obj;"auto_forget_pii");
-  let consent=json.bool(obj;"require_consent");
+f=parseprefsobj(obj:$jsonval):$privacyprefs{
+  let topics=sh.jsonstrarray(obj;"opt_out_topics");
+  (* F10.57. A field the stored document lacks takes its default, as an unparsable document
+     does. It used to read as 0 days and auto_forget_pii false: PII kept, not forgotten. *)
+  let d=defaultprivacyprefs();
+  let maxdays=mt json.i64(obj;"max_retention_days"){$ok:okv okv;$err:errv d.maxretentiondays as i64};
+  let forgetpii=mt json.bool(obj;"auto_forget_pii"){$ok:okv okv;$err:errv d.autoforgetpii};
+  let consent=mt json.bool(obj;"require_consent"){$ok:okv okv;$err:errv d.requireconsent};
   <$privacyprefs{
     optouttopics:topics;
     maxretentiondays:maxdays;
@@ -54,17 +63,26 @@ f=prefsparsefail():$privacyprefs{
   <defaultprivacyprefs()
 };
 
+(* json.dec, the typed decoder; json.decode is one of std.json's untyped ABI helpers
+   (LS1.1w). *)
 f=parseprefsjson(raw:str):$privacyprefs{
-  mt json.parse(raw) {
+  <mt json.dec(raw) {
     $ok:obj parseprefsobj(obj);
-    $err:v prefsparsefail()
+    $jsonerr:v prefsparsefail()
   }
 };
 
-f=loadprefsrows(rows:i64):$privacyprefs{
+(* The row accessors below are core.storage.db's, not std.json's. Every read of a $dbrow
+   in this module went through json.str, which does not understand a row handle and
+   returns "": the prefs blob was always empty so defaults were always used, and — far
+   worse — the three forget* loops built their DELETE parameter from an empty id, so
+   `DELETE ... WHERE id=''` matched nothing. forget_topic, forget_before and forget_pii
+   reported a deleted count and deleted nothing. parseprefsobj above is unaffected: it
+   reads a genuine parsed JSON object. *)
+f=loadprefsrows(rows:@$dbrow):$privacyprefs{
   if(rows.len > 0){
-    let raw=json.str(rows.get(0);"value");
-    <parseprefsjson(raw)
+    let firstrow:$dbrow=rows.get(0);
+    <parseprefsjson(s.rowstr(firstrow;"value"))
   }el{
     <defaultprivacyprefs()
   }
@@ -76,7 +94,7 @@ f=loadprefsqueryfail():$privacyprefs{
 };
 
 f=loadprefs(palace:i64):$privacyprefs{
-  mt db.query(palace.conn;"SELECT value FROM memory_settings WHERE key='privacy_prefs' LIMIT 1") {
+  <mt db.many("SELECT value FROM memory_settings WHERE key='privacy_prefs' LIMIT 1";@()) {
     $ok:rows loadprefsrows(rows);
     $err:v loadprefsqueryfail()
   }
@@ -86,29 +104,16 @@ f=loadprefs(palace:i64):$privacyprefs{
 f=saveprefs(palace:i64;prefs:$privacyprefs):bool{
   let topicsjoined=mut.@();
   lp(let ii84=0;ii84<prefs.optouttopics.len;ii84=ii84+1){
-    let t=prefs.optouttopics.get(ii84);
-    topicsjoined=topicsjoined.push(str.concat("\"";str.concat(t;"\"")))
+    topicsjoined=topicsjoined.push("\"\(prefs.optouttopics.get(ii84))\"")
   };
-  let topicsarr=str.concat("[";str.concat(topicsjoined.join(",");"]"));
+  let topics=topicsjoined.join(",");
   let forgetpiis=mut."false";
   if(prefs.autoforgetpii){ forgetpiis="true" }el{};
   let consents=mut."false";
   if(prefs.requireconsent){ consents="true" }el{};
   let maxs=str.fromint(prefs.maxretentiondays);
-  let payload=str.concat(
-    "{\"opt_out_topics\":";str.concat(
-    topicsarr;str.concat(
-    ",\"max_retention_days\":";str.concat(
-    maxs;str.concat(
-    ",\"auto_forget_pii\":";str.concat(
-    forgetpiis;str.concat(
-    ",\"require_consent\":";str.concat(
-    consents;"}"))))))));
-  let ok=mt db.execparams(
-    palace.conn;
-    "INSERT OR REPLACE INTO memory_settings (key,value) VALUES ('privacy_prefs',?)";
-    @($payload)
-  ) {
+  let payload="{\"opt_out_topics\":[\(topics)],\"max_retention_days\":\(maxs),\"auto_forget_pii\":\(forgetpiis),\"require_consent\":\(consents)}";
+  let ok=mt db.exec("INSERT OR REPLACE INTO memory_settings (key,value) VALUES ('privacy_prefs',?)";@(payload)) {
     $ok:v true;
     $err:v false
   };
@@ -129,17 +134,16 @@ f=forgettopicqueryfail(topic:str):$forgetresult{
   <$forgetresult{deletedcount:0;topicscleared:@()}
 };
 
-f=forgettopicrows(palace:i64;topic:str;rows:i64):$forgetresult{
+f=forgettopicrows(palace:i64;topic:str;rows:@$dbrow):$forgetresult{
   let deleted=mut.0;
-  lp(let ii=0;ii<rows.len;ii=ii+1){ let row=rows.get(ii);
-    let mid=json.str(row;"id");
-    mt db.execparams(palace.conn;"DELETE FROM memory_scores WHERE id=?";@(mid)) {
-      $ok:v void;$err:v void
+  lp(let ii=0;ii<rows.len;ii=ii+1){     let mid=s.rowstr(rows.get(ii);"id");
+    mt db.exec("DELETE FROM memory_scores WHERE id=?";@(mid)) {
+      $ok:v 0;$err:v 0
     };
-    mt db.execparams(palace.conn;"DELETE FROM memory_index WHERE drawer_id=?";@(mid)) {
-      $ok:v void;$err:v void
+    mt db.exec("DELETE FROM memory_index WHERE drawer_id=?";@(mid)) {
+      $ok:v 0;$err:v 0
     };
-    let delok=mt db.execparams(palace.conn;"DELETE FROM memory_drawers WHERE id=?";@(mid)) {
+    let delok=mt db.exec("DELETE FROM memory_drawers WHERE id=?";@(mid)) {
       $ok:v true;
       $err:v false
     };
@@ -150,7 +154,7 @@ f=forgettopicrows(palace:i64;topic:str;rows:i64):$forgetresult{
     }
   };
   log.info(
-    str.concat("forget_topic '";str.concat(topic;str.concat("': deleted ";str.fromint(deleted))));
+    "forget_topic '\(topic)': deleted \(str.fromint(deleted))";
     "privacy";"system"
   );
   <$forgetresult{deletedcount:deleted;topicscleared:@()}
@@ -158,29 +162,24 @@ f=forgettopicrows(palace:i64;topic:str;rows:i64):$forgetresult{
 
 f=forgettopic(palace:i64;topic:str):$forgetresult{
   let lowertopic=str.tolower(topic);
-  let liketopic=str.concat("%";str.concat(lowertopic;"%"));
-  mt db.queryparams(
-    palace.conn;
-    "SELECT id FROM memory_drawers WHERE LOWER(content) LIKE ? OR LOWER(id) IN (SELECT id FROM memory_scores WHERE LOWER(tags) LIKE ?)";
-    @(liketopic;liketopic)
-  ) {
+  let liketopic="%\(lowertopic)%";
+  <mt db.many("SELECT id FROM memory_drawers WHERE LOWER(content) LIKE ? OR LOWER(id) IN (SELECT id FROM memory_scores WHERE LOWER(tags) LIKE ?)";@(liketopic;liketopic)) {
     $ok:rows forgettopicrows(palace;topic;rows);
     $err:v forgettopicqueryfail(topic)
   }
 };
 
 
-f=forgetbeforerows(palace:i64;tss:str;rows:i64):i32{
+f=forgetbeforerows(palace:i64;tss:str;rows:@$dbrow):i32{
   let deleted=mut.0;
-  lp(let ii=0;ii<rows.len;ii=ii+1){ let row=rows.get(ii);
-    let mid=json.str(row;"id");
-    mt db.execparams(palace.conn;"DELETE FROM memory_scores WHERE id=?";@(mid)) {
-      $ok:v void;$err:v void
+  lp(let ii=0;ii<rows.len;ii=ii+1){     let mid=s.rowstr(rows.get(ii);"id");
+    mt db.exec("DELETE FROM memory_scores WHERE id=?";@(mid)) {
+      $ok:v 0;$err:v 0
     };
-    mt db.execparams(palace.conn;"DELETE FROM memory_index WHERE drawer_id=?";@(mid)) {
-      $ok:v void;$err:v void
+    mt db.exec("DELETE FROM memory_index WHERE drawer_id=?";@(mid)) {
+      $ok:v 0;$err:v 0
     };
-    let delok=mt db.execparams(palace.conn;"DELETE FROM memory_drawers WHERE id=?";@(mid)) {
+    let delok=mt db.exec("DELETE FROM memory_drawers WHERE id=?";@(mid)) {
       $ok:v true;
       $err:v false
     };
@@ -191,7 +190,7 @@ f=forgetbeforerows(palace:i64;tss:str;rows:i64):i32{
     }
   };
   log.info(
-    str.concat("forget_before ";str.concat(tss;str.concat(": deleted ";str.fromint(deleted))));
+    "forget_before \(tss): deleted \(str.fromint(deleted))";
     "privacy";"system"
   );
   <deleted
@@ -204,11 +203,7 @@ f=forgetbeforequeryfail():i32{
 
 f=forgetbefore(palace:i64;beforets:i64):i32{
   let tss=str.fromint(beforets);
-  mt db.queryparams(
-    palace.conn;
-    "SELECT id FROM memory_drawers WHERE created_at < ?";
-    @($tss)
-  ) {
+  <mt db.many("SELECT id FROM memory_drawers WHERE created_at < ?";@(tss)) {
     $ok:rows forgetbeforerows(palace;tss;rows);
     $err:v forgetbeforequeryfail()
   }
@@ -217,30 +212,31 @@ f=forgetbefore(palace:i64;beforets:i64):i32{
 
 
 
-f=forgetpiirows(palace:i64;rows:i64):i32{
-  let deleted=0;
-  lp(let ii220=0;ii220<rows.len;ii220=ii220+1){
-    let row=rows.get(ii220);
-    let mid=json.str(row;"id");
-    mt db.execparams(palace.conn;"DELETE FROM memory_scores WHERE id=?";@($mid)) {
-      $ok:v void;$err:v void
+(* Two defects: `deleted` was rebound with `let` inside the branch so the count was
+   always 0 and the log always read "deleted 0"; and the parameters were written
+   `@($mid)` — a `$` sigil makes that a type reference, not the local `mid`. *)
+f=forgetpiirows(palace:i64;rows:@$dbrow):i32{
+  let deleted=mut.0;
+  lp(let i=0;i<rows.len;i=i+1){
+    let mid=s.rowstr(rows.get(i);"id");
+    mt db.exec("DELETE FROM memory_scores WHERE id=?";@(mid)) {
+      $ok:v 0;$err:v 0
     };
-    mt db.execparams(palace.conn;"DELETE FROM memory_index WHERE drawer_id=?";@($mid)) {
-      $ok:v void;$err:v void
+    mt db.exec("DELETE FROM memory_index WHERE drawer_id=?";@(mid)) {
+      $ok:v 0;$err:v 0
     };
-    let delok=mt db.execparams(palace.conn;"DELETE FROM memory_drawers WHERE id=?";@($mid)) {
+    let delok=mt db.exec("DELETE FROM memory_drawers WHERE id=?";@(mid)) {
       $ok:v true;
       $err:v false
     };
     if(delok){
-      let deleted=deleted + 1
+      deleted=deleted + 1
     }el{
-      log.warn(str.concat("forget_pii: failed to delete drawer: ";mid);"privacy";"system")
+      log.warn("forget_pii: failed to delete drawer: \(mid)";"privacy";"system")
     }
-
   };
-  log.info(str.concat("forget_pii: deleted ";str.fromint(deleted));"privacy";"system");
-  <deleted
+  log.info("forget_pii: deleted \(deleted)";"privacy";"system");
+  <deleted as i32
 };
 
 f=forgetpiiqueryfail():i32{
@@ -249,10 +245,8 @@ f=forgetpiiqueryfail():i32{
 };
 
 f=forgetpii(palace:i64):i32{
-  mt db.query(
-    palace.conn;
-    "SELECT id FROM memory_scores WHERE pii_flagged=1"
-  ) {
+  <mt db.many("SELECT id FROM memory_scores WHERE pii_flagged=1"
+  ;@()) {
     $ok:rows forgetpiirows(palace;rows);
     $err:v forgetpiiqueryfail()
   }
@@ -261,19 +255,17 @@ f=forgetpii(palace:i64):i32{
 
 
 
+(* `let blocked=true` inside the if declared a second, branch-local `blocked`, so
+   the outer one stayed false and this returned true for every input: the user's
+   opt-out topics were never honoured and content they asked never to be stored was
+   stored anyway. `mut` plus a bare assignment is the fix. *)
 f=shouldstore(content:str;prefs:$privacyprefs):bool{
   let lower=str.tolower(content);
-  let blocked=false;
-  lp(let ii265=0;ii265<prefs.optouttopics.len;ii265=ii265+1){
-    let topic=prefs.optouttopics.get(ii265);
-    if(str.contains(lower;str.tolower(topic))){
-      let blocked=true
-    }
-
+  let blocked=mut.false;
+  lp(let i=0;i<prefs.optouttopics.len;i=i+1){
+    if(str.contains(lower;str.tolower(prefs.optouttopics.get(i)))){
+      blocked=true
+    }el{}
   };
-  if(blocked){
-    <false
-  }el{
-    <true
-  }
+  <!blocked
 };

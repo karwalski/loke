@@ -1,15 +1,14 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.governance.incidents;
 
-i=t:shared.types;
-i=db:core.storage.db;
-i=log:shared.log;
 i=str:std.str;
 i=sql:std.db;
 i=time:std.time;
-i=json:std.json;
+i=t:shared.types;
+i=db:core.storage.db;
+i=log:shared.log;
 
 t=$incidentseverity{ name:str };
 
@@ -46,7 +45,7 @@ f=ensuretable(store:i64):bool{
   resolved_at INTEGER NOT NULL DEFAULT 0,
   resolution_note TEXT NOT NULL DEFAULT ''
 )";
-  mt sql.execparams(store.conn;sqltext;@()) {
+  <mt sql.exec(sqltext;@()) {
     $ok:v true;
     $err:e false
   }
@@ -54,74 +53,142 @@ f=ensuretable(store:i64):bool{
 
 f=openincident(store:i64;title:str;severity:str;description:str):str{
   let id=str.randhex(16);
-  let now=time.nowunix();
-  let nows=str.fromint(now);
-  mt sql.execparams(
-    store.conn;
-    "INSERT INTO incidents (id,title,severity,status,description,created_at) VALUES (?,?,?,?,?,?)";
-    @(id;title;severity;statusopen();description;nows)
-  ) {
+  let nows=str.fromint(time.nowunix());
+  <mt sql.exec("INSERT INTO incidents (id,title,severity,status,description,created_at) VALUES (?,?,?,?,?,?)";@(id;title;severity;statusopen();description;nows)) {
     $ok:v id;
     $err:e id
   }
 };
 
+(* ── Both of these reported success for an id that does not exist ─────────────────
+   An `UPDATE` matching no row is not an error, and neither function checked, so resolving a
+   mistyped incident id returned **true** while the incident stayed open. In an incident
+   register that is the worst place for a false success: the operator is told the thing is
+   closed and it is not.
+
+   `exists` is the check, and it is deliberately BEFORE the write rather than a row-count
+   afterwards — `core.storage.db.countquery` returns `rows.len`, so a
+   `SELECT COUNT(1)` through it is 1 for every input and cannot distinguish anything (the
+   trap is recorded in `tests/unit/governance/test_incidents.tk` too). `sql.one` returning an
+   `$err` for a missing row is the honest signal available here.
+
+   Behaviour on a VALID id is unchanged; only the lie is removed. No callers today (checked). *)
+f=exists(id:str):bool{
+  <mt sql.one("SELECT id FROM incidents WHERE id=? LIMIT 1";@(id)) {
+    $ok:row true;
+    $err:e false
+  }
+};
+
 f=updatestatus(store:i64;id:str;status:str):bool{
-  mt sql.execparams(
-    store.conn;
-    "UPDATE incidents SET status=? WHERE id=?";
-    @(status;id)
-  ) {
+  if(exists(id)){}el{
+    log.warn(str.concat("updatestatus: no such incident: ";id);"incidents";"system");
+    <false
+  };
+  <mt sql.exec("UPDATE incidents SET status=? WHERE id=?";@(status;id)) {
     $ok:v true;
     $err:e false
   }
 };
 
 f=resolve(store:i64;id:str;note:str):bool{
-  let now=time.nowunix();
-  let nows=str.fromint(now);
-  mt sql.execparams(
-    store.conn;
-    "UPDATE incidents SET status=?,resolved_at=?,resolution_note=? WHERE id=?";
-    @(statusresolved();nows;note;id)
-  ) {
+  if(exists(id)){}el{
+    log.warn(str.concat("resolve: no such incident: ";id);"incidents";"system");
+    <false
+  };
+  let nows=str.fromint(time.nowunix());
+  <mt sql.exec("UPDATE incidents SET status=?,resolved_at=?,resolution_note=? WHERE id=?";@(statusresolved();nows;note;id)) {
     $ok:v true;
     $err:e false
   }
 };
 
-f=listopen(store:i64):@$incident{
-  let rows=mt sql.queryparams(
-    store.conn;
-    "SELECT id,title,severity,status,description,created_at,resolved_at,resolution_note FROM incidents WHERE status != 'resolved' ORDER BY created_at DESC";
-    @()
-  ) {
+f=rowtoincident(row:$dbrow):$incident{
+  <$incident{
+    id:db.rowstr(row;"id");
+    title:db.rowstr(row;"title");
+    severity:db.rowstr(row;"severity");
+    status:db.rowstr(row;"status");
+    description:db.rowstr(row;"description");
+    createdat:db.rowi64(row;"created_at");
+    resolvedat:db.rowi64(row;"resolved_at");
+    resolutionnote:db.rowstr(row;"resolution_note")
+  }
+};
+
+f=incidentsfrom(sqltext:str;params:@str):@$incident{
+  let rows=mt sql.many(sqltext;params) {
     $ok:rows rows;
     $err:e @()
   };
-  let openlist=mut.@();
+  let out=mut.@();
   lp(let oi=0;oi<rows.len;oi=oi+1){
-    let row=rows.get(oi);
-    openlist=openlist.push($incident{
-      id:json.str(row;"id");
-      title:json.str(row;"title");
-      severity:json.str(row;"severity");
-      status:json.str(row;"status");
-      description:json.str(row;"description");
-      createdat:json.i64(row;"created_at");
-      resolvedat:json.i64(row;"resolved_at");
-      resolutionnote:json.str(row;"resolution_note")
-    })
+    let row:$dbrow=rows.get(oi);
+    out=out.push(rowtoincident(row))
   };
-  <openlist
+  <out
+};
+
+f=listopen(store:i64):@$incident{
+  <incidentsfrom("SELECT id,title,severity,status,description,created_at,resolved_at,resolution_note FROM incidents WHERE status != ? ORDER BY created_at DESC";@(statusresolved()))
+};
+
+(* T10.2. Every incident, resolved ones included: the register is a record, and a resolved
+   incident is the part of it an assessor reads. *)
+f=listall(store:i64):@$incident{
+  <incidentsfrom("SELECT id,title,severity,status,description,created_at,resolved_at,resolution_note FROM incidents WHERE id<>? ORDER BY created_at DESC";@(""))
+};
+
+(* T10.2. One incident by id. An unknown id is an incident with an empty id, tested with
+   isincident: a caller cannot tell the arms of a user-sum result apart (T-18). *)
+f=noincident():$incident{
+  <$incident{id:"";title:"";severity:"";status:"";description:"";createdat:0;resolvedat:0;resolutionnote:""}
+};
+
+f=isincident(inc:$incident):bool{
+  <str.len(inc.id)>0
+};
+
+f=get(store:i64;id:str):$incident{
+  let found=incidentsfrom("SELECT id,title,severity,status,description,created_at,resolved_at,resolution_note FROM incidents WHERE id=?";@(id));
+  if(found.len==0){ <noincident() }el{};
+  <found.get(0)
+};
+
+(* T10.2 / G3.2. The post-incident review, pre-filled with what the register knows and with
+   the questions the register cannot answer left as headings to fill in. The description and
+   resolution note are the operator's own words and are copied as written. *)
+f=postincidenttemplate(inc:$incident):str{
+  <"# Post-incident review: \(inc.title)
+
+- Incident: \(inc.id)
+- Severity: \(inc.severity)
+- Status: \(inc.status)
+
+## What happened
+\(inc.description)
+
+## Resolution
+\(inc.resolutionnote)
+
+## Impact
+Who and what was affected, and for how long.
+
+## Root cause
+
+## Detection
+How it was found, and how it could have been found sooner.
+
+## Actions
+Each with an owner and a date.
+"
 };
 
 f=autoopenifdegraded(store:i64;model:str;thumbsuprate:f64):bool{
   if(thumbsuprate < 0.5){
-    let pct=thumbsuprate*100.0;
-    let pcts=str.fromfloat(pct);
+    let pcts=str.fromfloat(thumbsuprate*100.0);
     let title=str.concat("Quality degradation: ";model);
-    let desc=str.concat("Thumbs-up rate dropped to ";str.concat(pcts;"%"));
+    let desc="Thumbs-up rate dropped to \(pcts)%";
     let id=openincident(store;title;sevp2();desc);
     <true
   }el{
@@ -129,17 +196,6 @@ f=autoopenifdegraded(store:i64;model:str;thumbsuprate:f64):bool{
   }
 };
 
-f=padright(s:str;width:u32):str{
-  let len=str.len(s);
-  if(len > width){
-    <s
-  }el{
-    let diff=width-len;
-    let spaces="                              ";
-    let pad=str.slice(spaces;0;diff);
-    <str.concat(s;pad)
-  }
-};
 
 f=formatincidents(incidents:@$incident):str{
   let header="ID               | Severity | Status         | Title                              | Age
@@ -150,8 +206,7 @@ f=formatincidents(incidents:@$incident):str{
   let now=time.nowunix();
   lp(let ii142=0;ii142<incidents.len;ii142=ii142+1){
     let inc=incidents.get(ii142);
-    let agesecs=now-inc.createdat;
-    let agemins=agesecs/60;
+    let agemins=(now-inc.createdat)/60;
     let ages=mut."";
     if(agemins < 60){
       ages=str.concat(str.fromint(agemins);"m")
@@ -160,30 +215,14 @@ f=formatincidents(incidents:@$incident):str{
       if(agehrs < 48){
         ages=str.concat(str.fromint(agehrs);"h")
       }el{
-        let agedays=agehrs/24;
-        ages=str.concat(str.fromint(agedays);"d")
+        ages=str.concat(str.fromint(agehrs/24);"d")
       }
     };
-    let idcol=padright(inc.id;17);
-    let sevcol=padright(inc.severity;10);
-    let statuscol=padright(inc.status;16);
-    let titlecol=padright(inc.title;36);
-    let line=str.concat(
-      str.concat(
-        str.concat(
-          str.concat(
-            str.concat(idcol;"| ");
-            str.concat(sevcol;"| ")
-          );
-          str.concat(statuscol;"| ")
-        );
-        str.concat(titlecol;"| ")
-      );
-      str.concat(ages;"
-")
-    );
-    body=str.concat(body;line)
+    let idcol=t.strpad(inc.id;17);
+    let sevcol=t.strpad(inc.severity;10);
+    let statuscol=t.strpad(inc.status;16);
+    body=str.concat(body;"\(idcol)| \(sevcol)| \(statuscol)| \(t.strpad(inc.title;36))| \(ages)\n")
 
   };
-  <str.concat(str.concat(header;divider);body)
+  <"\(header)\(divider)\(body)"
 };

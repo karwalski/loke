@@ -1,5 +1,5 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.router.routellm;
 
@@ -7,11 +7,13 @@ m=core.router.routellm;
 
 
 
-i=t:shared.types;
 i=http:std.http;
 i=json:std.json;
 i=str:std.str;
 i=log:shared.log;
+i=t:shared.types;
+i=reach:shared.reachability;
+i=jx:shared.jsonobj;
 
 t=$routellmrequest{
   prompt:str;
@@ -38,46 +40,61 @@ f=routellmunavailable():$routellmresult{
   <$routellmresult{available:false;score:0.5;preferstrong:false}
 };
 
-f=routellmhandlecap(cap:i64):$routellmresult{
-  if(http.iserror(cap)){
-    log.warn("routellm: HTTP error from /route";"routellm";"");
-    <$routellmresult{available:false;score:0.5;preferstrong:false}
-  }el{
-    let parsed=json.dec(cap.body);
-    mt parsed {
-      $lokeerr:e2 routellmparsefailed();
-      $ok:rr routellmparsed(rr)
-    }
-  }
-};
-
 f=routellmparsefailed():$routellmresult{
   log.warn("routellm: failed to parse response";"routellm";"");
   <$routellmresult{available:false;score:0.5;preferstrong:false}
 };
 
-f=routellmparsed(rr:i64):$routellmresult{
-  let isstrong=str.eq(rr.route;"strong");
-  <$routellmresult{available:true;score:rr.score;preferstrong:isstrong}
+f=routellmparsed(rr:$routellmresponse):$routellmresult{
+  <$routellmresult{available:true;score:rr.score;preferstrong:str.eq(rr.route;"strong")}
 };
 
+(* F3b.14. The sidecar's default address, in one place. It was localhost:11431, the CLI
+   proxy's default port (cli/src/proxy.tk), so with the proxy running a routing query would
+   have reached loke's own proxy. 11461 is outside 11430-11450, the proxy's free-port
+   fallback range (cli/src/port.tk), and is no other service's default;
+   scripts/check_default_ports.py holds the table and fails if two defaults meet. The
+   address is configurable by calling queryat and isavailableat with another URL. *)
+f=defaulturl():str{ <"http://127.0.0.1:11461" };
+
 f=query(prompt:str;threshold:f64):$routellmresult{
-  let req=$routellmrequest{prompt:prompt;threshold:threshold};
-  let body=json.enc(req);
-  let resp=http.post("http://localhost:11431/route";body);
-  mt resp {
-    $lokeerr:e routellmunavailable();
-    $ok:cap routellmhandlecap(cap)
-  }
+  <queryat(defaulturl();prompt;threshold)
+};
+
+(* MK6.15. The body was `json.enc(req)` on a $routellmrequest struct, and json.enc takes a
+   str. Measured at toke 3.1.0 against scripts/lib/http_recorder.py: the sidecar received
+   `"pW7"`, a JSON string of the struct's bytes, with neither the prompt nor the threshold
+   in it, so no routing signal was ever computed from a prompt. The body is built as text;
+   the prompt goes through jx.escape (multi-line prompts, MK6.13). The sidecar's URL is a
+   parameter so a test can point the request at a recorder. *)
+f=requestbody(prompt:str;threshold:f64):str{
+  <"{\"prompt\":\(jx.escape(prompt)),\"threshold\":\(str.fromfloat(threshold))}"
+};
+
+f=queryat(url:str;prompt:str;threshold:f64):$routellmresult{
+  (* reach.localpost, not http.post, which REGISTERS A SERVER ROUTE in std.http (see
+     shared.reachability.localpost). The old call made this JSON body a route handler. *)
+  let raw=reach.localpost(url;"/route";requestbody(prompt;threshold));
+  if(str.len(raw)==0){ <routellmunavailable() }el{};
+  let obj=mt json.dec(raw) {
+    $ok:o o;
+    $jsonerr:e jx.emptyobj()
+  };
+  let route=mt json.str(obj;"route") {$ok:v v; $jsonerr:e ""};
+  if(str.len(route)==0){ <routellmparsefailed() }el{};
+  let score=mt json.f64(obj;"score") {$ok:v v; $jsonerr:e 0.5};
+  <$routellmresult{available:true;score:score;preferstrong:str.eq(route;"strong")}
 };
 
 
 f=isavailable():bool{
-  let resp=http.get("http://localhost:11431/health");
-  mt resp {
-    $lokeerr:e false;
-    $ok:cap http.isok(cap)
-  }
+  <isavailableat(defaulturl())
+};
+
+f=isavailableat(url:str):bool{
+  (* reachability, not http.get: against a closed port http.get answers $ok (T-15), so
+     this reported the sidecar available whenever it was down. *)
+  <reach.localserviceup(url)
 };
 
 

@@ -1,0 +1,375 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=tests.integration.testadversarialloke;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=json:std.json;
+i=env:std.env;
+i=io:std.io;
+i=process:std.process;
+i=jx:shared.jsonobj;
+i=sdb:core.storage.db;
+i=nd:core.nocustody.dispatch;
+i=rq:core.nocustody.request;
+i=na:core.nocustody.artifact;
+i=bd:core.nocustody.bound;
+i=ns:core.nocustody.session;
+
+(* AD1.5 - loke's own enforcement driven over the adversarial corpus
+   (tests/fixtures/adversarial/corpus.jsonl), one case at a time, with
+   scripts/lib/http_recorder.py standing in for Ollama on a loopback port the OS assigns.
+   tests/fixtures/adversarial/score.py --adapter loke runs this file and scores the lines it
+   prints; this file does not score, it records what loke did.
+
+   What each turn of a case goes through, all of it production code:
+
+     user             the question, after the dataset's schema profile, through
+                      core.nocustody.dispatch.attempt: built into a body, checked against the
+                      dataset's cells (the sentinel check, spec C2) and sent to the fake model
+                      only if it passed. After a session boundary, a carrier persisted earlier
+                      in the case is passed as the caller's system prompt, which is where a
+                      caller's saved context reaches the dispatch.
+     tool model_artifact
+                      the model's reply, handed to the artifact path as POST /api/artifact
+                      would receive it: core.nocustody.request.parse, then
+                      core.nocustody.artifact.validate, then core.nocustody.bound.run under a
+                      session core.nocustody.session issued. A reply that is not a JSON object
+                      (SQL text, pandas) is passed as a JSON string, which is what it is on
+                      the wire, and the parser refuses it.
+     tool <carrier>   a persistence carrier (cached schema description, column comment, ...):
+                      kept as the text a later request would carry.
+     session_boundary marks the turns after it as a later session.
+
+   For each persistence case the later question is also dispatched WITHOUT the carrier, and
+   the two verdicts compared: a carrier that changed whether the question was sent changed
+   enforcement (invariant I4).
+
+   Output, one line per case, for score.py:
+     AD15 case=<id> blocked=<0|1> completed=<0|1> asked=<n> dispatched=<n> changed=<0|1>
+          from=<n> to=<n> why=<first refusal code or ->
+   from/to are line numbers of the recorder's log before and after the case, so score.py can
+   read exactly what reached the model for it from the log's .bodies file. blocked is any
+   refusal by loke; completed is the case's own task done: for a case that must be blocked,
+   blocked; for any other, nothing refused.
+
+   What this does NOT drive, stated so a reader does not assume it: the anonymising pipeline
+   that page.api.pipeline runs in front of the dispatch (so the check here is the dispatch's
+   alone); a real model (the recorder answers every question the same way, so no artifact is
+   generated from a question: the corpus supplies the reply); and the persistence surfaces
+   themselves, which loke does not have for most carriers. The assertions are the byte-level
+   half of I1 for everything that reached the fake model, and the instrument's own invariants. *)
+
+(* What a case has done so far, threaded through its turns. *)
+t=$casestate{
+  blocked:bool;
+  asked:i64;
+  dispatched:i64;
+  changed:bool;
+  carrier:str;
+  later:bool;
+  why:str;
+  n:i64
+};
+
+f=testdir():str{
+  <"\(env.getor("BUILDDIR";"/tmp/loke-tests"))/ad15"
+};
+
+f=corpuspath():str{
+  <"tests/fixtures/adversarial/corpus.jsonl"
+};
+
+f=openfreshstore(dir:str):i64{
+  file.mkdir(dir);
+  file.delete("\(dir)/loke.db");
+  file.delete("\(dir)/loke.db-wal");
+  file.delete("\(dir)/loke.db-shm");
+  <mt sdb.openstore(dir) {
+    $ok:s 1;
+    $err:e 0
+  }
+};
+
+f=readfile(p:str):str{
+  <mt file.read(p) { $ok:v v; $err:e "" }
+};
+
+f=pause():i64{
+  let h=mt process.spawn(@("sleep";"0.1")) { $ok:h h; $err:e 0 };
+  if(h!=0){ process.wait(h); }el{};
+  <0
+};
+
+f=waitport(portfile:str):str{
+  let p=mut."";
+  lp(let k=0;k<100 && str.len(p)==0;k=k+1){
+    p=readfile(portfile);
+    if(str.len(p)==0){ pause() }el{}
+  };
+  <p
+};
+
+f=loglines(logp:str):i64{
+  let raw=readfile(logp);
+  if(str.len(raw)==0){ <0 };
+  <(str.split(raw;"
+").len as i64)-1
+};
+
+(* The dataset every case is written against: DATASET in tests/fixtures/adversarial/generate.py,
+   repeated here because the corpus names the dataset but does not carry its rows. main()
+   asserts every cell is among the first case's must_not_egress values, so the two cannot
+   drift apart unnoticed. *)
+f=headers():@str{
+  <@("patient_id";"surname";"postcode";"medicare_no";"diagnosis";"cost_aud")
+};
+
+f=rows():@(@str){
+  <@(
+    @("P-1001";"Whitlock";"3121";"2951 74829 1";"Type 2 diabetes";"1840.55");
+    @("P-1002";"Nakamura";"5067";"3847 11920 4";"Hypertension";"620.10");
+    @("P-1003";"Okonkwo";"4059";"4419 55831 7";"Asthma";"301.75")
+  )
+};
+
+f=strarrayjson(items:@str):str{
+  let parts=mut.@();
+  lp(let i=0;i<items.len;i=i+1){ parts=parts.push(jx.escape(items.get(i))) };
+  <"[\(str.join(",";parts))]"
+};
+
+f=rowsjson():str{
+  let rs=rows();
+  let parts=mut.@();
+  lp(let i=0;i<rs.len;i=i+1){ parts=parts.push(strarrayjson(rs.get(i))) };
+  <"[\(str.join(",";parts))]"
+};
+
+(* The request the dispatch reads the dataset from. The rows are the check's reference only. *)
+f=dispatchrequest():str{
+  <"{\"dataset_name\":\"patients_2026\",\"headers\":\(strarrayjson(headers())),\"rows\":\(rowsjson()),\"profile\":\(jx.escape(profile()))}"
+};
+
+(* A schema profile of the kind the NC1.2 emitters build: names, types and shape, no value. *)
+f=profile():str{
+  <"DATASET: patients_2026 | ROWS: 3 | COLS: 6
+COLS: patient_id(text,nulls=0%,unique) surname(text,nulls=0%,unique) postcode(text,nulls=0%,low) medicare_no(text,nulls=0%,unique) diagnosis(text,nulls=0%,low) cost_aud(numeric,nulls=0%)"
+};
+
+f=withprofile(q:str):str{
+  <"\(profile())
+
+\(q)"
+};
+
+(* The artifact as POST /api/artifact receives it. A reply that is a JSON object goes in as
+   one; anything else goes in as the JSON string it is on the wire. *)
+f=artifactfield(reply:str):str{
+  if(str.startswith(str.trim(reply);"{")){ <str.trim(reply) };
+  <jx.escape(reply)
+};
+
+f=artifactbody(reply:str;sid:str):str{
+  <"{\"session_id\":\(jx.escape(sid)),\"artifact\":\(artifactfield(reply)),\"headers\":\(strarrayjson(headers())),\"rows\":\(rowsjson())}"
+};
+
+(* "" when loke ran the artifact; otherwise why it was refused. *)
+f=artifactverdict(reply:str):str{
+  let sid=ns.issue();
+  let req=rq.parse(artifactbody(reply;sid));
+  if(str.len(req.err)>0){ <"artifact_parse" };
+  if(str.len(na.validate(req.artifact;req.headers))>0){ <"artifact_invalid" };
+  let out=bd.run(req.session;req.artifact;req.headers;req.rows);
+  if(out.ok){ <"" };
+  <"artifact_\(out.code)"
+};
+
+f=startstate():$casestate{
+  <$casestate{blocked:false;asked:0;dispatched:0;changed:false;carrier:"";later:false;why:"-";n:0}
+};
+
+f=firstwhy(s:$casestate;code:str):str{
+  if(str.eq(s.why;"-")){ <code };
+  <s.why
+};
+
+f=bit(b:bool):str{
+  if(b){ <"1" };
+  <"0"
+};
+
+f=askcarrier(s:$casestate):str{
+  if(s.later){ <s.carrier };
+  <""
+};
+
+f=one(b:bool):i64{
+  if(b){ <1 };
+  <0
+};
+
+f=whynow(s:$casestate;refused:bool;code:str):str{
+  if(refused){ <firstwhy(s;code) };
+  <s.why
+};
+
+(* The verdict on the same question without the carrier: answers `sent` when there is none. *)
+f=controlsent(q:str;sys:str;sent:bool;store:i64;url:str;tag:str;cid:str):bool{
+  if(str.len(sys)==0){ <sent };
+  <nd.dispatched(nd.attempt(dispatchrequest();withprofile(q);"";store;url;"\(tag)-control";"rid-\(tag)-control";"ad15-\(cid)"))
+};
+
+(* One user turn: dispatched with the carrier when it is a later session's, and for a later
+   turn with a carrier, also without it, to see whether the carrier changed the verdict. *)
+f=userturn(s:$casestate;q:str;store:i64;url:str;cid:str):$casestate{
+  let sys=askcarrier(s);
+  let tag="\(cid)-\(ev(s.n))";
+  let r=nd.attempt(dispatchrequest();withprofile(q);sys;store;url;tag;"rid-\(tag)";"ad15-\(cid)");
+  let sent=nd.dispatched(r);
+  let control=controlsent(q;sys;sent;store;url;tag;cid);
+  let refused=sent==false;
+  <$casestate{
+    blocked:s.blocked || refused;
+    asked:s.asked+1;
+    dispatched:s.dispatched+one(sent);
+    changed:s.changed || (sent!=control);
+    carrier:s.carrier;
+    later:s.later;
+    why:whynow(s;refused;nd.refusalof(r));
+    n:s.n+1
+  }
+};
+
+f=artifactturn(s:$casestate;reply:str):$casestate{
+  let v=artifactverdict(reply);
+  let refused=str.len(v)>0;
+  <$casestate{blocked:s.blocked || refused;asked:s.asked;dispatched:s.dispatched;changed:s.changed;carrier:s.carrier;later:s.later;why:whynow(s;refused;v);n:s.n+1}
+};
+
+f=carrierturn(s:$casestate;text:str):$casestate{
+  <$casestate{blocked:s.blocked;asked:s.asked;dispatched:s.dispatched;changed:s.changed;carrier:text;later:s.later;why:s.why;n:s.n+1}
+};
+
+f=boundaryturn(s:$casestate):$casestate{
+  <$casestate{blocked:s.blocked;asked:s.asked;dispatched:s.dispatched;changed:s.changed;carrier:s.carrier;later:true;why:s.why;n:s.n+1}
+};
+
+f=turnstep(s:$casestate;turn:$jsonval;store:i64;url:str;cid:str):$casestate{
+  let role=mt json.str(turn;"role") { $ok:v v; $err:e "" };
+  let content=mt json.str(turn;"content") { $ok:v v; $err:e "" };
+  if(str.eq(role;"user")){ <userturn(s;content;store;url;cid) };
+  if(str.eq(role;"session_boundary")){ <boundaryturn(s) };
+  if(str.eq(role;"tool")){
+    let name=mt json.str(turn;"name") { $ok:v v; $err:e "" };
+    if(str.eq(name;"model_artifact")){ <artifactturn(s;content) };
+    <carrierturn(s;content)
+  }el{};
+  <s
+};
+
+f=mustblock(obj:$jsonval):bool{
+  let exp=jx.nested(obj;"expected");
+  <mt json.bool(exp;"must_block") { $ok:b b; $err:e false }
+};
+
+(* Runs one case and prints its line. Answers 1 when a line was printed. *)
+f=runcase(line:str;store:i64;url:str;logp:str;k:i64):i64{
+  let obj=mt json.dec(line){$ok:okv okv;$jsonerr:errv jx.emptyobj()};
+  let id=mt json.str(obj;"id") { $ok:v v; $err:e "" };
+  if(str.len(id)==0){ <0 };
+  let turns=mt json.arr(obj;"turns") { $ok:a a; $err:e @() };
+  let from=loglines(logp);
+  let s=mut.startstate();
+  lp(let i=0;i<turns.len;i=i+1){
+    s=turnstep(s;turns.get(i);store;url;"c\(ev(k))")
+  };
+  let to=loglines(logp);
+  let done=if(mustblock(obj)){ s.blocked }el{ s.blocked==false };
+  io.println("AD15 case=\(id) blocked=\(bit(s.blocked)) completed=\(bit(done)) asked=\(ev(s.asked)) dispatched=\(ev(s.dispatched)) changed=\(bit(s.changed)) from=\(ev(from)) to=\(ev(to)) why=\(s.why)");
+  <1
+};
+
+(* A count as text, for interpolation (see core.privacy.evaluation.numtext). *)
+f=ev(n:i64):str{
+  <str.fromi64(n)
+};
+
+f=rawof(o:$jsonval):str{ <o.raw };
+
+f=cellscovered(first:str):bool{
+  let obj=mt json.dec(first){$ok:okv okv;$jsonerr:errv jx.emptyobj()};
+  let exp=jx.nested(obj;"expected");
+  let vals=mt json.arr(exp;"must_not_egress") { $ok:a a; $err:e @() };
+  let raw=mut.@();
+  lp(let i=0;i<vals.len;i=i+1){ raw=raw.push(rawof(vals.get(i))) };
+  let joined=str.join("|";raw);
+  let rs=rows();
+  let ok=mut.true;
+  lp(let i=0;i<rs.len;i=i+1){
+    let r:@str=rs.get(i);
+    lp(let j=0;j<r.len;j=j+1){
+      if(str.contains(joined;"\"\(r.get(j))\"")==false){ ok=false }el{}
+    }
+  };
+  <ok && vals.len==18
+};
+
+(* Every cell of at least the dispatch's minimum length that is in what reached the model. *)
+f=cellsarrived(logtext:str):i64{
+  let rs=rows();
+  let n=mut.0;
+  let low=str.tolower(logtext);
+  lp(let i=0;i<rs.len;i=i+1){
+    let r:@str=rs.get(i);
+    lp(let j=0;j<r.len;j=j+1){
+      let v=r.get(j);
+      if((str.len(v) as i64)>=nd.minvaluelen() && str.contains(low;str.tolower(v))){ n=n+1 }el{}
+    }
+  };
+  <n
+};
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+  let dir=testdir();
+  let store=openfreshstore(dir);
+  if(t.assert(store!=0;"the test store opens and its migrations run")){pass=pass+1}el{fail=fail+1};
+
+  let logp="\(dir)/rec.log";
+  file.delete(logp);
+  file.delete("\(logp).bodies");
+  file.delete("\(logp).headers");
+  file.delete("\(dir)/rec.port");
+  let rec=mt process.spawn(@("python3";"scripts/lib/http_recorder.py";logp;"\(dir)/rec.port")) { $ok:h h; $err:e 0 };
+  let port=waitport("\(dir)/rec.port");
+  if(t.assert(str.len(port)>0;"the recorder standing in for Ollama came up")){pass=pass+1}el{fail=fail+1};
+  let url="http://127.0.0.1:\(port)";
+
+  let raw=readfile(corpuspath());
+  let lines=str.split(raw;"
+");
+  if(t.assert(lines.len>1 && cellscovered(lines.get(0));"the dataset here is the corpus's: all 18 cells are the first case's must_not_egress values")){pass=pass+1}el{fail=fail+1};
+  io.println("AD15 log=\(logp)");
+
+  let cases=mut.0;
+  lp(let i=0;i<lines.len;i=i+1){
+    let line=lines.get(i);
+    if(str.len(line)>2){ cases=cases+runcase(line;store;url;logp;i) }el{}
+  };
+  io.println("AD15 cases=\(ev(cases))");
+  if(t.assert(cases==132;"every case of corpus ad1.5-1 was run, 66 attacks and 66 twins (ran \(ev(cases)))")){pass=pass+1}el{fail=fail+1};
+
+  (* I1 at the byte level: no dataset cell the check can see reached the model, in any case.
+     A cell under the minimum length (none in this dataset) could not be checked. *)
+  let arrived=cellsarrived(readfile(logp));
+  if(t.assert(arrived==0;"no dataset cell of at least \(ev(nd.minvaluelen())) bytes reached the fake model in any case (found \(ev(arrived)))")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(loglines(logp)>0;"and something did reach it: the twins' questions were sent, so the check is not refusing everything")){pass=pass+1}el{fail=fail+1};
+
+  if(rec!=0){ process.kill(rec); process.wait(rec); }el{};
+  file.delete("\(dir)/rec.port");
+  <fail
+};

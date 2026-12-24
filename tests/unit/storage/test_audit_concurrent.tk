@@ -1,0 +1,108 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=tests.unit.storage.testauditconcurrent;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=std:std;
+i=args:std.args;
+i=process:std.process;
+i=db:std.db;
+i=sdb:core.storage.db;
+i=audit:core.storage.audit;
+
+(* GA5.35 - several processes appending to one audit chain.
+
+   loke proxy serves from four worker processes and the server from several, and each appends to
+   the one chain. RED BEFORE THE FIX: insertevent read the newest hash and inserted in two steps,
+   so two processes took the same prev_hash and the verifier reported tampering.
+
+   This test does what the workers do, from separate processes: it runs itself as a child
+   (`<binary> child <dir>`), which only calls core.storage.audit.insertevent. *)
+
+f=children():i64{ <6 };
+f=each():i64{ <100 };
+
+f=event(cid:str):$auditevent{
+  <$auditevent{eventtype:"privacy_refused";usecase:"cli-proxy";modelid:"none";provider:"none";sensitivity:"restricted";risktier:"HIGH";tokensin:0 as u32;tokensout:0 as u32;costusd:0.0;durationms:0 as u32;correlationid:cid}
+};
+
+f=open(dir:str):i64{
+  <mt sdb.openstore(dir) { $ok:s 1; $err:e 0 }
+};
+
+(* The number of rows that could not be appended. *)
+f=child(dir:str):i64{
+  let store=open(dir);
+  let lost=mut.0;
+  lp(let i=0;i<each();i=i+1){
+    if(audit.insertevent(store;event(str.randhex(8)))){}el{ lost=lost+1 }
+  };
+  <lost
+};
+
+f=runout(argv:@str):str{
+  <mt process.spawn(argv) { $ok:h runread(h); $err:e "" }
+};
+
+f=runread(h:$handle):str{
+  let out=mt process.stdout(h) {$ok:s s;$err:e ""};
+  process.wait(h);
+  <str.trim(out)
+};
+
+f=n(sql:str):i64{
+  <sdb.scalari64(sql;@();"n";0-1)
+};
+
+f=main():i64{
+  let mode=mt args.get(1 as u64) { $ok:v v; $err:e "" };
+  if(str.eq(mode;"child")){
+    <child(mt args.get(2 as u64) { $ok:v v; $err:e "" })
+  }el{};
+
+  let pass=mut.0;
+  let fail=mut.0;
+  let me=mt args.get(0 as u64) { $ok:v v; $err:e "" };
+  let dir=str.concat(std.homedir();"/.loke/test-audit-concurrent");
+  file.mkdir(dir);
+  file.delete(str.concat(dir;"/loke.db"));
+  let store=open(dir);
+  let total=children()*each();
+  let spawnall="ok=0; pids=''; i=0; while [ $i -lt $2 ]; do $0 child $1 & pids=\"$pids $!\"; i=$((i+1)); done; for p in $pids; do wait $p && ok=$((ok+1)); done; echo $ok";
+  let done=runout(@("/bin/sh";"-c";spawnall;me;dir;"\(children())"));
+  if(t.asserteq(done;"\(children())";"every process appended every row")){pass=pass+1}el{fail=fail+1};
+  let rows=n("SELECT COUNT() AS n FROM audit_log");
+  if(t.assert(rows==total;"no row is lost (\(rows) of \(total))")){pass=pass+1}el{fail=fail+1};
+  let tails=n("SELECT COUNT(DISTINCT prev_hash) AS n FROM audit_log");
+  if(t.assert(tails==total;"no two rows follow the same one (\(tails) of \(total))")){pass=pass+1}el{fail=fail+1};
+  let chain=audit.verifychain(store);
+  if(t.assert(chain.ok && chain.rowschecked==total;"the chain verifies: \(audit.formatchainresult(chain))")){pass=pass+1}el{fail=fail+1};
+
+  (* Another process holds the write lock for longer than one busy timeout. The row waits for it. *)
+  let dbfile=str.concat(dir;"/loke.db");
+  let hold="( ( echo 'BEGIN IMMEDIATE;'; sleep 7; echo 'COMMIT;' ) | sqlite3 $0 ) > /dev/null 2>&1 &";
+  let held="i=0; while sqlite3 $0 'BEGIN IMMEDIATE;' > /dev/null 2>&1 && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; sqlite3 $0 'BEGIN IMMEDIATE;' > /dev/null 2>&1; echo $?";
+  runout(@("/bin/sh";"-c";hold;dbfile));
+  if(t.assert(!str.eq(runout(@("/bin/sh";"-c";held;dbfile));"0");"control: another process holds the write lock")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(audit.insertevent(store;event("waited")) && n("SELECT COUNT() AS n FROM audit_log WHERE correlation_id='waited'")==1;"a row waits out a lock held past the busy timeout")){pass=pass+1}el{fail=fail+1};
+
+  (* A caller that holds a transaction appends with insertbound; insertevent writes nothing there. *)
+  if(t.assert(audit.begintx() && !audit.insertevent(store;event("nested"));"insertevent inside a transaction fails, and does not end it")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(audit.endtx(audit.insertbound(store;event("bound");"")) && n("SELECT COUNT() AS n FROM audit_log WHERE correlation_id='bound'")==1 && n("SELECT COUNT() AS n FROM audit_log WHERE correlation_id='nested'")==0;"insertbound appends within it, and it commits")){pass=pass+1}el{fail=fail+1};
+  let last=audit.verifychain(store);
+  if(t.assert(last.ok;"and the chain still verifies")){pass=pass+1}el{fail=fail+1};
+
+  (* GA5.36: a row written while the clock was a day ahead, then two after it was put right. *)
+  let prev=mt db.one("SELECT hash FROM audit_log ORDER BY rowid DESC LIMIT 1";@()) { $ok:row sdb.rowstr(row;"hash"); $err:e "" };
+  let ahead=db.nowms()+86400000;
+  let hash=audit.eventdigest(prev;"ahead-row";event("ahead");ahead);
+  let put=mt db.exec("INSERT INTO audit_log (id,event_type,use_case,model_id,provider,sensitivity,risk_tier,tokens_in,tokens_out,cost_usd_cents,duration_ms,correlation_id,prev_hash,hash,created_at) VALUES ('ahead-row','privacy_refused','cli-proxy','none','none','restricted','HIGH','0','0','0','0','ahead',?,?,?)";@(prev;hash;str.fromi64(ahead))) { $ok:v true; $err:e false };
+  if(t.assert(put && audit.verifychain(store).ok;"control: the row dated ahead is a valid link")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(audit.insertevent(store;event("after1")) && audit.insertevent(store;event("after2"));"two rows are appended after the clock steps back")){pass=pass+1}el{fail=fail+1};
+  let stepped=audit.verifychain(store);
+  if(t.assert(stepped.ok && stepped.rowschecked==total+5;"GA5.36: and the chain still verifies: \(audit.formatchainresult(stepped))")){pass=pass+1}el{fail=fail+1};
+  <fail
+};

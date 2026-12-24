@@ -1,0 +1,255 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=moke.finance.extract;
+i=str:std.str;
+i=file:std.file;
+i=pdf:std.pdf;
+i=ocr:std.ocr;
+i=ft:moke.finance.types;
+i=ly:moke.finance.layout;
+
+(* MK21.4 / MK21.4a - the two extraction paths, and the rule that picks between them.
+
+   THE DETECTION RULE. The file's own bytes decide, never its name:
+   - "%PDF-" at the start is a PDF. Each page is asked std.pdf's hastext, PER PAGE, because a
+     scanned page bound into an otherwise text PDF is the common real case.
+       * hastext true: the page's positioned runs (pdf.runs) are read. Path "pdftext",
+         confidence 1.0: the characters are the document's own, with no recognition.
+       * hastext false: pdf.runs is asked again to tell a scan from a page std.pdf could not
+         parse (hastext answers false for both). A page that does not parse fails the import.
+         A page that parses with no ink is a scanned page, and it ALSO fails the import:
+         recognition needs the page as an image, and std.pdf at the pin cannot render a page
+         or hand out its embedded image. The error says so and names the page. It is never
+         returned as an empty, "clean" page.
+       * hastext true but no inked run comes back: a contradiction, and a failure, not an
+         empty page (MK21.4's row: an empty extraction must not read as "no PII").
+   - A PNG, JPEG, TIFF, BMP or WebP signature is an image, and goes to recognition (MK21.4a):
+       * ocr.isavailable false: the import fails ("no on-device text recogniser"). It never
+         returns an empty result for a page it did not read.
+       * the recogniser returns no runs: the import fails. Zero runs from a statement image
+         is information, not a blank statement.
+       * otherwise path "ocr" on every field, with the shape-graded confidence described in
+         moke.finance.layout (never 1.0).
+   - Anything else is refused.
+   Exact extraction is always preferred: an image is only ever recognised because it has no
+   text layer to extract.
+
+   PRIVACY. Recognition is std.ocr, which binds the platform recogniser (macOS Vision) in
+   process; nothing is sent off the machine. Nothing here writes, logs or prints: the statement
+   exists only in the returned $importresult, for the session (MK21.2 is undecided). Error
+   strings name the page and the kind of failure, never a value from the statement: std.pdf's
+   and std.ocr's own messages are deliberately not passed on, because a parser's message can
+   quote the bytes it choked on. *)
+
+(* One page's runs, or ok false when std.pdf could not parse it. *)
+t=$pageread{
+  ok:bool;
+  runs:@($textrun)
+};
+
+f=failed(name:str;filekind:str;error:str):$importresult{
+  <ly.failedresult(name;filekind;error)
+};
+
+f=byteat(data:@(byte);k:i64):i64{
+  if(k>=data.len){
+    <0-1
+  };
+  <data.get(k) as i64
+};
+
+f=startswithbytes(data:@(byte);sig:@i64):bool{
+  lp(let k=0;k<sig.len;k=k+1){
+    if(byteat(data;k)!=sig.get(k)){
+      <false
+    }
+  };
+  <true
+};
+
+(* "pdf", "image" or "" from the leading bytes. *)
+f=sniff(data:@(byte)):str{
+  if(startswithbytes(data;@(37;80;68;70;45))){
+    <"pdf"
+  };
+  if(startswithbytes(data;@(137;80;78;71;13;10;26;10)) || startswithbytes(data;@(255;216;255))){
+    <"image"
+  };
+  if(startswithbytes(data;@(73;73;42;0)) || startswithbytes(data;@(77;77;0;42)) || startswithbytes(data;@(66;77))){
+    <"image"
+  };
+  if(startswithbytes(data;@(82;73;70;70)) && byteat(data;8)==87 && byteat(data;9)==69 && byteat(data;10)==66 && byteat(data;11)==80){
+    <"image"
+  };
+  <""
+};
+
+(* ── The PDF path ──────────────────────────────────────────────────────────────── *)
+
+f=pdferrkind(e:$pdferr):str{
+  <mt e {
+    $baddoc:m "the file is not a readable PDF";
+    $encrypted:m "the PDF is encrypted";
+    $nopage:m "a page is missing";
+    $toolarge:m "the PDF is too large";
+    $unsupported:m "the PDF uses a feature the reader does not support";
+    $io:m "the PDF could not be read"
+  }
+};
+
+f=inked(runs:@($textrun)):i64{
+  let n=mut.0;
+  lp(let k=0;k<runs.len;k=k+1){
+    if(str.trim(runs.get(k).text).len>0){
+      n=n+1
+    }
+  };
+  <n
+};
+
+f=addruns(acc:@$posrun;runs:@($textrun);page:i64):@$posrun{
+  let out=mut.acc;
+  lp(let k=0;k<runs.len;k=k+1){
+    let r=runs.get(k);
+    if(str.trim(r.text).len>0){
+      out=out.push($posrun{text:r.text;page:page;x:r.x;y:r.y;w:r.width;h:r.height;conf:1.0})
+    }
+  };
+  <out
+};
+
+(* The page decision, as a word: "text", "scan", "contradiction" or "unreadable". *)
+f=pagekind(hastext:bool;readable:bool;ink:i64):str{
+  if(!readable){
+    <"unreadable"
+  };
+  if(hastext && ink>0){
+    <"text"
+  };
+  if(hastext){
+    <"contradiction"
+  };
+  if(ink>0){
+    <"contradiction"
+  };
+  <"scan"
+};
+
+f=pageerror(kind:str;page:i64):str{
+  if(str.eq(kind;"scan")){
+    <"page \(page) has no text layer (a scanned page); recognising a scanned page inside a PDF is not supported, because the PDF reader cannot render a page as an image. Supply the page as an image file"
+  };
+  if(str.eq(kind;"contradiction")){
+    <"page \(page) reports a text layer but yields no text; it was not read"
+  };
+  <"page \(page) could not be read"
+};
+
+f=readpage(doc:$pdfdoc;p:i64):$pageread{
+  <mt pdf.runs(doc;p) {
+    $ok:rs $pageread{ok:true;runs:rs};
+    $err:e $pageread{ok:false;runs:@()}
+  }
+};
+
+f=frompdfdoc(name:str;doc:$pdfdoc):$importresult{
+  let n=pdf.pagecount(doc);
+  let runs=mut.@();
+  let error=mut."";
+  lp(let p=1;p<=n;p=p+1){
+    if(error.len==0){
+      let hastext=pdf.hastext(doc;p);
+      let got=readpage(doc;p);
+      let kind=pagekind(hastext;got.ok;inked(got.runs));
+      if(str.eq(kind;"text")){
+        runs=addruns(runs;got.runs;p)
+      }el{
+        error=pageerror(kind;p)
+      }
+    }
+  };
+  pdf.close(doc);
+  if(n<1){
+    <failed(name;"pdf";"the PDF has no pages")
+  };
+  if(error.len>0){
+    <failed(name;"pdf";error)
+  };
+  <ly.layout(runs;n;"pdftext";name;"pdf")
+};
+
+f=frompdf(name:str;data:@(byte)):$importresult{
+  <mt pdf.open(data) {
+    $ok:doc frompdfdoc(name;doc);
+    $err:e failed(name;"pdf";pdferrkind(e))
+  }
+};
+
+(* ── The recognition path (MK21.4a) ────────────────────────────────────────────── *)
+
+f=ocrerrkind(e:$ocrerr):str{
+  <mt e {
+    $noengine:m "no on-device text recogniser is available; the image was not read";
+    $badimage:m "the image could not be decoded";
+    $toosmall:m "the image is too small to recognise";
+    $nolanguage:m "the recogniser does not support the requested language";
+    $failed:m "recognition failed; the image was not read";
+    $io:m "the image could not be read"
+  }
+};
+
+f=fromocrruns(name:str;runs:@($ocrrun)):$importresult{
+  if(runs.len==0){
+    <failed(name;"image";"the recogniser found no text in the image; it was not treated as an empty statement")
+  };
+  let pr=mut.@();
+  lp(let k=0;k<runs.len;k=k+1){
+    let r=runs.get(k);
+    pr=pr.push($posrun{text:r.text;page:1;x:r.x;y:r.y;w:r.width;h:r.height;conf:r.confidence})
+  };
+  <ly.layout(pr;1;"ocr";name;"image")
+};
+
+f=fromimage(name:str;data:@(byte)):$importresult{
+  if(!ocr.isavailable()){
+    <failed(name;"image";"no on-device text recogniser is available; the image was not read")
+  };
+  ocr.setfast(false);
+  <mt ocr.runs(data) {
+    $ok:runs fromocrruns(name;runs);
+    $err:e failed(name;"image";ocrerrkind(e))
+  }
+};
+
+(* ── Entry points ──────────────────────────────────────────────────────────────── *)
+
+(* Which path a file's bytes take: "pdf", "image" or "" (refused). *)
+f=detect(data:@(byte)):str{
+  <sniff(data)
+};
+
+(* name labels the result and every location in it; it is not opened. *)
+f=extractbytes(name:str;data:@(byte)):$importresult{
+  let kind=sniff(data);
+  if(str.eq(kind;"pdf")){
+    <frompdf(name;data)
+  };
+  if(str.eq(kind;"image")){
+    <fromimage(name;data)
+  };
+  <failed(name;"";"the file is neither a PDF nor a supported image (PNG, JPEG, TIFF, BMP, WebP)")
+};
+
+(* Reads path and extracts it. Locations carry the file's base name, not the path. *)
+f=extractfile(path:str):$importresult{
+  let slash=str.lastindex(path;"/");
+  let name=mt str.slice(path;slash+1;path.len) {
+    $ok:v v;
+    $sliceerr:e path
+  };
+  <mt file.readbytes(path) {
+    $ok:data extractbytes(name;data);
+    $err:e failed(name;"";"the file could not be read")
+  }
+};

@@ -1,10 +1,13 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=shared.config;
 
 i=file:std.file;
+i=toml:std.toml;
+i=str:std.str;
 i=t:shared.types;
+i=reach:shared.reachability;
 
 t=$lokeconfig{
   port:u16;
@@ -13,59 +16,355 @@ t=$lokeconfig{
   ollamaurl:str;
   presidiourl:str;
   llmlinguaurl:str;
-  defaultprovider:str
+  defaultprovider:str;
+  pfthreshold:str;
+  usepf:bool;
+  pfurl:str;
+  consensusstrategy:str;
+  consensusthreshold:str;
+  routingstrategy:str;
+  routingpreferlocal:bool;
+  routingfallbacktocloud:bool;
+  (* F3b.2. The file's text, for what std.toml cannot read: core.privacy.layerconfig reads
+     the [[privacy.layers]] entries from it (std.toml has no accessor for an array of
+     tables). Empty when there is no file. *)
+  sourcetext:str
 };
 
 f=defaultconfig():$lokeconfig{
   <$lokeconfig{
     port:11430;
-    datadir:"~/.loke";
+    datadir:t.lokedir();
     loglevel:"info";
     ollamaurl:"http://localhost:11434";
     presidiourl:"http://localhost:5000";
     llmlinguaurl:"http://localhost:5001";
-    defaultprovider:"ollama"
+    defaultprovider:"ollama";
+    (* AD1.4. Unset: core.privacy.sidecarclient then sends no threshold and the
+       privacy-filter sidecar applies its own default, confidence_threshold in
+       packages/privacy-filter/models.json. Text, because std.toml has no float
+       accessor; written quoted or not, privacy_filter_threshold = 0.5 or "0.5" (F3b.16). *)
+    pfthreshold:"";
+    (* F3b.3. The privacy-filter sidecar as a detection layer of core.privacy.pipeline.
+       Off unless the operator turns it on (privacy.privacy_filter = true): the sidecar is a
+       separately installed Python service, and an enabled layer that is not running is
+       counted degraded on every request. It is only ever called on a loopback host. *)
+    usepf:false;
+    pfurl:"http://127.0.0.1:11435";
+    (* F3b.4. How core.privacy.consensus resolves detections from more than one layer.
+       most-restrictive masks everything any layer found; a name it does not know is
+       treated as most-restrictive. The threshold is for confidence-weighted only, text for
+       the reason pfthreshold is; empty means 0.5. *)
+    consensusstrategy:"most-restrictive";
+    consensusthreshold:"";
+    (* F5.3. The [routing] table, read by core.router.router.configfor. strategy is one of
+       the four names core.router.strategy spells; empty or unrecognised is local-first.
+       prefer_local keeps the candidate pool local unless no local model fits.
+       fallback_to_cloud lets a fallback chain whose first choice was local go on to a cloud
+       model when the local ones fail; off by default, because that hop changes where the
+       prompt goes. RESTRICTED data is never sent to a cloud model whatever these say. *)
+    routingstrategy:"local-first";
+    routingpreferlocal:true;
+    routingfallbacktocloud:false;
+    sourcetext:""
   }
 };
 
-f=loadconfig(path:str):$lokeconfig!$lokeerr{
-  let raw=mt file.read(path) {
+(* Reads the file through std.toml. The previous body called `file.parsetoml(raw)` and
+   then `parsed.getu16(...)` / `parsed.getstr(...)` — a fluent API that does not exist
+   anywhere. toke does not check an unknown METHOD call: it emitted calls to `_getstr`
+   and `_getu16` and the only error was "Undefined symbols" at link time, naming no
+   loke file. So this never worked and nothing said so. See
+   docs/upstream/toke-issues.md T-7.
+
+   Each field falls back to its default when the key is absent, which is what the old
+   shape intended.
+
+   VM1.6: dotted keys were passed whole, and std.toml does not resolve them. Its lookup is
+   tomlc99's toml_string_in, which matches ONE key in ONE table, so `providers.ollama_url`
+   found nothing and every sectioned setting fell back to its default. Measured with
+   `loke benchmark` against a config naming another Ollama port: the CLI still used 11434.
+   The section is now opened with toml.section and the leaf read inside it. *)
+f=tomltable(doc:$tomlval;key:str):$tomlval{
+  let dot=str.indexof(key;".");
+  if(dot<0){ <doc }el{};
+  <mt toml.section(doc;t.strslice(key;0;dot)) {
+    $ok:s s;
+    $err:e 0
+  }
+};
+
+f=tomlleaf(key:str):str{
+  let dot=str.indexof(key;".");
+  if(dot<0){ <key }el{};
+  <t.strslice(key;dot+1;str.len(key) as i64)
+};
+
+f=tomlstr(doc:$tomlval;key:str;fallback:str):str{
+  let tab=tomltable(doc;key);
+  if(tab==0){ <fallback }el{};
+  <mt toml.str(tab;tomlleaf(key)) {
     $ok:v v;
-    $err:e $err($configerr(e))
+    $err:e fallback
+  }
+};
+
+(* PL1.3. A string under [privacy] in a config.toml text, or `fallback` when the file does
+   not set it, sets it to something that is not a string, or is not TOML. core.privacy.pipeline
+   reads privacy.surrogate_scope and privacy.surrogate_style with it; the fallbacks are
+   today's behaviour, per_request and opaque_token. *)
+f=privacysetting(text:str;leaf:str;fallback:str):str{
+  <mt toml.load(text) {
+    $ok:doc tomlstr(doc;"privacy.\(leaf)";fallback);
+    $err:e fallback
+  }
+};
+
+(* F3b.16. The numeric privacy settings, privacy.consensus_threshold and
+   privacy.privacy_filter_threshold, are kept as text (core.privacy.consensus and
+   core.privacy.sidecarclient take text), but std.toml has no float accessor: read with
+   toml.str alone, an unquoted 0.7 was "" and the default applied with no word. A value is
+   now taken as a string, else as an integer, else as written on its line of the file's
+   text (an unquoted float). privacyerror says when one is set and cannot be used. *)
+f=numberkeys():@str{
+  <@("privacy.consensus_threshold";"privacy.privacy_filter_threshold")
+};
+
+(* The line with any comment removed: a # outside quotes starts one. *)
+f=stripcomment(s:str):str{
+  let n=str.len(s) as i64;
+  let q=mut.0;
+  let cut=mut.0-1;
+  lp(let i=0;i<n && cut<0;i=i+1){
+    let c=str.charat(s;i);
+    if(q==0){
+      if(c==35){ cut=i }el if(c==34 || c==39){ q=c }el{}
+    }el if(c==q){ q=0 }el{}
   };
-  let defaults=defaultconfig();
-  let parsed=mt file.parsetoml(raw) {
-    $ok:v v;
-    $err:e $err($configerr(e))
-  };
-  <$ok($lokeconfig{
-    port:mt parsed.getu16("server.port") {
-      $ok:v v;
-      $err:e defaults.port
-    };
-    datadir:mt parsed.getstr("project.data_dir") {
-      $ok:v v;
-      $err:e defaults.datadir
-    };
-    loglevel:mt parsed.getstr("dev.log_level") {
-      $ok:v v;
-      $err:e defaults.loglevel
-    };
-    ollamaurl:mt parsed.getstr("providers.ollama_url") {
-      $ok:v v;
-      $err:e defaults.ollamaurl
-    };
-    presidiourl:mt parsed.getstr("privacy.presidio_url") {
-      $ok:v v;
-      $err:e defaults.presidiourl
-    };
-    llmlinguaurl:mt parsed.getstr("privacy.llmlingua_url") {
-      $ok:v v;
-      $err:e defaults.llmlinguaurl
-    };
-    defaultprovider:mt parsed.getstr("providers.default") {
-      $ok:v v;
-      $err:e defaults.defaultprovider
+  if(cut<0){ <s }el{};
+  <t.strslice(s;0;cut)
+};
+
+(* "[ privacy ]" as privacy; "[[privacy.layers]]" as privacy.layers. *)
+f=headername(line:str):str{
+  let inner=mut.str.replace(line;" ";"");
+  lp(let k=0;str.startswith(inner;"[");k=k+1){ inner=t.strslice(inner;1;str.len(inner) as i64) };
+  lp(let k=0;str.endswith(inner;"]");k=k+1){ inner=t.strslice(inner;0;(str.len(inner) as i64)-1) };
+  <inner
+};
+
+(* The value of a dotted key as written in text: `leaf = v` under its [section], or
+   `section.leaf = v` before any table. Empty when no line sets it that way. *)
+f=rawvalue(text:str;key:str):str{
+  let section=t.strslice(key;0;str.indexof(key;"."));
+  let leaf=tomlleaf(key);
+  let lines=str.split(text;"\n");
+  let table=mut."";
+  let found=mut."";
+  lp(let i=0;i<lines.len;i=i+1){
+    let line=str.trim(stripcomment(lines.get(i)));
+    if(str.startswith(line;"[")){ table=headername(line) }el{
+      let eq=str.indexof(line;"=");
+      if(eq>0){
+        let name=str.trim(t.strslice(line;0;eq));
+        if((str.eq(table;section) && str.eq(name;leaf)) || (str.len(table)==0 && str.eq(name;key))){
+          found=str.trim(t.strslice(line;eq+1;str.len(line) as i64))
+        }el{}
+      }el{}
     }
-  })
+  };
+  <found
+};
+
+(* Whether the key's leaf name appears anywhere outside a comment: a form rawvalue does not
+   read (an inline table, a quoted key) still counts as set. *)
+f=mentioned(text:str;key:str):bool{
+  let leaf=tomlleaf(key);
+  let lines=str.split(text;"\n");
+  let seen=mut.false;
+  lp(let i=0;i<lines.len;i=i+1){
+    if(str.contains(stripcomment(lines.get(i));leaf)){ seen=true }el{}
+  };
+  <seen
+};
+
+f=hasstr(tab:$tomlval;leaf:str):bool{
+  if(tab==0){ <false }el{};
+  <mt toml.str(tab;leaf) { $ok:v true; $err:e false }
+};
+
+f=hasint(tab:$tomlval;leaf:str):bool{
+  if(tab==0){ <false }el{};
+  <mt toml.i64(tab;leaf) { $ok:v true; $err:e false }
+};
+
+f=intof(tab:$tomlval;leaf:str):i64{
+  <mt toml.i64(tab;leaf) { $ok:v v; $err:e 0 }
+};
+
+(* A numeric setting as text: a TOML string as it is, an integer in decimal, an unquoted
+   float as written; the fallback when the key is not set. *)
+f=tomlnumber(doc:$tomlval;text:str;key:str;fallback:str):str{
+  let tab=tomltable(doc;key);
+  let leaf=tomlleaf(key);
+  if(hasstr(tab;leaf)){ <tomlstr(doc;key;fallback) }el{};
+  if(hasint(tab;leaf)){ <str.fromint(intof(tab;leaf)) }el{};
+  let raw=rawvalue(text;key);
+  if(str.len(raw)>0){ <raw }el{};
+  <fallback
+};
+
+f=numberset(doc:$tomlval;text:str;key:str):bool{
+  let tab=tomltable(doc;key);
+  let leaf=tomlleaf(key);
+  <hasstr(tab;leaf) || hasint(tab;leaf) || (str.len(rawvalue(text;key))>0) || mentioned(text;key)
+};
+
+(* 0 or 1, or 0 or 1 with a point and at least one digit after it, at most 1: the forms
+   core.privacy.sidecarclient.isthreshold sends. No sign, no exponent. *)
+f=isthreshold(s:str):bool{
+  if(str.eq(s;"0") || str.eq(s;"1")){ <true }el{};
+  if(str.len(s)<3 || str.indexof(s;".")!=1){ <false }el{};
+  let frac=t.strslice(s;2;str.len(s) as i64);
+  if(!str.isdigit(frac)){ <false }el{};
+  if(str.startswith(s;"0")){ <true }el{};
+  <str.startswith(s;"1") && str.len(str.replace(frac;"0";""))==0
+};
+
+(* Why a numeric privacy setting in this text cannot be used, or empty. doc is 0 when the
+   text is not TOML. *)
+f=numbererror(doc:$tomlval;text:str;key:str):str{
+  if(!numberset(doc;text;key)){ <"" }el{};
+  if(doc==0){ <"config.toml is not valid TOML, so the \(key) it sets cannot be read" }el{};
+  let v=tomlnumber(doc;text;key;"");
+  if(str.len(v)==0){ <"\(key) is set in a form loke cannot read; write it on its own line under [privacy], e.g. \(tomlleaf(key)) = 0.5" }el{};
+  if(isthreshold(v)){ <"" }el{};
+  <"\(key) = \(v) is not a number from 0 to 1"
+};
+
+f=numbererrors(doc:$tomlval;text:str):str{
+  let keys=numberkeys();
+  let found=mut."";
+  lp(let i=0;i<keys.len;i=i+1){
+    if(str.len(found)==0){ found=numbererror(doc;text;keys.get(i)) }el{}
+  };
+  <found
+};
+
+(* F3b.16. Why the numeric privacy settings in a config.toml text cannot be applied, or
+   empty when each is absent or a usable threshold. A value that is set and unusable (out of
+   range, not a number, a boolean, or in a file that is not TOML) is not replaced by its
+   default: core.privacy.layerconfig.resolve returns this as its error, which refuses every
+   run made with the config, as a malformed [[privacy.layers]] entry is refused (F3b.2). *)
+f=privacyerror(text:str):str{
+  <mt toml.load(text) {
+    $ok:doc numbererrors(doc;text);
+    $err:e numbererrors(0;text)
+  }
+};
+
+f=tomlport(doc:$tomlval;fallback:u16):u16{
+  let tab=tomltable(doc;"server.port");
+  if(tab==0){ <fallback }el{};
+  <mt toml.i64(tab;"port") {
+    $ok:v v as u16;
+    $err:e fallback
+  }
+};
+
+f=tomlbool(doc:$tomlval;key:str;fallback:bool):bool{
+  let tab=tomltable(doc;key);
+  if(tab==0){ <fallback }el{};
+  <mt toml.bool(tab;tomlleaf(key)) {
+    $ok:v v;
+    $err:e fallback
+  }
+};
+
+f=configfromtoml(doc:$tomlval):$lokeconfig{
+  <configfrom(doc;"")
+};
+
+(* F3b.2. A parsed config and the text it was parsed from. *)
+f=configfrom(doc:$tomlval;text:str):$lokeconfig{
+  let defaults=defaultconfig();
+  <$lokeconfig{
+    port:tomlport(doc;defaults.port);
+    datadir:tomlstr(doc;"project.data_dir";defaults.datadir);
+    loglevel:tomlstr(doc;"dev.log_level";defaults.loglevel);
+    ollamaurl:tomlstr(doc;"providers.ollama_url";defaults.ollamaurl);
+    presidiourl:tomlstr(doc;"privacy.presidio_url";defaults.presidiourl);
+    llmlinguaurl:tomlstr(doc;"privacy.llmlingua_url";defaults.llmlinguaurl);
+    defaultprovider:tomlstr(doc;"providers.default";defaults.defaultprovider);
+    pfthreshold:tomlnumber(doc;text;"privacy.privacy_filter_threshold";defaults.pfthreshold);
+    usepf:tomlbool(doc;"privacy.privacy_filter";defaults.usepf);
+    pfurl:tomlstr(doc;"privacy.privacy_filter_url";defaults.pfurl);
+    consensusstrategy:tomlstr(doc;"privacy.consensus_strategy";defaults.consensusstrategy);
+    consensusthreshold:tomlnumber(doc;text;"privacy.consensus_threshold";defaults.consensusthreshold);
+    routingstrategy:tomlstr(doc;"routing.strategy";defaults.routingstrategy);
+    routingpreferlocal:tomlbool(doc;"routing.prefer_local";defaults.routingpreferlocal);
+    routingfallbacktocloud:tomlbool(doc;"routing.fallback_to_cloud";defaults.routingfallbacktocloud);
+    sourcetext:text
+  }
+};
+
+(* The defaults, carrying the text of a file std.toml could not parse. *)
+f=withsource(c:$lokeconfig;text:str):$lokeconfig{
+  <$lokeconfig{port:c.port;datadir:c.datadir;loglevel:c.loglevel;ollamaurl:c.ollamaurl;presidiourl:c.presidiourl;llmlinguaurl:c.llmlinguaurl;defaultprovider:c.defaultprovider;pfthreshold:c.pfthreshold;usepf:c.usepf;pfurl:c.pfurl;consensusstrategy:c.consensusstrategy;consensusthreshold:c.consensusthreshold;routingstrategy:c.routingstrategy;routingpreferlocal:c.routingpreferlocal;routingfallbacktocloud:c.routingfallbacktocloud;sourcetext:text}
+};
+
+(* A config.toml text, parsed; the defaults when it does not parse. The text is kept either
+   way, so a [[privacy.layers]] entry in a file std.toml rejects is still read, and refused
+   if it is malformed, rather than dropped with the rest of the file (F3b.2). *)
+f=fromtext(text:str):$lokeconfig{
+  <mt toml.load(text) {
+    $ok:doc configfrom(doc;text);
+    $err:e withsource(defaultconfig();text)
+  }
+};
+
+(* The user's configuration, or the defaults when there is no file or it does not parse.
+   toml.load is a stdlib result, which `mt` does discriminate (T-18 is about results
+   whose error side is a USER sum, as loadconfig's is). *)
+f=loaded():$lokeconfig{
+  let path=t.configpath();
+  if(!file.exists(path)){ <defaultconfig() }el{};
+  <mt file.read(path) {
+    $ok:text fromtext(text);
+    $err:e defaultconfig()
+  }
+};
+
+f=filetext(path:str):str{
+  <mt file.read(path) { $ok:v v; $err:e "" }
+};
+
+f=loadconfig(path:str):$lokeconfig!$lokeerr{
+  <mt toml.loadfile(path) {
+    $ok:doc $ok(configfrom(doc;filetext(path)));
+    $err:e $err($configerr("could not read or parse \(path)"))
+  }
+};
+
+(* MK6.21. Why the addresses a config sends text to IN CLEAR cannot be used, or empty.
+   providers.ollama_url is where the local provider sends the prompt and where the NER layer
+   sends it to be scanned; privacy.presidio_url is where the Presidio layer sends it. Each must
+   be on this machine: its host exactly 127.0.0.1, localhost or [::1]
+   (shared.reachability.isloopbackurl). A non-loopback Ollama is not a supported configuration
+   (decided 2026-12-22): shared.reachability's local calls send nothing to one, so a config
+   naming one would only fail later and less clearly. core.privacy.layerconfig.resolve returns
+   this as its error, which refuses every run made with the config (the browser path, `loke
+   ask`, the CLI proxy and the MCP broker all run through it), and the privacy settings page
+   will not save a config that carries it. The value is named, because it is an address and
+   not anything the user typed into a prompt. *)
+f=addresserror(c:$lokeconfig):str{
+  if(!reach.isloopbackurl(c.ollamaurl)){ <"providers.ollama_url = \"\(c.ollamaurl)\" is not an address on this machine (127.0.0.1, localhost or [::1]); loke sends text to it in clear, so it must be local" }el{};
+  if(!reach.isloopbackurl(c.presidiourl)){ <"privacy.presidio_url = \"\(c.presidiourl)\" is not an address on this machine (127.0.0.1, localhost or [::1]); loke sends text to it in clear, so it must be local" }el{};
+  <""
+};
+
+(* MK6.21. addresserror for a config.toml text; empty for a text that is not TOML, which is
+   read as the defaults. *)
+f=urlerror(text:str):str{
+  <addresserror(fromtext(text))
 };

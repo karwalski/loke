@@ -1,19 +1,21 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.providers.anthropic;
 
 
 
-i=t:shared.types;
-i=pt:core.providers.types;
-i=http:std.http;
 i=json:std.json;
+i=jx:shared.jsonobj;
 i=str:std.str;
 i=log:shared.log;
+i=t:shared.types;
+i=pt:core.providers.types;
+i=tr:core.providers.transport;
+i=cost:core.providers.cost;
 
 t=$anthropicclient{
-  config:i64
+  config:$providerconfig
 };
 
 
@@ -31,73 +33,151 @@ f=new(apikey:str):$anthropicclient{
 
 
 
+(* ── Cost, in integer NANODOLLARS ────────────────────────────────────────────────
+   1 nanodollar = 1e-9 USD. Rates are exact integers at this scale — $3/Mtok is 3000
+   nanodollars per token — so the arithmetic below involves no floating point at all.
+
+   It was introduced because `calccost` returns a BARE f64, and at toke 0b0bc4e a bare f64
+   return was corrupted across a module boundary (T-20): `calccost` returned 0 or a denormal
+   to a caller in another module. toke 3.1.0 fixed that (B5); re-measured 2026-10-01 from
+   another module, calccost("claude-sonnet-5";150;42) is 0.00072 and calccostnano is 720000
+   (LS1.1h). The nano form stays because it is exact: rates are whole nanodollars per token,
+   so a total is an integer with no rounding, which is what a sum of many requests needs.
+   `calccost` may now be called from any module.
+
+   LS1.1y (2026-12-22): the rates moved to core.providers.cost, the one cost table, and
+   browser/pages/api/pipeline.tk now costs the audit row and the risk tier from it.
+
+   Rates as of 2026-09; if they change, docs/metrics-baseline.md is the only place that
+   publishes derived figures. *)
+
+(* F5.11b. Published base rates, from Anthropic's pricing page
+   (platform.claude.com/docs/en/about-claude/pricing, read 2026-09-27), per million tokens
+   in / out: Claude Haiku 4.5 $1 / $5, Claude Sonnet 5 $2 / $10, Claude Opus 5.5 $4 / $20.
+   These are list prices, not measured spend: no request was sent to find them, and cache,
+   batch and data-residency multipliers are not applied. The table used to price Haiku 3.5
+   and Sonnet 3.5, which Anthropic has retired.
+
+   An id this table does not recognise is priced at $3 / $15, what the fallback always
+   charged. That is above Sonnet 5 and Haiku 4.5, so an unknown model is not costed as the
+   cheap one; it is below Opus 5.5 and is not a claim about any model's price. *)
+(* LS1.1y: the rates live in core.providers.cost, the one table every price in loke is read
+   from; this provider's calccostnano is that table's anthropic row. *)
+f=calccostnano(modelid:str;inputtokens:u32;outputtokens:u32):i64{
+  <cost.calccostnano($provider{$anthropic:0};modelid;inputtokens;outputtokens)
+};
+
+(* USD, from the exact nanodollar total. The division is the only floating-point step, and it
+   happens after the exact integer total, so the f64 carries no accumulated error of its own. *)
 f=calccost(modelid:str;inputtokens:u32;outputtokens:u32):f64{
-  let costin=mut.0.000003;
-  if(str.contains(modelid;"claude-3-5-haiku")){costin=0.0000008}el{};
-  let costout=mut.0.000015;
-  if(str.contains(modelid;"claude-3-5-haiku")){costout=0.000004}el{};
-  let inputcost=(inputtokens as f64)*costin;
-  let outputcost=(outputtokens as f64)*costout;
-  <inputcost+outputcost
+  <(calccostnano(modelid;inputtokens;outputtokens) as f64)/1000000000.0
 };
 
 
 
 
 
-f=parseresponse(obj:i64):i64!$lokeerr{
-  let contentarr=json.getarr(obj;"content");
-  let first=contentarr.get(0);
-  let text=json.str(first;"text");
-  let usage=json.str(obj;"usage");
-  let usageobj=json.dec(usage);
-  let inputtokens=mt usageobj {
-    $jsonerr:e 0;
-    $ok:u json.i64(u;"input_tokens")
-  };
-  let outputtokens=mt usageobj {
-    $jsonerr:e 0;
-    $ok:u json.i64(u;"output_tokens")
-  };
-  let modelout=json.str(obj;"model");
-  let cost=calccost(modelout;inputtokens;outputtokens);
+
+(* `obj:$jsonval`, not `obj:i64`. Every caller binds it from `json.dec`, so it always WAS a
+   $jsonval; the i64 declaration worked only because a one-field struct and a handle share an
+   ABI (T-23). Declaring it honestly is what makes the typed accessors below safe to use.
+
+   json.getarr — one of std.json's fifty untyped (i64,i64)->i64 helpers — is replaced by
+   jx.elemstr over the TYPED json.arr. getarr happened to work for content[0].text because
+   the field is a string; it is the same family as json.parse (T-17) and reaches a different
+   representation, which is how the OpenAI side segfaulted. *)
+f=buildresponse(obj:$jsonval):$completionresponse{
+  let text=jx.elemstr(obj;"content";0;"text";"");
+  (* jx.nestedi64, because std.json cannot read a nested value at all (T-32).
+     This used to be `json.str(obj;"usage")` then `json.dec` on the result. json.str is typed
+     `str!JsonErr` and refuses an object, so the decode always errored and both counts fell to
+     their 0 default. Measured: every hosted completion reported inputtokens 0, outputtokens 0
+     and therefore costusd 0.0 — and those three columns go into audit_log, which is
+     append-only and hash-chained over them, so the zeros are permanent once written and the
+     chain attests to them.
+     json.getval + json.i64 is NOT the fix: it segfaults. See shared/jsonobj.tkc.md for the
+     four routes that were measured and how this one works. *)
+  let inputtokens=jx.nestedi64(obj;"usage";"input_tokens";0) as u32;
+  let outputtokens=jx.nestedi64(obj;"usage";"output_tokens";0) as u32;
+  let modelout=mt json.str(obj;"model"){$ok:okv okv;$err:errv ""};
   let resp=$completionresponse{
     content:text;
     modelid:modelout;
     inputtokens:inputtokens;
     outputtokens:outputtokens;
     finishreason:"stop";
-    costusd:cost
+    costusd:calccost(modelout;inputtokens;outputtokens)
   };
   log.info(str.concat("anthropic complete: ok model=";modelout);"anthropic";"");
   <resp
 };
 
-f=parseraw(raw:str):i64!$lokeerr{
-  let parsed=json.dec(raw);
-  mt parsed {
-    $jsonerr:e $err($modelerr("anthropic complete: failed to parse response JSON"));
-    $ok:obj parseresponse(obj)
+(* Kept: it never had a failure path of its own. parseresponse's body is now buildresponse,
+   which returns the plain struct the plain path needs. *)
+f=parseresponse(obj:$jsonval):$completionresponse!$lokeerr{
+  <$ok(buildresponse(obj))
+};
+
+(* LS1.1j — the plain path. json.dec is a STDLIB result, so this match does discriminate
+   correctly; it is only a user-declared error side that T-18 breaks. *)
+f=parseplain(raw:str):$completionresponse{
+  <mt json.dec(raw) {
+    $ok:obj buildresponse(obj);
+    $jsonerr:e pt.nocompletion("anthropic complete: failed to parse response JSON")
   }
 };
 
-f=complete(client:$anthropicclient;req:i64):i64!$lokeerr{
-  let url="https://api.anthropic.com/v1/messages";
-  let body=json.enc($jsonobj{
-    model:req.modelid;
-    maxtokens:req.maxtokens;
-    system:req.systemprompt;
-    messages:req.messages
-  });
-  let headers=@(
-    $httpheader{key:"x-api-key";value:client.config.apikey};
-    $httpheader{key:"anthropic-version";value:"2023-06-01"};
-    $httpheader{key:"content-type";value:"application/json"}
-  );
-  let result=http.postheaders(url;body;headers);
-  mt result {
-    $httperr:e $err($networkerr(str.concat("anthropic complete: HTTP error — ";json.enc(e))));
-    $ok:raw parseraw(raw)
+f=completeplain(client:$anthropicclient;req:$completionrequest):$completionresponse{
+  <completeplainat(client;req;tr.anthropicurl())
+};
+
+(* F5.11. The request is sent through core.providers.transport, URL-first. It was
+   `http.postheaders(http.client("https://api.anthropic.com");"/v1/messages";bytes;headers)`
+   with the headers as an @$httpheader array, and that shape was measured to send nothing
+   (T-48), so no completion ever came back from here. `url` is a parameter so a test can
+   point it at a loopback recorder; completeplain passes the one production endpoint.
+
+   The transport answers the body whatever the status, so a reply is judged by its
+   content: nothing back, or a document with no completion text in it (an error document,
+   say), is a failure and never an empty success. *)
+f=completeplainat(client:$anthropicclient;req:$completionrequest;url:str):$completionresponse{
+  (* pt.anthropicbody, not json.enc($jsonobj{...}) — see the note above pt.messagesjson.
+     $jsonobj is declared in no module, so the old expression sent a body naming no model and
+     carrying no prompt. *)
+  let raw=tr.post(url;pt.anthropicbody(req);tr.anthropicheaders(client.config.apikey));
+  if(str.len(raw)==0){
+    <pt.nocompletion("anthropic complete: no response from the provider")
+  }el{};
+  let r=parseplain(raw);
+  if(pt.iscompletion(r) && str.len(r.content)==0){
+    <pt.nocompletion("anthropic complete: the reply carried no completion text")
+  }el{};
+  <r
+};
+
+(* The return type said i64!$lokeerr while every return in the body was a
+   $completionresponse. Nothing caught it, and nothing outside this module calls it. Now
+   it says what it hands back, and delegates. *)
+f=parseraw(raw:str):$completionresponse!$lokeerr{
+  let parsed=parseplain(raw);
+  if(pt.iscompletion(parsed)){
+    <$ok(parsed)
+  }el{
+    <$err($modelerr(pt.completionerror(parsed)))
+  }
+};
+
+(* Kept for callers that already match this result, delegating exactly as
+   core.storage.audit.logevent does. The $lokeerr variant is now $networkerr for a parse
+   failure as well as a transport one: a caller cannot match on the variant anyway (T-18)
+   and the message, which it CAN log, is preserved verbatim. New callers use completeplain
+   and core.providers.types.iscompletion. *)
+f=complete(client:$anthropicclient;req:$completionrequest):$completionresponse!$lokeerr{
+  let resp=completeplain(client;req);
+  if(pt.iscompletion(resp)){
+    <$ok(resp)
+  }el{
+    <$err($networkerr(pt.completionerror(resp)))
   }
 };
 

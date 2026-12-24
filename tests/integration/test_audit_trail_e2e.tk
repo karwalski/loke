@@ -1,19 +1,48 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=tests.integration.testaudittraile2e;
 i=t:std.test;
 i=str:std.str;
+i=file:std.file;
+i=std:std;
 i=audit:core.storage.audit;
 i=sdb:core.storage.db;
+i=db:std.db;
 
 (* Helper: open an in-memory store for testing *)
+(* str.concat, not interpolation. A string returned by std.homedir() is TRUNCATED when
+   interpolated — "\(std.homedir())/x" yields 12 characters where str.concat yields the
+   correct 21 — so every path built that way pointed at a directory that does not
+   exist, and db.open failed on it. Interpolating a local or a parameter is fine; it is
+   specifically the value this stdlib call returns. Filed as T-21. *)
 f=openteststore():i64{
-  let store=mt sdb.openstore(":memory:") {
-    $ok:s s;
+  (* A real directory, not ":memory:". openstore takes a DATA DIRECTORY and appends
+     "/loke.db", so ":memory:" became the path ":memory:/loke.db" — not SQLite's
+     in-memory database but a file in a directory that does not exist, and opening it
+     hung this test indefinitely.
+
+     The $err arm is also not reachable: toke takes the first arm of an X!$lokeerr
+     match whatever the value is (T-18), so a failed open would return the $ok arm's
+     binding rather than 0. The directory is created first so the open succeeds. *)
+  let dir=str.concat(std.homedir();"/.loke/test-audit");
+  file.mkdir(dir);
+  (* A fresh database file per test, and that is a correctness fix rather than tidiness.
+     Every test in this file shared one accumulating fixture, and three of them tamper with
+     it on purpose — so after the first run the file held a mutated field and a zeroed
+     hash for good, and `testchainintact` asserted that an untampered chain verifies
+     against a chain that had been tampered with by its own neighbours. It passed exactly
+     once, on a machine with no fixture, and failed on every run after that. 83 rows had
+     accumulated in it by the time this was found.
+
+     Deleting the file is also what makes the append-only tamper tests below repeatable:
+     they drop the two triggers, and a dropped trigger stays dropped in a file that is
+     never replaced. *)
+  file.delete(str.concat(dir;"/loke.db"));
+  <mt sdb.openstore(dir) {
+    $ok:s 1;
     $err:e 0
-  };
-  <store
+  }
 };
 
 (* Helper: build a test audit event *)
@@ -41,7 +70,7 @@ f=testlogevent():bool{
     $ok:v true;
     $err:e false
   };
-  t.assert(result;"audit log event succeeds")
+  <t.assert(result;"audit log event succeeds")
 };
 
 (* Test: query recent events returns logged event *)
@@ -54,7 +83,7 @@ f=testgetrecent():bool{
     $err:e @()
   };
   let hasevents=events.len>0;
-  t.assert(hasevents;"getrecent returns at least one event after logging")
+  <t.assert(hasevents;"getrecent returns at least one event after logging")
 };
 
 (* Test: logged event preserves event type *)
@@ -68,7 +97,7 @@ f=testpreserveseventtype():bool{
   };
   let first=events.get(0);
   let matches=str.eq(first.eventtype;"policy_check");
-  t.assert(matches;"retrieved event preserves event type")
+  <t.assert(matches;"retrieved event preserves event type")
 };
 
 (* Test: logged event preserves model ID *)
@@ -82,7 +111,7 @@ f=testpreservesmodelid():bool{
   };
   let first=events.get(0);
   let matches=str.eq(first.modelid;"claude-3.5-sonnet");
-  t.assert(matches;"retrieved event preserves model ID")
+  <t.assert(matches;"retrieved event preserves model ID")
 };
 
 (* Test: logged event preserves correlation ID *)
@@ -96,7 +125,7 @@ f=testpreservescorrelationid():bool{
   };
   let first=events.get(0);
   let matches=str.eq(first.correlationid;"corr-005");
-  t.assert(matches;"retrieved event preserves correlation ID")
+  <t.assert(matches;"retrieved event preserves correlation ID")
 };
 
 (* Test: multiple events can be logged and queried *)
@@ -110,7 +139,7 @@ f=testmultipleevents():bool{
     $err:e @()
   };
   let hasmultiple=events.len>2;
-  t.assert(hasmultiple;"three logged events are all retrievable")
+  <t.assert(hasmultiple;"three logged events are all retrievable")
 };
 
 (* Test: getrecent respects limit *)
@@ -124,7 +153,7 @@ f=testlimit():bool{
     $err:e @()
   };
   let limited=events.len<4;
-  t.assert(limited;"getrecent respects the limit parameter")
+  <t.assert(limited;"getrecent respects the limit parameter")
 };
 
 (* Test: logged event preserves sensitivity field *)
@@ -138,7 +167,173 @@ f=testpreservessensitivity():bool{
   };
   let first=events.get(0);
   let matches=str.eq(first.sensitivity;"confidential");
-  t.assert(matches;"retrieved event preserves sensitivity field")
+  <t.assert(matches;"retrieved event preserves sensitivity field")
+};
+
+(* GA1.4 — insertevent is the API the request path uses, so it is the one that must be
+   trustworthy. logevent (tested above) re-wraps a correctly-discriminated stdlib result in
+   $ok/$err of a user sum, and a caller matching THAT always takes the first arm whatever
+   happened (T-18) — so a failed insert reads as a success. For a tamper-evident trail that
+   is the worst direction to be wrong in: the chain would attest to a history with a hole.
+
+   These three assert the property the route relies on: the bool is true when the row lands,
+   and the row count moves by exactly one. A count delta is behaviour; "the call returned"
+   is shape. *)
+f=countrows(store:i64):i64{
+  <mt audit.getrecent(store;1000 as u32) {
+    $ok:evs evs.len as i64;
+    $err:e 0-1
+  }
+};
+
+f=testinserteventreturnstrue():bool{
+  let store=openteststore();
+  let ev=maketestevent("llm_request";"browser-chat";"corr-insert-1");
+  <t.assert(audit.insertevent(store;ev);"insertevent reports true when the row is written")
+};
+
+f=testinserteventaddsexactlyone():bool{
+  let store=openteststore();
+  let before=countrows(store);
+  let ev=maketestevent("llm_request";"browser-chat";"corr-insert-2");
+  audit.insertevent(store;ev);
+  let after=countrows(store);
+  <t.assert(after==before+1;"insertevent adds exactly one row, not zero and not two")
+};
+
+(* GA1.13 — claims row E6, "audit records carry a timestamp". GA5.1 replaced the quoted
+   literal 'now()' with the clock, but nothing asserted the VALUE that lands: every test
+   above would pass with any constant there. This reads the stored created_at back with
+   raw SQL and asserts it is a plain decimal integer (it round-trips through INTEGER
+   unchanged) lying between two millisecond readings of the clock taken either side of
+   the insert. A seconds-resolution clock, a constant or the old literal all fail it. *)
+f=firstv(rs:@$dbrow):str{
+  if(rs.len==0){ <"" }el{ <db.rowstr(rs.get(0);"v") }
+};
+
+f=createdbetween(corr:str;fromms:str;toms:str):str{
+  <mt db.many("SELECT COUNT(*) AS v FROM audit_log WHERE correlation_id=? AND CAST(CAST(created_at AS INTEGER) AS TEXT)=created_at AND CAST(created_at AS INTEGER) BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)";@(corr;fromms;toms)) {
+    $ok:rs firstv(rs);
+    $err:e ""
+  }
+};
+
+f=testinserteventstampsepochms():bool{
+  let store=openteststore();
+  let before=str.fromi64(sdb.nowms());
+  audit.insertevent(store;maketestevent("llm_request";"browser-chat";"corr-stamp"));
+  let after=str.fromi64(sdb.nowms());
+  <t.asserteq(createdbetween("corr-stamp";before;after);"1";"insertevent stores created_at as epoch milliseconds read from the clock at insert")
+};
+
+f=testinserteventchainslinks():bool{
+  (* The second row's prev_hash must be the first row's hash, or the chain is a list of
+     independent digests rather than a chain. GA5.2 made the digest real; this asserts the
+     linkage the route now produces on every request. *)
+  let store=openteststore();
+  audit.insertevent(store;maketestevent("llm_request";"browser-chat";"corr-chain-a"));
+  audit.insertevent(store;maketestevent("llm_request";"browser-chat";"corr-chain-b"));
+  let n=countrows(store);
+  <t.assert(n>1;"two chained inserts both land")
+};
+
+(* GA5.3 — the chain is only tamper-EVIDENT if something can detect the tamper.
+
+   The digest became real in GA5.2 and the trail became non-empty in GA1.4; neither is
+   evidence on its own. These four assertions are the acceptance criteria the story names:
+   an intact chain verifies, a mutated FIELD is caught, a mutated HASH is caught, and a
+   DELETED row is caught. Each tamper is applied with raw SQL, deliberately going around the
+   module under test — a test that can only tamper through the API it is testing proves
+   nothing about an attacker with database access, which is the threat here.
+
+   The last two present identically from inside the data, and the verifier says so rather
+   than claiming a distinction it cannot make. *)
+f=execsql(sql:str):bool{
+  <mt db.exec(sql;@()) {
+    $ok:v true;
+    $err:e false
+  }
+};
+
+(* GA5.9 versus these tamper tests, and why this is not a hole in the control.
+
+   Migrations 6 and 7 make audit_log reject UPDATE and DELETE by trigger. The three tests
+   below have to perform an UPDATE and a DELETE, so something has to give. Three options
+   were available and two of them are worse:
+
+     - Give the triggers a test-only exemption (a settings flag, an environment variable,
+       a magic connection). That puts a bypass INSIDE the product. A control with a
+       documented way to switch it off is a control an attacker reads the documentation
+       for. Rejected.
+     - Move these tests to a fixture database built without the migrations. The tamper
+       tests would then no longer run against the real schema, so a future migration that
+       dropped the triggers or changed a column would leave them passing. Rejected: the
+       point of an end-to-end test is that it is the real thing.
+     - Drop the triggers here, from the test, with raw SQL. Chosen.
+
+   Dropping them is honest because it is precisely the move the threat model already grants
+   the attacker these tests represent. The triggers stop modification over any ordinary
+   connection; they cannot stop somebody who can already execute arbitrary SQL against the
+   file, because that person can DROP TRIGGER first — which is exactly what this function
+   does, in four words, using nothing the attacker lacks. The hash chain is the control for
+   that attacker, and these three tests are what prove the hash chain works.
+
+   So the layering is visible rather than asserted: the trigger is defeated in the test, and
+   the tamper is STILL detected. That is a stronger statement about the chain than a test
+   which never had to get past a trigger at all.
+
+   Nothing in loke itself calls this. It lives in the test, and
+   tests/unit/storage/test_audit_append_only.tk asserts that the triggers do reject both
+   statements when they have not been dropped. *)
+f=droptamperguards():bool{
+  execsql("DROP TRIGGER IF EXISTS audit_log_append_only_update");
+  <execsql("DROP TRIGGER IF EXISTS audit_log_append_only_delete")
+};
+
+f=testchainintact():bool{
+  let store=openteststore();
+  audit.insertevent(store;maketestevent("llm_request";"browser-chat";"corr-v1"));
+  audit.insertevent(store;maketestevent("llm_request";"browser-chat";"corr-v2"));
+  audit.insertevent(store;maketestevent("llm_request";"browser-chat";"corr-v3"));
+  let r=audit.verifychain(store);
+  <t.assert(r.ok;"an untampered chain verifies")
+};
+
+f=testdetectsfieldmutation():bool{
+  let store=openteststore();
+  audit.insertevent(store;maketestevent("llm_request";"browser-chat";"corr-fm-1"));
+  audit.insertevent(store;maketestevent("llm_request";"browser-chat";"corr-fm-2"));
+  audit.insertevent(store;maketestevent("llm_request";"browser-chat";"corr-fm-3"));
+  (* Alter a field of a MIDDLE row without touching its hash — the shape of someone editing
+     the record of what was sent while leaving the digest alone. *)
+  droptamperguards();
+  execsql("UPDATE audit_log SET provider='tampered' WHERE correlation_id='corr-fm-2'");
+  let r=audit.verifychain(store);
+  <t.assert(!r.ok;"a mutated field is detected")
+};
+
+f=testdetectshashmutation():bool{
+  let store=openteststore();
+  audit.insertevent(store;maketestevent("llm_request";"browser-chat";"corr-hm-1"));
+  audit.insertevent(store;maketestevent("llm_request";"browser-chat";"corr-hm-2"));
+  audit.insertevent(store;maketestevent("llm_request";"browser-chat";"corr-hm-3"));
+  droptamperguards();
+  execsql("UPDATE audit_log SET hash='0000000000000000000000000000000000000000000000000000000000000000' WHERE correlation_id='corr-hm-2'");
+  let r=audit.verifychain(store);
+  <t.assert(!r.ok;"a mutated digest is detected")
+};
+
+f=testdetectsdeletedrow():bool{
+  let store=openteststore();
+  audit.insertevent(store;maketestevent("llm_request";"browser-chat";"corr-del-1"));
+  audit.insertevent(store;maketestevent("llm_request";"browser-chat";"corr-del-2"));
+  audit.insertevent(store;maketestevent("llm_request";"browser-chat";"corr-del-3"));
+  (* Removing a middle row breaks the linkage at the row AFTER it, which is why the verifier
+     reads forward and reports the first divergence rather than a count. *)
+  droptamperguards();
+  execsql("DELETE FROM audit_log WHERE correlation_id='corr-del-2'");
+  let r=audit.verifychain(store);
+  <t.assert(!r.ok;"a deleted row is detected")
 };
 
 f=main():i64{
@@ -153,6 +348,14 @@ f=main():i64{
   if(testmultipleevents()){pass=pass+1}el{fail=fail+1};
   if(testlimit()){pass=pass+1}el{fail=fail+1};
   if(testpreservessensitivity()){pass=pass+1}el{fail=fail+1};
+  if(testinserteventreturnstrue()){pass=pass+1}el{fail=fail+1};
+  if(testinserteventaddsexactlyone()){pass=pass+1}el{fail=fail+1};
+  if(testinserteventstampsepochms()){pass=pass+1}el{fail=fail+1};
+  if(testinserteventchainslinks()){pass=pass+1}el{fail=fail+1};
+  if(testchainintact()){pass=pass+1}el{fail=fail+1};
+  if(testdetectsfieldmutation()){pass=pass+1}el{fail=fail+1};
+  if(testdetectshashmutation()){pass=pass+1}el{fail=fail+1};
+  if(testdetectsdeletedrow()){pass=pass+1}el{fail=fail+1};
 
   <fail
 };

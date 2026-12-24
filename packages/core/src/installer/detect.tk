@@ -1,5 +1,5 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 
 m=core.installer.detect;
@@ -8,6 +8,7 @@ i=log:shared.log;
 i=sys:std.sys;
 i=process:std.process;
 i=http:std.http;
+i=reach:shared.reachability;
 
 t=$installstate{
   ollamainstalled:bool;
@@ -28,9 +29,8 @@ t=$detectresult{
   error:str
 };
 
-f=handleollamastdout(h:i64):$detectresult{
-  let out=process.stdout(h);
-  mt out {
+f=handleollamastdout(h:$handle):$detectresult{
+  <mt process.stdout(h) {
     $ok:v handleollamafound(v);
     $err:e $detectresult{ok:true;value:"unknown";error:""}
   }
@@ -41,16 +41,15 @@ f=handleollamafound(v:str):$detectresult{
   <$detectresult{ok:true;value:v;error:""}
 };
 
-f=handleollamawait(h:i64):$detectresult{
-  let code=process.wait(h);
-  mt code {
-    $ok:c handleollamaexit(h;c);
-    $err:e $detectresult{ok:false;value:"";error:"process wait failed"}
-  }
+(* F10.39: `mt` on process.wait's plain i32 tested the exit code against 0, so a clean
+   exit took the $err arm and was reported as "process wait failed" (T-50). toke 3.1.0
+   rejects the match (E4031). The code is read as a number, as core.monitoring does. *)
+f=handleollamawait(h:$handle):$detectresult{
+  <handleollamaexit(h;process.wait(h) as i64)
 };
 
-f=handleollamaexit(h:i64;c:i64):$detectresult{
-  if(c = 0){
+f=handleollamaexit(h:$handle;c:i64):$detectresult{
+  if(c == 0){
     <handleollamastdout(h)
   }el{
     <$detectresult{ok:false;value:"";error:"ollama exited with non-zero code"}
@@ -64,65 +63,62 @@ f=handleollamamissing(e:str):$detectresult{
 
 f=detectollamainstalled():$detectresult{
   log.info("probing ollama --version";"installer.detect";"system");
-  let handle=process.spawn("ollama";@("--version"));
-  mt handle {
+  <mt process.spawn(@("ollama";"--version")) {
     $ok:h handleollamawait(h);
     $err:e handleollamamissing(e)
   }
 };
 
-f=handlerunningresponse(r:i64):$detectresult{
-  if(r.status = 200){
-    log.info("ollama server is running";"installer.detect";"system");
-    <$detectresult{ok:true;value:str.frombytes(r.body);error:""}
-  }el{
-    <$detectresult{ok:false;value:"";error:str.concat("unexpected status: ";str.fromint(r.status))}
-  }
+(* VM1.6e. The three HTTP probes in this file were `http.get(http.client(url);path)`, and
+   toke compiles a TWO-argument http.get as server ROUTE REGISTRATION (T-57). None of them
+   sent a request, and each took its error arm: the installer reported Ollama not running,
+   every model not pulled and the machine offline, whatever was true. The two local probes
+   now GET through shared.reachability.localget and take the base URL, so a test can point
+   them at a recorder; the no-argument forms keep Ollama's default. The one-argument form
+   answers the body, not an $httpresp, so no status is read: a body is an answer. *)
+f=ollamadefaulturl():str{
+  <"http://localhost:11434"
 };
 
-f=handlerunningerror(e:i64):$detectresult{
-  log.info("ollama server not reachable";"installer.detect";"system");
-  <$detectresult{ok:false;value:"";error:e.msg}
+f=detectollamarunningat(baseurl:str):$detectresult{
+  log.info("checking if ollama is running";"installer.detect";"system");
+  let body=reach.localget(baseurl;"/api/version");
+  if(str.len(body)==0){
+    log.info("ollama server not reachable";"installer.detect";"system");
+    <$detectresult{ok:false;value:"";error:"ollama not reachable"}
+  }el{};
+  log.info("ollama server is running";"installer.detect";"system");
+  <$detectresult{ok:true;value:body;error:""}
 };
 
 f=detectollamarunning():$detectresult{
-  log.info("checking if ollama is running";"installer.detect";"system");
-  let client=http.client("http://localhost:11434");
-  let resp=http.get(client;"/api/version");
-  mt resp {
-    $ok:r handlerunningresponse(r);
-    $err:e handlerunningerror(e)
-  }
+  <detectollamarunningat(ollamadefaulturl())
 };
 
-f=handlemodeltags(r:i64;modelid:str):$detectresult{
-  if(r.status = 200){
-    let body=str.frombytes(r.body);
-    if(str.contains(body;modelid)){
-      log.info(str.concat("model found: ";modelid);"installer.detect";"system");
-      <$detectresult{ok:true;value:modelid;error:""}
-    }el{
-      log.info(str.concat("model not found: ";modelid);"installer.detect";"system");
-      <$detectresult{ok:false;value:"";error:"model not in tag list"}
-    }
-  }el{
-    <$detectresult{ok:false;value:"";error:str.concat("unexpected status: ";str.fromint(r.status))}
-  }
+(* A substring test over the tag list, as before: "llama3" is found in "llama3:latest". The
+   name is matched quoted, so "llama3" is not found in "llama3.1:8b". *)
+f=detectmodelpulledat(baseurl:str;modelid:str):$detectresult{
+  log.info(str.concat("checking for model: ";modelid);"installer.detect";"system");
+  let body=reach.localget(baseurl;"/api/tags");
+  if(str.len(body)==0){
+    <$detectresult{ok:false;value:"";error:"ollama not reachable"}
+  }el{};
+  let exact=str.contains(body;"\"\(modelid)\"");
+  let tagged=str.contains(body;"\"\(modelid):");
+  if(exact || tagged){
+    log.info(str.concat("model found: ";modelid);"installer.detect";"system");
+    <$detectresult{ok:true;value:modelid;error:""}
+  }el{};
+  log.info(str.concat("model not found: ";modelid);"installer.detect";"system");
+  <$detectresult{ok:false;value:"";error:"model not in tag list"}
 };
 
 f=detectmodelpulled(modelid:str):$detectresult{
-  log.info(str.concat("checking for model: ";modelid);"installer.detect";"system");
-  let client=http.client("http://localhost:11434");
-  let resp=http.get(client;"/api/tags");
-  mt resp {
-    $ok:r handlemodeltags(r;modelid);
-    $err:e $detectresult{ok:false;value:"";error:e.msg}
-  }
+  <detectmodelpulledat(ollamadefaulturl();modelid)
 };
 
-f=handlediskstdout(h:i64):$detectresult{
-  let out=process.stdout(h);
-  mt out {
+f=handlediskstdout(h:$handle):$detectresult{
+  <mt process.stdout(h) {
     $ok:v handlediskinfo(v);
     $err:e $detectresult{ok:false;value:"";error:"could not read df output"}
   }
@@ -133,19 +129,20 @@ f=handlediskinfo(v:str):$detectresult{
   <$detectresult{ok:true;value:v;error:""}
 };
 
-f=handlediskwait(h:i64):$detectresult{
-  let code=process.wait(h);
-  mt code {
-    $ok:c handlediskstdout(h);
-    $err:e $detectresult{ok:false;value:"";error:"df command failed"}
+(* F10.39: the same T-50 match as handleollamawait, with the arms the other way round in
+   effect: a clean df exit took $err ("df command failed") and a failing one read stdout. *)
+f=handlediskwait(h:$handle):$detectresult{
+  if((process.wait(h) as i64)==0){
+    <handlediskstdout(h)
+  }el{
+    <$detectresult{ok:false;value:"";error:"df command failed"}
   }
 };
 
 f=detectdiskspace():$detectresult{
   log.info("checking disk space";"installer.detect";"system");
   let datadir=sys.datadir("loke");
-  let handle=process.spawn("df";@("-g";datadir));
-  mt handle {
+  <mt process.spawn(@("df";"-g";datadir)) {
     $ok:h handlediskwait(h);
     $err:e $detectresult{ok:false;value:"0";error:"could not run df"}
   }
@@ -153,7 +150,7 @@ f=detectdiskspace():$detectresult{
 
 f=detectram():i64{
   let ram=sys.totalramgb();
-  log.info(str.concat("total RAM: ";str.concat(str.fromint(ram);" GB"));"installer.detect";"system");
+  log.info("total RAM: \(str.fromint(ram)) GB";"installer.detect";"system");
   <ram
 };
 
@@ -165,32 +162,23 @@ f=detectarch():bool{
   <arm
 };
 
-f=handleinternetresponse(r:i64):$detectresult{
-  if(!(r.status<200)){
-    if(r.status < 400){
-      log.info("internet connectivity confirmed";"installer.detect";"system");
-      <$detectresult{ok:true;value:"connected";error:""}
-    }el{
-      <$detectresult{ok:false;value:"";error:str.concat("http status: ";str.fromint(r.status))}
-    }
-  }el{
-    <$detectresult{ok:false;value:"";error:"unexpected status"}
-  }
-};
+(* Any body from ollama.com is taken as connectivity.
 
-f=handleinterneterror(e:i64):$detectresult{
-  log.info("no internet connectivity";"installer.detect";"system");
-  <$detectresult{ok:false;value:"";error:e.msg}
-};
-
+   F10.39: toke 3.1.0 retired the one-argument `http.get(url)`. `http.geturl` is its
+   replacement; it verifies the certificate and takes $err on a non-2xx status, so an
+   error page from ollama.com no longer counts as connectivity. *)
 f=detectinternet():$detectresult{
   log.info("checking internet connectivity";"installer.detect";"system");
-  let client=http.client("https://ollama.com");
-  let resp=http.get(client;"/");
-  mt resp {
-    $ok:r handleinternetresponse(r);
-    $err:e handleinterneterror(e)
-  }
+  let body=mt http.geturl("https://ollama.com/") {
+    $ok:b b;
+    $err:e ""
+  };
+  if(str.len(body)==0){
+    log.info("no internet connectivity";"installer.detect";"system");
+    <$detectresult{ok:false;value:"";error:"ollama.com did not answer"}
+  }el{};
+  log.info("internet connectivity confirmed";"installer.detect";"system");
+  <$detectresult{ok:true;value:"connected";error:""}
 };
 
 f=parseplatformstr(v:str):str{
@@ -201,23 +189,21 @@ f=parseplatformstr(v:str):str{
   <"unknown"
 };
 
-f=handleplatstdout(h:i64):str{
-  mt process.stdout(h) {
+f=handleplatstdout(h:$handle):str{
+  <mt process.stdout(h) {
     $ok:v parseplatformstr(v);
     $err:e "unknown"
   }
 };
 
-f=handleplatwait(h:i64):str{
-  mt process.wait(h) {
-    $ok:c handleplatstdout(h);
-    $err:e "unknown"
-  }
+f=handleplatwait(h:$handle):str{
+  let out=handleplatstdout(h);
+  process.wait(h);
+  <out
 };
 
 f=detectplatform():str{
-  let platresult=process.spawn("uname";@("-s"));
-  mt platresult {
+  <mt process.spawn(@("uname";"-s")) {
     $ok:h handleplatwait(h);
     $err:e "unknown"
   }
@@ -231,7 +217,6 @@ f=fulldetect():$installstate{
   let ram=detectram();
   let arm=detectarch();
   let internetcheck=detectinternet();
-  let diskcheck=detectdiskspace();
 
   let defaultmodel=mut."qwen2.5:3b";
   if(ram > 64){ defaultmodel="qwen2.5:32b" }el{};
@@ -245,7 +230,6 @@ f=fulldetect():$installstate{
     modelcheck=detectmodelpulled(defaultmodel)
   }el{};
 
-  let platform=detectplatform();
 
   let state=$installstate{
     ollamainstalled:ollamacheck.ok;
@@ -257,13 +241,13 @@ f=fulldetect():$installstate{
     ramgb:ram;
     isarm64:arm;
     hasinternet:internetcheck.ok;
-    platform:platform
+    platform:detectplatform()
   };
 
   let b1=mut."false"; if(state.ollamainstalled){b1="true"}el{};
   let b2=mut."false"; if(state.ollamarunning){b2="true"}el{};
   let b3=mut."false"; if(state.modelpulled){b3="true"}el{};
   let b4=mut."false"; if(state.hasinternet){b4="true"}el{};
-  log.info(str.concat("detection complete: ollama_installed=";str.concat(b1;str.concat(" running=";str.concat(b2;str.concat(" model=";str.concat(b3;str.concat(" internet=";b4)))))));"installer.detect";"system");
+  log.info("detection complete: ollama_installed=\(b1) running=\(b2) model=\(b3) internet=\(b4)";"installer.detect";"system");
   <state
 };

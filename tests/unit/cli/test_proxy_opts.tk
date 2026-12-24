@@ -1,0 +1,80 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=test.cli.proxyopts;
+
+i=t:std.test;
+i=px:cli.proxy;
+i=str:std.str;
+
+(* F10.57 - `loke proxy --port <n>` through the real cli.proxy.parseopts.
+
+   RED BEFORE THE FIX: a --port that is not a number read as port 0, which the proxy then
+   bound (the OS picks any free port) and announced as "listening on localhost:0". It now
+   keeps the default port. *)
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+
+  let given=px.parseopts(@("claude";"--port";"9000"));
+  if(t.assert((given.port as i64)==9000;"a numeric --port is used")){pass=pass+1}el{fail=fail+1};
+
+  let deflt=px.parseopts(@("claude"));
+  let bad=px.parseopts(@("claude";"--port";"90x0"));
+  if(t.assert((bad.port as i64)!=0;"a --port that is not a number is not port 0")){pass=pass+1}el{fail=fail+1};
+  if(t.assert((bad.port as i64)==(deflt.port as i64);"it keeps the default port")){pass=pass+1}el{fail=fail+1};
+
+  (* F3.9 - the proxy's HTTP framing. `loke proxy` read one read(2) and handed it to json.dec
+     whole, headers included, and answered with no status line. *)
+  let full="POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 13\r\n\r\n{\"prompt\":\"a\"}";
+  if(t.asserteq(px.httpbody(full);"{\"prompt\":\"a\"}";"the body is what follows the blank line")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(px.contentlength("POST / HTTP/1.1\r\nHost: x\r\ncontent-LENGTH: 42\r\nAccept: */*")==42;"Content-Length is read, whatever its case")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(px.contentlength("POST / HTTP/1.1\r\nHost: x")==0;"no Content-Length reads as 0")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!px.wantsmore(full);"a request whose body is all there is complete")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(px.wantsmore("POST /v1/messages HTTP/1.1\r\nContent-Length: 13\r\n\r\n{\"pro");"a body short of its Content-Length wants more")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(px.wantsmore("POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1");"headers with no blank line yet want more")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!px.wantsmore("{\"prompt\":\"a\"}");"a bare JSON body is taken as it came")){pass=pass+1}el{fail=fail+1};
+  let reply=px.httpreply("echo: café");
+  if(t.assert(str.startswith(reply;"HTTP/1.1 200 OK\r\n");"the reply has a status line")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(reply;"\r\nContent-Length: 11\r\n") && str.endswith(reply;"\r\n\r\necho: café");"its Content-Length is the body's octets, and the body follows the blank line")){pass=pass+1}el{fail=fail+1};
+
+  (* F3.9 - the shared.origin checks, over the proxy's raw request (cli.proxy.refusedrequest).
+     RED BEFORE THE FIX: the proxy read no header but Content-Length, so a web page's simple POST
+     (Origin: https://evil.example, text/plain) and a DNS-rebinding page's (Host:
+     attacker.example) were forwarded and answered 200. *)
+  let evilorigin="POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:11431\r\nOrigin: https://evil.example\r\nContent-Type: text/plain\r\nContent-Length: 14\r\n\r\n{\"prompt\":\"a\"}";
+  if(t.assert(px.refusedrequest(evilorigin);"a foreign Origin is refused")){pass=pass+1}el{fail=fail+1};
+  let evilhost="POST /v1/messages HTTP/1.1\r\nHost: attacker.example:11431\r\nContent-Length: 14\r\n\r\n{\"prompt\":\"a\"}";
+  if(t.assert(px.refusedrequest(evilhost);"a foreign Host is refused (DNS rebinding)")){pass=pass+1}el{fail=fail+1};
+  let nullorigin="POST / HTTP/1.1\r\nhost: localhost\r\nORIGIN: null\r\n\r\n";
+  if(t.assert(px.refusedrequest(nullorigin);"Origin null is refused, whatever the header's case")){pass=pass+1}el{fail=fail+1};
+  let loopback="POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:11431\r\nOrigin: http://localhost:11430\r\nContent-Length: 14\r\n\r\n{\"prompt\":\"a\"}";
+  if(t.assert(!px.refusedrequest(loopback);"a loopback Host and a loopback Origin are accepted")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!px.refusedrequest(full);"a loopback Host with no Origin (a coding tool, curl) is accepted")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!px.refusedrequest("POST / HTTP/1.0\r\nContent-Length: 2\r\n\r\n{}");"no Host and no Origin is accepted")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!px.refusedrequest("{\"prompt\":\"a\"}");"a bare JSON body, with no headers, is accepted")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(px.headerof("POST / HTTP/1.1\r\nHost:  127.0.0.1:9 \r\nX: y";"host");"127.0.0.1:9";"a header's value is read and trimmed")){pass=pass+1}el{fail=fail+1};
+  let refused=px.httpanswer($proxyanswer{status:403;body:"no"});
+  if(t.assert(str.startswith(refused;"HTTP/1.1 403 Forbidden\r\n") && str.endswith(refused;"\r\n\r\nno");"a refusal is answered 403")){pass=pass+1}el{fail=fail+1};
+
+  (* F3.9f - the options the listener's handler reads from argv, since it is handed only the
+     request. Stalled, cut and oversized requests are judged over the built binary by
+     scripts/smoke_proxy_framing.sh. *)
+  let opts=px.commandopts(@("loke";"proxy";"codex";"--port";"9100";"--dry-run"));
+  if(t.assert(str.eq(opts.targettool;"codex") && (opts.port as i64)==9100 && opts.dryrun;"the options are what follows the subcommand")){pass=pass+1}el{fail=fail+1};
+
+  (* F3.9g - the banner and the usage text say where a prompt goes.
+     RED BEFORE THE FIX: they named claude-code, codex and gemini-cli as tools whose traffic is
+     intercepted, and told the user to set ANTHROPIC_BASE_URL. *)
+  let banner=px.banner(px.parseopts(@("claude-code")));
+  if(t.assert(str.contains(banner;"sent to the local model (Ollama), asked for by the name claude-code");"the banner says claude-code goes to the local model")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(banner;"http://127.0.0.1:11431") && str.contains(banner;"a coding tool cannot use this proxy yet");"and where it listens, and that a coding tool cannot use it yet")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!str.contains(banner;"intercept") && !str.contains(banner;"ANTHROPIC_BASE_URL");"and does not promise to intercept one")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(px.banner(px.parseopts(@("anthropic")));"sent to anthropic's API");"a provider's name goes to that provider")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(px.banner(px.parseopts(@("google")));"no client for google");"one loke has no client for is said to fail")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(px.banner(opts);"Dry run") && !str.contains(px.banner(opts);"sent to the local");"a dry run is not said to send")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!str.contains(px.usage();"intercept") && !str.contains(px.usage();"ANTHROPIC_BASE_URL") && str.contains(px.usage();"local model (Ollama)");"the usage text says the same")){pass=pass+1}el{fail=fail+1};
+
+  <fail
+};

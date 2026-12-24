@@ -1,0 +1,184 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=test.privacy.nerplacement;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=process:std.process;
+i=ner:core.privacy.ner;
+i=pl:core.privacy.pipeline;
+i=ph:core.privacy.placeholder;
+i=pt:core.providers.types;
+i=oai:core.providers.openai;
+i=reach:shared.reachability;
+i=sh:shared.types;
+
+(* MK6.17 — a value the NER model reports that is not in the text verbatim is searched for
+   again loosely (whitespace, curly quotes, case, accents and Unicode normal form) and the
+   text it matches is masked; a value still not found is UNPLACED and the run is refused, as
+   the Presidio and privacy-filter layers' unplaced spans refuse it (F3b.3, MK6.16).
+
+   The pipeline half is driven against scripts/lib/http_recorder.py in its default mode,
+   whose NER reply is always "Jane Citizen" (the recorder's NER constant). Measured
+   2026-12-22 before the change, with this test: "Jane  Citizen called" (two spaces) was
+   forwarded with the name in the clear, and "Nobody called" was forwarded as if the layer
+   had found nothing.
+
+   F3b.20 — a value that IS in the text verbatim is searched for loosely as well, so a second
+   spelling of it is masked too, each spelling under its own placeholder. The last request
+   below goes on to the recorder as a provider call, and is judged by what arrived. *)
+
+f=readfile(p:str):str{
+  <mt file.read(p) { $ok:v v; $err:e "" }
+};
+
+f=pause():i64{
+  let hd=mt process.spawn(@("sleep";"0.1")) { $ok:h h; $err:e 0 };
+  if(hd==0){}el{ process.wait(hd); };
+  <0
+};
+
+f=waitport(portfile:str):str{
+  let p=mut."";
+  lp(let k=0;k<100 && str.len(p)==0;k=k+1){
+    p=readfile(portfile);
+    if(str.len(p)==0){ pause() }el{}
+  };
+  <p
+};
+
+f=person(value:str):$piientity{
+  <$piientity{entitytype:"PERSON";value:value;start:0;end:0;confidence:0.85;placeholder:""}
+};
+
+f=placed(value:str;text:str):$nerplaced{
+  <ner.place(@(person(value));text)
+};
+
+f=valueof(p:$nerplaced;i:i64):str{
+  if(i<p.hits.len){
+    let e:$piientity=p.hits.get(i);
+    <e.value
+  }el{};
+  <""
+};
+
+f=masked(hits:@$piientity;text:str):@$piientity{
+  <ph.assignplaceholders(ner.place(hits;text).hits;"ab12")
+};
+
+(* No spelling of the name in s, whatever its case. *)
+f=nameless(s:str):bool{
+  let low=str.lower(s);
+  <!str.contains(low;"jane") && !str.contains(low;"citizen")
+};
+
+f=linewith(text:str;prefix:str):str{
+  let lines=str.split(text;"\n");
+  let found=mut."";
+  lp(let i=0;i<lines.len;i=i+1){
+    if(str.startswith(lines.get(i);prefix)){ found=lines.get(i) }el{}
+  };
+  <found
+};
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+
+  (* ── ner.place ──────────────────────────────────────────────────────────── *)
+  let v=placed("Jane Citizen";"Jane Citizen called");
+  if(t.assert(v.hits.len==1 && v.unplaced==0 && str.eq(valueof(v;0);"Jane Citizen");"a verbatim value is kept as it is")){pass=pass+1}el{fail=fail+1};
+
+  let ws=placed("Jane Citizen";"Then Jane  Citizen called");
+  if(t.assert(ws.unplaced==0 && str.eq(valueof(ws;0);"Jane  Citizen");"two spaces where the value has one: the text's span is masked")){pass=pass+1}el{fail=fail+1};
+  let nl=placed("Jane Citizen";"Then Jane\nCitizen called");
+  if(t.assert(nl.unplaced==0 && str.eq(valueof(nl;0);"Jane\nCitizen");"a line break where the value has a space")){pass=pass+1}el{fail=fail+1};
+  let lead=placed(" Jane Citizen ";"Jane Citizen, called");
+  if(t.assert(lead.unplaced==0 && str.eq(valueof(lead;0);"Jane Citizen");"leading and trailing whitespace of the value is dropped")){pass=pass+1}el{fail=fail+1};
+  let q=placed("Siobhan D'Souza";"Ask Siobhan D\xe2\x80\x99Souza today");
+  if(t.assert(q.unplaced==0 && str.eq(valueof(q;0);"Siobhan D\xe2\x80\x99Souza");"a curly apostrophe in the text, a straight one in the value")){pass=pass+1}el{fail=fail+1};
+  let c=placed("Jane Citizen";"then JANE CITIZEN called");
+  if(t.assert(c.unplaced==0 && str.eq(valueof(c;0);"JANE CITIZEN");"another case")){pass=pass+1}el{fail=fail+1};
+  let nfd=placed("Jos\xc3\xa9 Mu\xc3\xb1oz";"Write to Jose\xcc\x81 Mun\xcc\x83oz soon");
+  if(t.assert(nfd.unplaced==0 && str.eq(valueof(nfd;0);"Jose\xcc\x81 Mun\xcc\x83oz");"a precomposed value matches the decomposed text, combining marks included in the span")){pass=pass+1}el{fail=fail+1};
+  let nfc=placed("Jose\xcc\x81";"Write to Jos\xc3\xa9 soon");
+  if(t.assert(nfc.unplaced==0 && str.eq(valueof(nfc;0);"Jos\xc3\xa9");"and a decomposed value the precomposed text")){pass=pass+1}el{fail=fail+1};
+  let two=placed("Jane Citizen";"Jane  Citizen met jane citizen");
+  if(t.assert(two.unplaced==0 && two.hits.len==2;"each distinct span the value matches loosely is masked (got \(two.hits.len))")){pass=pass+1}el{fail=fail+1};
+  let none=placed("Mary Smith";"Jane Citizen called");
+  if(t.assert(none.unplaced==1 && none.hits.len==0;"a value found nowhere is unplaced")){pass=pass+1}el{fail=fail+1};
+  let some=ner.place(@(person("Jane Citizen");person("Mary Smith"));"Jane Citizen called");
+  if(t.assert(some.hits.len==1 && some.unplaced==1;"one placed and one not are counted apart")){pass=pass+1}el{fail=fail+1};
+
+  (* ── F3b.20: every spelling, when one of them is verbatim ───────────────────── *)
+  let mixed="Jane Citizen met Jane  Citizen and JANE CITIZEN";
+  let all=placed("Jane Citizen";mixed);
+  if(t.assert(all.hits.len==3 && all.unplaced==0;"F3b.20: a verbatim spelling does not hide the others (got \(all.hits.len))")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(valueof(all;0);"Jane Citizen") && str.eq(valueof(all;1);"Jane  Citizen") && str.eq(valueof(all;2);"JANE CITIZEN");"F3b.20: each with the text it has there, the verbatim one first")){pass=pass+1}el{fail=fail+1};
+  let ents=masked(@(person("Jane Citizen"));mixed);
+  let out=ph.applytotext(mixed;ents);
+  if(t.assert(nameless(out);"F3b.20: none is left in the text (got: \(out))")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(ph.restore(out;ph.mapfromentities(ents));mixed;"F3b.20: and each placeholder restores its own spelling")){pass=pass+1}el{fail=fail+1};
+  let parts="Jane Citizen, then JANE, then jane  citizen and Jane";
+  let pents=masked(@(person("Jane");person("Jane Citizen"));parts);
+  let pout=ph.applytotext(parts;pents);
+  if(t.assert(nameless(pout);"F3b.20: with an overlapping shorter entity, neither leaves a piece of the other (got: \(pout))")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(ph.restore(pout;ph.mapfromentities(pents));parts;"F3b.20: and that restores exactly")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(ph.applytotext("Citizen, Citizens and the CITIZENS";masked(@(person("Citizen"));"Citizen, Citizens and the CITIZENS"));"[PERSON_ab12_1], [PERSON_ab12_1]s and the CITIZENS";"a second spelling inside a longer word is not masked, a verbatim one is")){pass=pass+1}el{fail=fail+1};
+  let us=placed("US";"The US business must tell us");
+  if(t.assert(us.hits.len==2 && us.unplaced==0 && str.eq(valueof(us;1);"us");"F3b.20: another spelling is masked where it stands alone")){pass=pass+1}el{fail=fail+1};
+  let biz=placed("US";"The US business");
+  if(t.assert(biz.hits.len==1;"F3b.20: a value found verbatim is not looked for in another spelling inside other words (got \(biz.hits.len))")){pass=pass+1}el{fail=fail+1};
+  let onlyin=placed("US";"The business");
+  if(t.assert(onlyin.hits.len==1 && onlyin.unplaced==0;"F3b.20: but one found nowhere else still is, rather than lost")){pass=pass+1}el{fail=fail+1};
+
+  let joined="Applicant Jane Citizen. NAME:JANE CITIZENDOB:1980 and the JANE CITIZENS account, Jane  Citizens";
+  let jents=masked(@(person("Jane Citizen"));joined);
+  let jout=ph.applytotext(joined;jents);
+  if(t.assert(nameless(jout) && !str.contains(jout;"CITIZEN") && str.contains(jout;"DOB:1980");"F3b.20: a full name in another spelling is masked where text runs into it (got: \(jout))")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(ph.restore(jout;ph.mapfromentities(jents));joined;"F3b.20: and that restores exactly")){pass=pass+1}el{fail=fail+1};
+  let phone="Call 0412 345 678, or 0412\xc2\xa0345\xc2\xa06789";
+  if(t.assert(!str.contains(ph.applytotext(phone;masked(@(person("0412 345 678"));phone));"345");"F3b.20: and so is a spaced number that another digit touches")){pass=pass+1}el{fail=fail+1};
+
+  (* ── The pipeline, with the recorder as the NER model ─────────────────────── *)
+  let hex:str=str.randhex(8);
+  let base="/tmp/loke_nerplace_\(hex)";
+  let logp="\(base).log";
+  let rec=mt process.spawn(@("python3";"scripts/lib/http_recorder.py";logp;"\(base).port")) { $ok:h h; $err:e 0 };
+  let port=waitport("\(base).port");
+  if(t.assert(rec!=0 && str.len(port)>0;"the recorder came up")){pass=pass+1}el{fail=fail+1};
+  let url="http://127.0.0.1:\(port)";
+  let cfgner=pl.newconfig(reach.deadurl();url);
+
+  let spaced=pl.runforward("Then Jane  Citizen called back";"";cfgner);
+  if(t.assert(str.contains(readfile(logp);"POST /api/chat");"the NER request arrived")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(pl.issafetoforward(spaced);"a run whose NER value matches loosely is forwarded")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!str.contains(spaced.result.anonymised;"Jane") && !str.contains(spaced.result.anonymised;"Citizen");"with the name masked (got: \(spaced.result.anonymised))")){pass=pass+1}el{fail=fail+1};
+
+  let invented=pl.runforward("Nobody called back";"";cfgner);
+  if(t.assert(invented.unplaced==1 as u32;"a NER value in no form in the text is counted unplaced")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!pl.issafetoforward(invented);"and the run is refused")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(pl.refusalreason(invented);"could not be located");"saying why (got: \(pl.refusalreason(invented)))")){pass=pass+1}el{fail=fail+1};
+
+  let exact=pl.runforward("Jane Citizen called back";"";cfgner);
+  if(t.assert(pl.issafetoforward(exact) && !str.contains(exact.result.anonymised;"Jane Citizen");"control: a verbatim value is masked and forwarded as before")){pass=pass+1}el{fail=fail+1};
+
+  let twotext="Jane Citizen called back, then Jane  Citizen and JANE CITIZEN rang";
+  let twice=pl.runforward(twotext;"";cfgner);
+  if(t.assert(pl.issafetoforward(twice) && nameless(twice.result.anonymised);"F3b.20: a run with three spellings is forwarded with none of them (got: \(twice.result.anonymised))")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(twice.totalentities==3 as u32 && twice.unplaced==0 as u32;"F3b.20: all three counted, none unplaced")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(ph.restore(twice.result.anonymised;ph.mapfromentities(twice.result.entities));twotext;"F3b.20: the run's map restores the text exactly")){pass=pass+1}el{fail=fail+1};
+  let req=$completionrequest{modelid:"model-under-test";messages:@(pt.usermsg(twice.result.anonymised));systemprompt:twice.finalsystemprompt;maxtokens:64 as u32;temperature:0.0;stream:false};
+  let answer:$completionresponse=oai.completeplainat(oai.new("sk-oai-test-key");req;"\(url)/v1/chat/completions");
+  let sent=linewith(readfile(logp);"POST /v1/chat/completions");
+  if(t.assert(pt.iscompletion(answer) && str.contains(sent;"rang");"F3b.20: the provider request arrived")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(nameless(sent);"F3b.20: AND NO SPELLING OF THE NAME LEFT IN IT (got: \(sent))")){pass=pass+1}el{fail=fail+1};
+
+  if(rec!=0){ process.kill(rec); process.wait(rec); }el{};
+  file.delete(logp);
+  file.delete("\(base).port");
+  <fail
+};

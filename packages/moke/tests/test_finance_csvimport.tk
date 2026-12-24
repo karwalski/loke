@@ -1,0 +1,198 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=packages.moke.tests.testfinancecsvimport;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=ft:moke.finance.types;
+i=mp:moke.finance.mapping;
+i=ci:moke.finance.csvimport;
+i=fs:moke.finance.structure;
+
+(* MK21.3 - CSV import with column mapping, against the production modules
+   moke.finance.csvimport and moke.finance.mapping, on the synthetic MK21.12 statements in
+   tests/fixtures/bank-statements/ (run from the repository root, as run_tests.sh does).
+
+   The two institution shapes differ in every way the story names: westpac-shaped.csv has
+   DD/MM/YYYY dates, separate debit and credit columns, a balance, a quoted comma and CRLF;
+   anz-shaped.csv has D/M/YY dates, one signed amount, no balance and CP1252 text. Each is read,
+   its proposed mapping checked, confirmed, applied, and the result reconciled to the opening
+   and closing balances in ground-truth.json, so a wrong sign, a wrong column or a dropped row
+   fails a sum rather than passing an "it parsed". ragged.csv's two bad rows must be reported
+   with their own lines. Every value here is synthetic; nothing is printed. *)
+
+f=bytesof(name:str):@(byte){
+  <mt file.readbytes("tests/fixtures/bank-statements/\(name)") {
+    $ok:b b;
+    $fileerr:e @()
+  }
+};
+
+f=total(res:$importresult):i64{
+  let sum=mut.0;
+  lp(let i=0;i<res.rows.len;i=i+1){
+    sum=sum+mp.signedcents(res.rows.get(i);res.mapping.amountstyle).cents
+  };
+  <sum
+};
+
+f=allread(res:$importresult):bool{
+  let ok=mut.true;
+  lp(let i=0;i<res.rows.len;i=i+1){
+    if(!mp.signedcents(res.rows.get(i);res.mapping.amountstyle).ok){
+      ok=false
+    }el{}
+  };
+  <ok
+};
+
+f=lineat(res:$importresult;k:i64):i64{
+  if(k<0 || k>=res.rejected.len){
+    <0-1
+  }el{};
+  <res.rejected.get(k).loc.line
+};
+
+(* Four lines with no delimiter, one holding the CP1252 en dash (0x96), then a header and a row. *)
+f=legacybytes():@(byte){
+  let src=str.bytes("Sample Mutual\nEveryday ~ 000\nJune\nAUD\nDate,Description,Amount\n13/06/2026,COFFEE,-4.50\n");
+  let out=mut.@();
+  lp(let i=0;i<src.len;i=i+1){
+    let c=src.get(i) as i64;
+    let b=if(c==126){150}el{c};
+    out=out.push(b as byte)
+  };
+  <out
+};
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+
+  (* ── westpac-shaped.csv: split debit/credit, DD/MM/YYYY, balance column *)
+  let wp=ci.readcsv("westpac-shaped.csv";bytesof("westpac-shaped.csv"));
+  if(t.assert(wp.ok && str.eq(wp.filekind;"csv") && wp.rows.len==130 && wp.rejected.len==0;"westpac: 130 rows read, none rejected")){pass=pass+1}el{fail=fail+1};
+  let wm=wp.mapping;
+  if(t.assert(wm.date==0 && wm.description==1 && wm.debit==2 && wm.credit==3 && wm.balance==4 && wm.amount==(0-1);"westpac: the proposal maps date, narrative, debit, credit and balance")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(wm.amountstyle;"split") && str.eq(wm.dateformat;"DD/MM/YYYY") && wm.headerline==1;"westpac: split amounts, DD/MM/YYYY, header on line 1")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!wm.confirmed;"westpac: the proposal is not confirmed")){pass=pass+1}el{fail=fail+1};
+  let w0=wp.rows.get(0);
+  if(t.assert(w0.date.text.len==0 && w0.cells.len==5;"westpac: before a mapping is applied a row has cells and no named fields")){pass=pass+1}el{fail=fail+1};
+
+  let wun=mp.applymapping(wp;wm);
+  if(t.assert(!wun.ok && wun.rows.len==0;"an unconfirmed mapping is refused and accepts nothing")){pass=pass+1}el{fail=fail+1};
+
+  let wc=mp.confirm(wm;5);
+  if(t.assert(wc.confirmed;"westpac: the proposal confirms")){pass=pass+1}el{fail=fail+1};
+  let wa=mp.applymapping(wp;wc);
+  if(t.assert(wa.ok && wa.rows.len==130 && wa.rejected.len==0 && wa.mapping.confirmed;"westpac: the confirmed mapping takes all 130 rows")){pass=pass+1}el{fail=fail+1};
+  let w3=wa.rows.get(3);
+  if(t.assert(str.eq(w3.description.text;"SALARY EXAMPLE PTY LTD, REF 8891") && str.eq(w3.credit.text;"3024.16") && w3.debit.text.len==0;"westpac: the quoted comma stays in the narrative and the credit is in its column")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(w3.loc.line==5 && w3.description.loc.line==5 && w3.description.loc.column==2 && str.eq(w3.description.path;"csv") && w3.description.confidence==1.0;"westpac: a field carries its line, column, the csv path and confidence 1.0")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(wa.rows.get(129).loc.line==131;"westpac: the last row is on line 131 (CRLF counted once)")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(mp.fielddate(wa.rows.get(0).date;wc.dateformat);"2026-04-01");"westpac: 01/04/2026 reads as 1 April")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(allread(wa) && 421055+total(wa)==465106;"westpac: opening 4210.55 plus every row's signed amount is the closing 4651.06")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(wa.rows.get(129).balance.text;"4651.06");"westpac: the balance column is mapped")){pass=pass+1}el{fail=fail+1};
+
+  (* ── anz-shaped.csv: one signed amount, D/M/YY, CP1252 *)
+  let az=ci.readcsv("anz-shaped.csv";bytesof("anz-shaped.csv"));
+  if(t.assert(az.ok && az.rows.len==134 && az.rejected.len==0;"anz: 134 rows read")){pass=pass+1}el{fail=fail+1};
+  let am=az.mapping;
+  if(t.assert(am.date==0 && am.description==1 && am.amount==2 && am.balance==(0-1) && am.debit==(0-1);"anz: the proposal maps date, description and amount, and no balance")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(am.amountstyle;"signed") && str.eq(am.dateformat;"D/M/YY");"anz: signed amounts, D/M/YY")){pass=pass+1}el{fail=fail+1};
+  let aa=mp.applymapping(az;mp.confirm(am;3));
+  if(t.assert(aa.ok && aa.rows.len==134 && aa.rejected.len==0;"anz: the confirmed mapping takes all 134 rows")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(mp.fielddate(aa.rows.get(0).date;"D/M/YY");"2026-06-01");"anz: 1/6/26 reads as 1 June 2026")){pass=pass+1}el{fail=fail+1};
+  let dash="–";
+  if(t.assert(str.contains(aa.rows.get(0).description.text;dash);"anz: the CP1252 en dash arrives as UTF-8, not mojibake")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(allread(aa) && 620014+total(aa)==640080;"anz: opening 6200.14 plus every signed amount is the closing 6400.80")){pass=pass+1}el{fail=fail+1};
+
+  (* ── correction before acceptance *)
+  let wrong=mp.setdateformat(mp.confirm(am;3);"M/D/YY");
+  if(t.assert(!wrong.confirmed;"a correction withdraws the confirmation")){pass=pass+1}el{fail=fail+1};
+  let wr=mp.applymapping(az;mp.confirm(wrong;3));
+  let r0=wr.rejected.get(0);
+  if(t.assert(wr.ok && wr.rejected.len>0 && wr.rows.len+wr.rejected.len==134 && str.eq(r0.reason;"date does not read as M/D/YY") && r0.loc.line>1;"a month-first correction rejects the rows that cannot be month-first, each with its line")){pass=pass+1}el{fail=fail+1};
+  let swapped=mp.confirm(mp.setcolumn(mp.setcolumn(am;"amount";1);"description";2);3);
+  let sw=mp.applymapping(az;swapped);
+  if(t.assert(sw.ok && sw.rows.len==0 && sw.rejected.len==134 && str.eq(sw.rejected.get(0).reason;"amount is not a number");"a wrong amount column rejects every row and says which field")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!mp.confirm(mp.setamountstyle(am;"split");3).confirmed && !mp.confirm(mp.setcolumn(am;"description";2);3).confirmed;"a mapping with no debit/credit for split, or two fields on one column, does not confirm")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!mp.confirm(mp.setcolumn(am;"amount";7);3).confirmed && !mp.confirm(mp.setdateformat(am;"DD/DD/YY");3).confirmed;"a column outside the file or a malformed date pattern does not confirm")){pass=pass+1}el{fail=fail+1};
+
+  (* ── ragged.csv: both bad rows reported, with their own lines *)
+  let rg=ci.readcsv("ragged.csv";bytesof("ragged.csv"));
+  if(t.assert(rg.ok && rg.rows.len==38 && rg.rejected.len==2;"ragged: 38 rows read and 2 rejected")){pass=pass+1}el{fail=fail+1};
+  let j0=rg.rejected.get(0);
+  let j1=rg.rejected.get(1);
+  if(t.assert(j0.loc.line==12 && j0.fieldcount==5 && j0.expected==4 && str.eq(j0.reason;"5 fields, header has 4");"ragged: the trailing comma on line 12 is reported")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(j1.loc.line==22 && j1.fieldcount==2 && j1.expected==4 && str.eq(j1.reason;"2 fields, header has 4");"ragged: the short row on line 22 is reported")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(rg.rows.get(10).loc.line==13;"ragged: the row after a rejected one keeps its true line")){pass=pass+1}el{fail=fail+1};
+
+  let nr=ci.readcsv("non-reconciling.csv";bytesof("non-reconciling.csv"));
+  if(t.assert(nr.ok && nr.rows.len==30 && str.eq(nr.mapping.dateformat;"YYYY-MM-DD");"non-reconciling: 30 rows, ISO dates")){pass=pass+1}el{fail=fail+1};
+
+  (* ── a headerless file, a broken file, and the parsers *)
+  let hl=ci.readcsv("inline.csv";str.bytes("01/04/2026,COFFEE,-4.50\n02/04/2026,SALARY,100.00\n"));
+  let hm=hl.mapping;
+  if(t.assert(hl.ok && hl.rows.len==2 && hm.headerline==0 && hm.date==0 && hm.description==1 && hm.amount==2 && str.eq(hm.amountstyle;"signed");"a headerless file is mapped from its rows")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(hm.dateformat;"DD/MM/YYYY") && mp.dateorderambiguous(@("01/04/2026";"02/04/2026")) && !mp.dateorderambiguous(@("13/04/2026"));"day-first is proposed and flagged ambiguous when no day exceeds 12")){pass=pass+1}el{fail=fail+1};
+  let bad=ci.readcsv("broken.csv";str.bytes("Date,Description,Amount\n1/6/26,\"OPEN SECRET,-1.00\n"));
+  if(t.assert(!bad.ok && bad.rows.len==0 && str.contains(bad.error;"quote") && !str.contains(bad.error;"SECRET");"an unterminated quote fails the file, naming the kind, not the value")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!ci.readcsv("empty.csv";@()).ok;"an empty file fails")){pass=pass+1}el{fail=fail+1};
+
+  if(t.assert(mp.parsecents("(12.00)").cents==(0-1200) && mp.parsecents("1,234.5").cents==123450 && mp.parsecents("-$3").cents==(0-300) && mp.parsecents("2383.9800000000005").cents==238398;"amounts read as cents")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!mp.isamount("abc") && !mp.isamount("1.2.3") && !mp.isamount("") && !mp.isamount("12.");"non-amounts are refused")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(mp.parsedate("29/2/24";"D/M/YY");"2024-02-29") && mp.parsedate("29/02/2026";"DD/MM/YYYY").len==0 && mp.parsedate("2026-04-01";"DD/MM/YYYY").len==0;"dates read under the pattern and must be real")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(mp.guessdateformat(@("3/4/26";"13/4/26"));"D/M/YY") && str.eq(mp.guessdateformat(@("04/13/2026"));"MM/DD/YYYY") && mp.guessdateformat(@("13/04/2026";"04/13/2026")).len==0;"the date pattern follows the samples, and contradictory samples give none")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(mp.namemapping(@("Value Date";"Transaction Date";"Details";"Amount")).date==1;"a value date loses to the transaction date")){pass=pass+1}el{fail=fail+1};
+
+  (* ── MK21.28: lines above the header, reported and never taken for data *)
+  let tl=ci.readcsv("t.csv";str.bytes("Everyday Account 000\nDate,Description,Amount\n13/06/2026,COFFEE,-4.50\n14/06/2026,PAY,100.00\n"));
+  if(t.assert(tl.ok && tl.rows.len==2 && tl.mapping.headerline==2 && tl.mapping.date==0 && tl.mapping.amount==2 && tl.rows.get(0).loc.line==3;"a title line above the header does not stop the import")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(tl.rejected.len==1 && lineat(tl;0)==1 && str.contains(tl.rejected.get(0).reason;"above") && !str.contains(tl.rejected.get(0).reason;"Everyday");"the title line is reported by line, without its text")){pass=pass+1}el{fail=fail+1};
+  let many=ci.readcsv("m.csv";str.bytes("Sample Mutual\n\nAccount,000\nOpening balance,10.00,AUD,x\n\nDate,Description,Amount\n13/06/2026,COFFEE,-4.50\n14/06/2026,PAY\n15/06/2026,PAY,100.00\n"));
+  if(t.assert(many.ok && many.rows.len==2 && many.mapping.headerline==6 && many.rejected.len==6 && lineat(many;0)==1 && lineat(many;4)==5 && lineat(many;5)==8 && str.eq(many.rejected.get(5).reason;"2 fields, header has 3");"several title, account and blank lines are each reported, and a ragged row below keeps its own reason")){pass=pass+1}el{fail=fail+1};
+  let padded=ci.readcsv("p.csv";str.bytes("Sample Mutual,,\nStatement date,Closing amount,\n30/06/2026,95.50,\nDate,Description,Amount\n13/06/2026,COFFEE,-4.50\n14/06/2026,PAY,100.00\n"));
+  if(t.assert(padded.ok && padded.rows.len==2 && padded.mapping.headerline==4 && padded.mapping.description==1 && padded.rejected.len==3 && str.contains(padded.rejected.get(2).reason;"date and an amount");"a preamble padded to the table's width is not the header, and a skipped line that looks like a transaction says so")){pass=pass+1}el{fail=fail+1};
+  let short=ci.readcsv("s.csv";str.bytes("Sample Mutual\nEveryday Account\nAccount 000\nJune\n\nDate;Description;Amount\n13/06/2026;COFFEE;-4.50\n"));
+  if(t.assert(short.ok && short.rows.len==1 && short.mapping.headerline==6 && short.rejected.len==5;"one transaction under five title lines is read, whatever the delimiter")){pass=pass+1}el{fail=fail+1};
+  let notitle=ci.readcsv("h.csv";str.bytes("Sample Mutual\n13/06/2026,COFFEE,-4.50\n14/06/2026,PAY,100.00\n"));
+  if(t.assert(notitle.ok && notitle.rows.len==2 && notitle.mapping.headerline==0 && notitle.mapping.amount==2 && notitle.rejected.len==1 && lineat(notitle;0)==1;"a title above a file with no header is reported and both transactions kept")){pass=pass+1}el{fail=fail+1};
+  let blankamt=ci.readcsv("b.csv";str.bytes("13/06/2026,PENDING,\n14/06/2026,PAY,100.00\n"));
+  if(t.assert(blankamt.ok && blankamt.rows.len==2 && blankamt.rejected.len==0;"a first row with no amount in a headerless file is kept")){pass=pass+1}el{fail=fail+1};
+  let foreign=ci.readcsv("f.csv";str.bytes("Konto 000\nDatum,Text,Betrag\n13/06/2026,PENDING,\n14/06/2026,PAY,100.00\n"));
+  if(t.assert(foreign.ok && foreign.rows.len==2 && foreign.mapping.headerline==2 && foreign.mapping.amount==2 && foreign.rejected.len==1;"a header in words the mapping does not know is found from the rows below it")){pass=pass+1}el{fail=fail+1};
+  let again=ci.readcsv("r.csv";str.bytes("Date,Description,Amount\n13/06/2026,A,-1.00\nDate,Description,Amount\n14/06/2026,B,-2.00\n15/06/2026,C,-3.00\n"));
+  if(t.assert(again.ok && again.mapping.headerline==1 && again.rows.len==3 && again.rejected.len==1 && lineat(again;0)==3 && mp.applymapping(again;mp.confirm(again.mapping;3)).rows.len==3;"a header repeated part-way down is reported and does not drop the rows above it")){pass=pass+1}el{fail=fail+1};
+  let words=ci.readcsv("w.csv";str.bytes("Everyday Account\nDate,Description,Amount\n13 Jun 2026,COFFEE,-4.50\n"));
+  if(t.assert(words.ok && words.rows.len==1 && words.mapping.headerline==2;"a named header is found even when its dates cannot be read")){pass=pass+1}el{fail=fail+1};
+  let legacy=ci.readcsv("l.csv";legacybytes());
+  if(t.assert(legacy.ok && legacy.rows.len==1 && legacy.rejected.len==4;"a CP1252 file whose title lines hide its delimiter is read")){pass=pass+1}el{fail=fail+1};
+  let only=ci.readcsv("o.csv";str.bytes("Sample Mutual\nDate,Description,Amount\n"));
+  if(t.assert(!only.ok && only.rows.len==0 && only.error.len>0;"a header with no rows is refused with a reason")){pass=pass+1}el{fail=fail+1};
+
+  (* ── MK21.30: a few values that are not dates *)
+  let tot=ci.readcsv("tot.csv";str.bytes("Date,Description,Amount\n13/06/2026,A,-1.00\n14/06/2026,B,-2.00\nTotal,,-3.00\n"));
+  let ta=mp.applymapping(tot;mp.confirm(tot.mapping;3));
+  if(t.assert(str.eq(tot.mapping.dateformat;"DD/MM/YYYY") && ta.ok && ta.rows.len==2 && ta.rejected.len==1 && lineat(ta;0)==4 && str.contains(ta.rejected.get(0).reason;"date");"a Total row does not stop the date format being proposed, and is reported")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(mp.guessdateformat(@("2026-06-13";"2026-06-14";"Total"));"YYYY-MM-DD") && str.eq(mp.guessdateformat(@("06/13/2026";"06/01/2026";"Total";""));"MM/DD/YYYY");"nor for ISO or month-first dates")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(mp.guessdateformat(@("01/06/2026";"02/06/2026";"Total")).len==0 && mp.dateorderambiguous(@("01/06/2026";"02/06/2026";"Total"));"with a stray value and no date that proves the order, none is proposed and the order is reported ambiguous")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(mp.guessdateformat(@("13/06/2026";"14/06/2026";"15/06/2026";"06/16/2026";"Total")).len==0 && mp.guessdateformat(@("13/06/2026";"14/06/2026";"15-06-2026")).len==0 && mp.guessdateformat(@("13/06/2026";"14/06/2026";"15/06/26")).len==0;"a date in another order or shape is a contradiction, never a stray value")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(mp.guessdateformat(@("13/06/2026";"14/06/2026";"15 Jun 2026")).len==0 && mp.guessdateformat(@("13/06/2026";"14/06/2026";"06/15/2026 10:30")).len==0;"nor is a date with a month name or a time")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(mp.guessdateformat(@("13/06/2026";"Total")).len==0 && mp.guessdateformat(@("13/06/2026";"A";"14/06/2026";"B";"C")).len==0 && mp.guessdateformat(@("Total")).len==0 && !mp.dateorderambiguous(@("Total"));"values that are mostly not dates give no format")){pass=pass+1}el{fail=fail+1};
+
+  (* ── MK21.30: the column says which way money went, whatever sign the bank printed *)
+  let sg=ci.readcsv("sg.csv";str.bytes("Date,Description,Debit,Credit\n13/06/2026,A,5.00,\n14/06/2026,B,-5.00,\n15/06/2026,C,,7.00\n16/06/2026,D,,-7.00\n"));
+  let sa=mp.applymapping(sg;mp.confirm(sg.mapping;4));
+  let stx=fs.structure(sa).transactions;
+  let agree=mut.sa.rows.len==4 && stx.len==4;
+  lp(let i=0;i<stx.len && i<sa.rows.len;i=i+1){
+    let want=if(i<2){0-500}el{700};
+    if(stx.get(i).amountcents!=want || mp.signedcents(sa.rows.get(i);"split").cents!=want){agree=false}el{}
+  };
+  if(t.assert(agree;"a negative debit is money out and a negative credit money in, in mapping and structure alike")){pass=pass+1}el{fail=fail+1};
+
+  <fail
+}

@@ -1,35 +1,51 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 
 m=core.governance.responsescanner;
-i=vt:core.governance.violationtypes;
-i=privacy:core.privacy.pipeline;
 i=str:std.str;
 i=log:shared.log;
+i=vt:core.governance.violationtypes;
+i=rx:core.privacy.regex;
+i=gt:shared.types;
+
+(* F10.46. One response scanner, on the detectors the prompt is scanned with. This module
+   used an email-only heuristic (an `@` and a `.com` anywhere in the reply) while
+   core.governance.aigov.assessoutput had moved to core.privacy.regex in F10.45, so the two
+   output checks disagreed: a card number, a phone or an SSN in a reply was no violation
+   here. Both now run core.privacy.regex.detect with the same threshold: an entity of a
+   pattern rated confidential or restricted is PII; url and ip_v4, rated internal, are not.
+
+   rawresponse is the reply as the model sent it, before placeholders are restored, so the
+   user's own data that restoration puts back is never counted as a leak; a placeholder such
+   as [EMAIL_1] is not itself matched by any detector. A violation names the entity TYPE and
+   never its value (no PII in a violation, a log line or an audit row).
+
+   Nothing calls scanresponse yet. Which live path runs it, what a hit does and where it is
+   recorded are F10.46's open decisions; this module only answers what the reply contains. *)
 
 f=scanresponse(rawresponse:str;restoredresponse:str;requestid:str;blockedentities:@str):$scanresult{
   let violations=mut.@($violation);
 
   let previolations=scanforpiileakage(rawresponse;requestid);
-  lp(let i=0;i<str.arraylen(previolations);i=i+1){ let v=str.arrayget(previolations;i);
+  lp(let i=0;i<str.arraylen(previolations);i=i+1){ let v=previolations.get(i);
     violations=violations.push(v)
   };
 
   let postviolations=scanagainstpolicy(restoredresponse;requestid;blockedentities);
-  lp(let i=0;i<str.arraylen(postviolations);i=i+1){ let v=str.arrayget(postviolations;i);
+  lp(let i=0;i<str.arraylen(postviolations);i=i+1){ let v=postviolations.get(i);
     violations=violations.push(v)
   };
 
   let requiresconf=mut.false;
-  lp(let i=0;i<str.arraylen(violations);i=i+1){ let v=str.arrayget(violations;i);
+  lp(let i=0;i<str.arraylen(violations);i=i+1){ let v=violations.get(i);
     if(str.eq(v.severity;"WARNING")){requiresconf=true}el{};
     if(str.eq(v.severity;"BLOCK")){requiresconf=true}el{}
   };
 
   let count=violations.len;
   if(count>0){
-    log.warn(str.concat("response scan found ";str.concat(str.fromint(count);" violations"));"response_scanner";"compliance")
+    log.warn("response scan found \(str.fromint(count)) violations";"response_scanner";"compliance")
   }el{
     log.info("response scan clean";"response_scanner";"compliance")
   };
@@ -42,34 +58,82 @@ f=scanresponse(rawresponse:str;restoredresponse:str;requestid:str;blockedentitie
   }
 };
 
+(* The sensitivity of the pattern that produced an entity type. A type no pattern names
+   reads restricted, so an unknown type is counted rather than dropped (never fail open). *)
+f=typesensitivity(entitytype:str):$sensitivitylevel{
+  let patterns=rx.getpatterns();
+  lp(let i=0;i<patterns.len;i=i+1){
+    let p=patterns.get(i);
+    if(str.eq(p.name;entitytype)){ <p.sensitivity }el{}
+  };
+  <gt.restricted()
+};
+
+f=ispii(entitytype:str):bool{
+  <gt.sensrank(typesensitivity(entitytype))>=gt.sensrank(gt.confidential())
+};
+
+(* The entity types the detectors find in text, rated confidential or above, each once. *)
+f=piitypes(text:str):@str{
+  let found=rx.detect(text).entities;
+  let types=mut.@();
+  lp(let i=0;i<found.len;i=i+1){
+    let e=found.get(i);
+    if(ispii(e.entitytype) && !contains(types;e.entitytype)){
+      types=types.push(e.entitytype)
+    }el{}
+  };
+  <types
+};
+
+f=contains(items:@str;item:str):bool{
+  lp(let i=0;i<items.len;i=i+1){
+    if(str.eq(items.get(i);item)){ <true }el{}
+  };
+  <false
+};
+
+f=hastype(found:@$piientity;kind:str):bool{
+  lp(let i=0;i<found.len;i=i+1){
+    if(str.eq(found.get(i).entitytype;kind)){ <true }el{}
+  };
+  <false
+};
+
 f=scanforpiileakage(text:str;requestid:str):@$violation{
   let violations=mut.@($violation);
-  if(str.contains(text;"@")){
-    if(str.contains(text;".com")){
-      violations=violations.push($violation{
-        id:str.concat("pii-leak-email-";requestid);
-        violationtype:"pii_in_response";
-        severity:"WARNING";
-        description:"Possible email address detected in LLM response";
-        entitytype:"email";
-        sourcestage:"response_scan";
-        requestid:requestid;
-        suppressed:false
-      })
-    }el{};
-  }el{};
+  let types=piitypes(text);
+  lp(let i=0;i<types.len;i=i+1){
+    let kind=types.get(i);
+    violations=violations.push($violation{
+      id:"pii-leak-\(kind)-\(requestid)";
+      violationtype:"pii_in_response";
+      severity:"WARNING";
+      description:"Possible \(kind) detected in LLM response";
+      entitytype:kind;
+      sourcestage:"response_scan";
+      requestid:requestid;
+      suppressed:false
+    })
+  };
   <violations
 };
 
+(* A blocked entity type is reported when the detectors find an entity of that type in the
+   restored reply. It was `str.contains(text;entity)`, which looked for the type's NAME
+   ("credit_card") in the text and so never saw a card number. Any type the detectors find
+   counts here, whatever its rating: the policy named it. *)
 f=scanagainstpolicy(text:str;requestid:str;blockedentities:@str):@$violation{
   let violations=mut.@($violation);
-  lp(let i=0;i<str.arraylen(blockedentities);i=i+1){ let entity=str.arrayget(blockedentities;i);
-    if(str.contains(text;entity)){
+  let found=rx.detect(text).entities;
+  lp(let i=0;i<blockedentities.len;i=i+1){
+    let entity=blockedentities.get(i);
+    if(hastype(found;entity)){
       violations=violations.push($violation{
-        id:str.concat("policy-";str.concat(entity;str.concat("-";requestid)));
+        id:"policy-\(entity)-\(requestid)";
         violationtype:"blocked_entity_detected";
         severity:"BLOCK";
-        description:str.concat("Blocked entity type detected in response: ";entity);
+        description:"Blocked entity type detected in response: \(entity)";
         entitytype:entity;
         sourcestage:"response_scan";
         requestid:requestid;

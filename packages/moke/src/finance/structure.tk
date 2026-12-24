@@ -1,0 +1,493 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=moke.finance.structure;
+i=str:std.str;
+i=ft:moke.finance.types;
+i=mn:moke.finance.money;
+
+(* MK21.6 - local transaction structuring: one statement's raw rows (moke.finance.types) become
+   $transaction records with an ISO date, signed integer cents and a cleaned merchant name.
+   Deduplication across statements is moke.finance.dedup.
+
+   Session-only, like everything in MK21 while MK21.2 is undecided: nothing here writes to disk,
+   the database or a log, and nothing leaves the machine. A row that cannot be structured is
+   reported as a $rejectedrow whose reason names the field and the rule, never the value. *)
+
+(* A parsed amount. ok is false when the text is not money (moke.finance.money). *)
+t=$cents{ok:bool;cents:i64};
+
+(* One statement structured: the transactions in row order, and a problem for each row that could
+   not be one and for each balance that could not be read. *)
+t=$structured{transactions:@$transaction;problems:@$rejectedrow};
+
+(* A row's signed amount, or why it has none (no value in why). usedamount says whether it came
+   from the amount field rather than debit and credit. *)
+t=$amountpick{ok:bool;cents:i64;why:str;usedamount:bool};
+
+(* The weakest of the fields that produced a transaction: lowest confidence wins, and a field
+   with no path (absent) is not counted. *)
+t=$weakest{path:str;confidence:f64;any:bool};
+
+f=sub(s:str;a:i64;b:i64):str{
+  <mt str.slice(s;a;b){$ok:v v;$err:e ""}
+};
+
+f=isdigitbyte(c:i64):bool{
+  <c>47 && c<58
+};
+
+f=pad2(n:i64):str{
+  if(n<10){<"0\(n)"}el{};
+  <"\(n)"
+};
+
+(* The value of a run of ASCII digits, -1 when s is empty, longer than 15 digits or holds
+   anything but digits. *)
+f=digitsvalue(s:str):i64{
+  let n=str.len(s) as i64;
+  if(n==0 || n>15){<0-1}el{};
+  let v=mut.0;
+  let ok=mut.true;
+  lp(let i=0;i<n;i=i+1){
+    let c=str.charat(s;i);
+    if(isdigitbyte(c)){v=v*10+(c-48)}el{ok=false}
+  };
+  if(ok){<v}el{<0-1}
+};
+
+(* ── Dates ─────────────────────────────────────────────────────────────────────────── *)
+
+f=isleap(y:i64):bool{
+  <(y%4==0 && y%100!=0) || y%400==0
+};
+
+f=daysinmonth(y:i64;mo:i64):i64{
+  if(mo==2){
+    if(isleap(y)){<29}el{<28}
+  }el{};
+  if(mo==4 || mo==6 || mo==9 || mo==11){<30}el{};
+  <31
+};
+
+(* The digit groups of a date's text, split on its separators. Empty when the text holds
+   anything but digits and the separators "/", "-", "." and space, so a month NAME is refused
+   rather than guessed at. *)
+f=dategroups(text:str):@str{
+  let s=str.trim(text);
+  let n=str.len(s) as i64;
+  let out=mut.@();
+  let cur=mut.str.buf();
+  let curlen=mut.0;
+  let ok=mut.true;
+  lp(let i=0;i<n;i=i+1){
+    let c=str.charat(s;i);
+    if(isdigitbyte(c)){
+      str.addbyte(cur;c as u8);
+      curlen=curlen+1
+    }el{
+      if(c==47 || c==45 || c==46 || c==32){
+        if(curlen>0){
+          out=out.push(str.done(cur));
+          cur=str.buf();
+          curlen=0
+        }el{}
+      }el{ok=false}
+    }
+  };
+  if(curlen>0){out=out.push(str.done(cur))}el{};
+  if(ok){<out}el{
+    let none:@str=@();
+    <none
+  }
+};
+
+(* The letter groups of a pattern such as "DD/MM/YYYY", "D/M/YY" or "YYYY-MM-DD". *)
+f=patterngroups(format:str):@str{
+  let n=str.len(format) as i64;
+  let out=mut.@();
+  let cur=mut.str.buf();
+  let curlen=mut.0;
+  lp(let i=0;i<n;i=i+1){
+    let c=str.charat(format;i);
+    if(c==68 || c==77 || c==89){
+      str.addbyte(cur;c as u8);
+      curlen=curlen+1
+    }el{
+      if(curlen>0){
+        out=out.push(str.done(cur));
+        cur=str.buf();
+        curlen=0
+      }el{}
+    }
+  };
+  if(curlen>0){out=out.push(str.done(cur))}el{};
+  <out
+};
+
+(* A date's text in the given pattern as ISO YYYY-MM-DD, or "" when it does not match the
+   pattern or is not a real date (31/02, 29/02 outside a leap year, month 13).
+   D and DD each take one or two digits, as do M and MM, because exports drop zero padding
+   inconsistently; YYYY takes exactly four and YY exactly two. A two-digit year is read as
+   20YY: every fixture and the period this workspace targets fall in 2000-2099, and MK21.3
+   shows the user the dates it read before the mapping is confirmed. *)
+f=normdate(text:str;format:str):str{
+  let gs=dategroups(text);
+  let ps=patterngroups(format);
+  if(gs.len!=3 || ps.len!=3){<""}el{};
+  let day=mut.0-1;
+  let mon=mut.0-1;
+  let yr=mut.0-1;
+  let ok=mut.true;
+  lp(let k=0;k<3;k=k+1){
+    let p:str=ps.get(k);
+    let g:str=gs.get(k);
+    let glen=str.len(g) as i64;
+    let v=digitsvalue(g);
+    let kind=str.charat(p;0);
+    if(kind==68){
+      if(glen<1 || glen>2){ok=false}el{day=v}
+    }el{
+      if(kind==77){
+        if(glen<1 || glen>2){ok=false}el{mon=v}
+      }el{
+        let plen=str.len(p) as i64;
+        if(plen==4 && glen==4){yr=v}el{
+          if(plen==2 && glen==2){yr=2000+v}el{ok=false}
+        }
+      }
+    }
+  };
+  if(!ok || day<1 || mon<1 || mon>12 || yr<1){<""}el{};
+  if(day>daysinmonth(yr;mon)){<""}el{};
+  let ys:str=str.padleft("\(yr)";4;48);
+  let ms=pad2(mon);
+  let ds=pad2(day);
+  <"\(ys)-\(ms)-\(ds)"
+};
+
+(* Proposes a pattern from a column of date texts, or "" when the column cannot decide it.
+   A four-digit first group is year-first. Otherwise the day is first if any first group is
+   above 12, second if any second group is; when neither is (every day is 1-12) the order is
+   genuinely ambiguous and "" is returned for the user to choose (MK21.3), never a default.
+   Separator and widths follow the first text; D/M are written padded only when every text
+   pads them. *)
+f=guessdateformat(texts:@str):str{
+  let firstbig=mut.false;
+  let secondbig=mut.false;
+  let yearfirst=mut.false;
+  let padded=mut.true;
+  let ylen=mut.0;
+  let sep=mut."";
+  let seen=mut.0;
+  lp(let i=0;i<texts.len;i=i+1){
+    let t:str=texts.get(i);
+    let gs=dategroups(t);
+    if(gs.len==3){
+      let g0:str=gs.get(0);
+      let g1:str=gs.get(1);
+      let g2:str=gs.get(2);
+      if(seen==0){
+        let s=str.trim(t);
+        sep=sub(s;str.len(g0) as i64;(str.len(g0) as i64)+1);
+        yearfirst=str.len(g0)==4;
+        if(yearfirst){ylen=4}el{ylen=str.len(g2) as i64}
+      }el{};
+      seen=seen+1;
+      if(yearfirst){}el{
+        if(digitsvalue(g0)>12){firstbig=true}el{};
+        if(digitsvalue(g1)>12){secondbig=true}el{};
+        if(str.len(g0)<2 || str.len(g1)<2){padded=false}el{}
+      }
+    }el{}
+  };
+  if(seen==0){<""}el{};
+  if(yearfirst){<"YYYY\(sep)MM\(sep)DD"}el{};
+  if(firstbig==secondbig){<""}el{};
+  let yp=if(ylen==4){"YYYY"}el{"YY"};
+  let dp=if(padded){"DD"}el{"D"};
+  let mp=if(padded){"MM"}el{"M"};
+  if(firstbig){<"\(dp)\(sep)\(mp)\(sep)\(yp)"}el{};
+  <"\(mp)\(sep)\(dp)\(sep)\(yp)"
+};
+
+(* ── Amounts ───────────────────────────────────────────────────────────────────────── *)
+
+(* Money text as signed integer cents, by the rule moke.finance.mapping also accepts rows by. *)
+f=parsecents(text:str):$cents{
+  let m=mn.read(text);
+  <$cents{ok:m.ok;cents:m.cents}
+};
+
+f=absval(n:i64):i64{
+  if(n<0){<0-n}el{<n}
+};
+
+(* The signed amount a row carries, and why not when it carries none. style is the mapping's
+   amountstyle: "signed" reads amount; "split" reads debit (made negative whatever its printed
+   sign) and credit (made positive whatever its sign; moke.finance.mapping.signedcents says why),
+   exactly one of which must be set; "" decides from the row,
+   signed when amount has text and split otherwise, as the PDF and OCR paths fill whichever
+   their statement prints. why never holds a value. *)
+
+f=pickamount(row:$rawrow;style:str):$amountpick{
+  let amt:$rawfield=row.amount;
+  let deb:$rawfield=row.debit;
+  let cre:$rawfield=row.credit;
+  let at=str.trim(amt.text);
+  let dt=str.trim(deb.text);
+  let ct=str.trim(cre.text);
+  let signed=str.eq(style;"signed") || (str.len(style)==0 && str.len(at)>0);
+  if(signed){
+    let p=mn.read(at);
+    if(!p.ok){<$amountpick{ok:false;cents:0;why:"amount is \(p.why)";usedamount:true}}el{};
+    <$amountpick{ok:true;cents:p.cents;why:"";usedamount:true}
+  }el{};
+  if(!str.eq(style;"split") && str.len(style)>0){<$amountpick{ok:false;cents:0;why:"amount style is not signed or split";usedamount:false}}el{};
+  let dp=mn.read(dt);
+  let cp=mn.read(ct);
+  let hasd=str.len(dt)>0;
+  let hasc=str.len(ct)>0;
+  if(hasd && !dp.ok){<$amountpick{ok:false;cents:0;why:"debit is \(dp.why)";usedamount:false}}el{};
+  if(hasc && !cp.ok){<$amountpick{ok:false;cents:0;why:"credit is \(cp.why)";usedamount:false}}el{};
+  let dnz=hasd && dp.cents!=0;
+  let cnz=hasc && cp.cents!=0;
+  if(dnz && cnz){<$amountpick{ok:false;cents:0;why:"both debit and credit are set";usedamount:false}}el{};
+  if(dnz){<$amountpick{ok:true;cents:0-absval(dp.cents);why:"";usedamount:false}}el{};
+  if(cnz){<$amountpick{ok:true;cents:absval(cp.cents);why:"";usedamount:false}}el{};
+  if(hasd || hasc){<$amountpick{ok:true;cents:0;why:"";usedamount:false}}el{};
+  <$amountpick{ok:false;cents:0;why:"neither debit nor credit is set";usedamount:false}
+};
+
+(* ── Merchant names ────────────────────────────────────────────────────────────────── *)
+
+(* The text before a trailing segment set off by a spaced en dash, such as a terminal or
+   location tag ("TELSTRA CORP LTD - CAFE" with an en dash). The dash is recognised in the
+   three forms an import can hand over: UTF-8 (E2 80 93), raw CP1252 (96) when the file was
+   not transcoded, and U+FFFD (EF BF BD) when a UTF-8 reader already replaced it. *)
+f=dashcut(s:str):str{
+  let n=str.len(s) as i64;
+  let cut=mut.0-1;
+  lp(let i=1;i<n;i=i+1){
+    if(cut<0 && str.charat(s;i-1)==32){
+      let c=str.charat(s;i);
+      let c1=str.charat(s;i+1);
+      let c2=str.charat(s;i+2);
+      let cp=c==150 && (i+1==n || c1==32);
+      let utf=c==226 && c1==128 && c2==147;
+      let rep=c==239 && c1==191 && c2==189;
+      if(cp || utf || rep){cut=i}el{}
+    }el{}
+  };
+  if(cut<0){<s}el{};
+  <str.trim(sub(s;0;cut))
+};
+
+(* Payment-processor and transaction-type wording banks put in front of the merchant. Only
+   wording that never names a merchant is listed: a payment intermediary such as "SQ *" or
+   "PAYPAL *" is kept, because it is the name the user sees on the card terminal and the
+   fixtures' ground truth keeps it. *)
+f=noiseprefixes():@str{
+  <@("VISA DEBIT PURCHASE ";"VISA PURCHASE ";"MASTERCARD PURCHASE ";"EFTPOS PURCHASE ";"EFTPOS ";"DEBIT CARD PURCHASE ";"CARD PURCHASE ";"POS PURCHASE ";"POS ";"PURCHASE ")
+};
+
+f=stripprefixes(s:str):str{
+  let out=mut.s;
+  let ps=noiseprefixes();
+  (* Twice, for "EFTPOS PURCHASE VISA PURCHASE ..." style stacking; each pass tries every
+     prefix once in order. *)
+  lp(let pass=0;pass<2;pass=pass+1){
+    lp(let i=0;i<ps.len;i=i+1){
+      let p:str=ps.get(i);
+      let up=str.upper(out);
+      if(str.startswith(up;p) && str.len(out)>str.len(p)){
+        out=str.trim(sub(out;str.len(p) as i64;str.len(out) as i64))
+      }el{}
+    }
+  };
+  <out
+};
+
+(* A card number tail: digits, possibly masked with X, x or *, ending in at least four digits. *)
+f=iscardtoken(tok:str):bool{
+  let n=str.len(tok) as i64;
+  if(n<4){<false}el{};
+  let ok=mut.true;
+  lp(let i=0;i<n;i=i+1){
+    let c=str.charat(tok;i);
+    if(isdigitbyte(c) || c==88 || c==120 || c==42){}el{ok=false}
+  };
+  let tail=sub(tok;n-4;n);
+  <ok && digitsvalue(tail)>=0
+};
+
+(* A reference tail: letters and digits, at least one digit. *)
+f=isreftoken(tok:str):bool{
+  let n=str.len(tok) as i64;
+  if(n<1){<false}el{};
+  let ok=mut.true;
+  let digits=mut.0;
+  lp(let i=0;i<n;i=i+1){
+    let c=str.charat(tok;i);
+    if(isdigitbyte(c)){digits=digits+1}el{
+      if((c>64 && c<91) || (c>96 && c<123)){}el{ok=false}
+    }
+  };
+  <ok && digits>0
+};
+
+(* Drops a trailing "CARD 4111" (or "CARD XX4111") and a trailing ", REF 8891" from the word
+   list, each once, and only when a merchant word would be left. *)
+f=striptails(words:@str):@str{
+  let w=mut.words;
+  let n=w.len as i64;
+  if(n>2){
+    let last:str=w.get(n-1);
+    let prev:str=str.upper(w.get(n-2));
+    if(str.eq(prev;"CARD") && iscardtoken(last)){w=take(w;n-2)}el{}
+  }el{};
+  let m=w.len as i64;
+  if(m>2){
+    let last:str=w.get(m-1);
+    let prev:str=str.upper(w.get(m-2));
+    if(str.eq(prev;"REF") && isreftoken(last)){
+      let kept=take(w;m-2);
+      let k=kept.len as i64;
+      let lw:str=kept.get(k-1);
+      if(str.endswith(lw;",")){
+        w=settail(kept;sub(lw;0;(str.len(lw) as i64)-1))
+      }el{w=kept}
+    }el{}
+  }el{};
+  <w
+};
+
+f=take(words:@str;n:i64):@str{
+  let out=mut.@();
+  lp(let i=0;i<n && i<words.len;i=i+1){
+    out=out.push(words.get(i))
+  };
+  <out
+};
+
+f=settail(words:@str;last:str):@str{
+  let n=words.len as i64;
+  let out=take(words;n-1);
+  <out.push(last)
+};
+
+(* The merchant name with processor noise removed: a trailing en-dash segment, runs of white
+   space, a trailing card number and reference, and transaction-type prefixes. The case is
+   kept. When cleaning would leave nothing, the trimmed original is returned, so a merchant is
+   never blanked by its own cleaning. *)
+f=cleanmerchant(desc:str):str{
+  let orig=str.trim(desc);
+  let cut=dashcut(orig);
+  let words=str.fields(cut);
+  let kept=striptails(words);
+  let joined=str.join(" ";kept);
+  let out=stripprefixes(joined);
+  if(str.len(out)==0){<orig}el{};
+  <out
+};
+
+(* The key two descriptions are compared by: the cleaned merchant in upper case. *)
+f=merchantkey(desc:str):str{
+  <str.upper(cleanmerchant(desc))
+};
+
+(* ── Rows to transactions ──────────────────────────────────────────────────────────── *)
+
+
+f=weaker(w:$weakest;fld:$rawfield):$weakest{
+  if(str.len(fld.path)==0){<w}el{};
+  if(!w.any || fld.confidence<w.confidence){
+    <$weakest{path:fld.path;confidence:fld.confidence;any:true}
+  }el{};
+  <w
+};
+
+f=reject(loc:$sourceloc;reason:str):$rejectedrow{
+  <$rejectedrow{loc:loc;reason:reason;fieldcount:0;expected:0}
+};
+
+(* The date pattern to use: the mapping's when it has one, otherwise the one the rows decide,
+   "" when they cannot. *)
+f=dateformatfor(res:$importresult):str{
+  let mp:$columnmapping=res.mapping;
+  if(str.len(mp.dateformat)>0){<mp.dateformat}el{};
+  let texts=mut.@();
+  lp(let i=0;i<res.rows.len;i=i+1){
+    let r:$rawrow=res.rows.get(i);
+    let d:$rawfield=r.date;
+    texts=texts.push(d.text)
+  };
+  <guessdateformat(texts)
+};
+
+(* A row's date as ISO under the pattern, "" when it does not read. std.xlsx resolves a serial
+   date to ISO text, so on the xlsx path ISO is read whatever the pattern, as
+   moke.finance.mapping.fielddate does (MK21.6a); any other date must match the pattern. *)
+f=rowdate(df:$rawfield;fmt:str):str{
+  if(str.eq(df.path;"xlsx") && str.len(normdate(df.text;"YYYY-MM-DD"))>0){<normdate(df.text;"YYYY-MM-DD")}el{};
+  if(str.len(fmt)==0){<""}el{};
+  <normdate(df.text;fmt)
+};
+
+(* One statement's rows as transactions. A row whose date or amount cannot be read is not
+   guessed at: it goes to problems, with a reason naming the field and the rule. A balance that
+   does not read is reported there too, and its transaction kept with hasbalance false. A
+   result that is not ok gives nothing. *)
+f=structure(res:$importresult):$structured{
+  let txs=mut.@();
+  let probs=mut.@();
+  if(!res.ok){
+    let none:$structured=$structured{transactions:@();problems:@()};
+    <none
+  }el{};
+  let mp:$columnmapping=res.mapping;
+  let fmt=dateformatfor(res);
+  lp(let i=0;i<res.rows.len;i=i+1){
+    let r:$rawrow=res.rows.get(i);
+    let df:$rawfield=r.date;
+    let descf:$rawfield=r.description;
+    let iso=rowdate(df;fmt);
+    let pick=pickamount(r;mp.amountstyle);
+    if(str.len(fmt)==0 && str.len(iso)==0){
+      probs=probs.push(reject(r.loc;"date order is ambiguous; choose a date format"))
+    }el{
+      if(str.len(iso)==0){
+        probs=probs.push(reject(r.loc;"date does not match the format \(fmt)"))
+      }el{
+        if(!pick.ok){
+          probs=probs.push(reject(r.loc;pick.why))
+        }el{
+          let w0=$weakest{path:"";confidence:0.0;any:false};
+          let w1=weaker(weaker(w0;df);descf);
+          let w2=if(pick.usedamount){weaker(w1;r.amount)}el{weaker(weaker(w1;r.debit);r.credit)};
+          let balf:$rawfield=r.balance;
+          let bp=mn.read(balf.text);
+          if(!bp.ok && str.len(str.trim(balf.text))>0){
+            probs=probs.push(reject(r.loc;"balance is \(bp.why); the transaction is kept without it"))
+          }el{};
+          let curf:$rawfield=r.currency;
+          let tx:$transaction=$transaction{date:iso;amountcents:pick.cents;merchant:cleanmerchant(descf.text);description:descf.text;balancecents:bp.cents;hasbalance:bp.ok;currency:str.trim(curf.text);rowindex:i;source:r.loc;path:w2.path;confidence:w2.confidence;mergenote:"";mergedfrom:@()};
+          txs=txs.push(tx)
+        }
+      }
+    }
+  };
+  <$structured{transactions:txs;problems:probs}
+};
+
+(* Several statements structured in order, their transactions and problems concatenated. *)
+f=structureall(results:@$importresult):$structured{
+  let txs=mut.@();
+  let probs=mut.@();
+  lp(let i=0;i<results.len;i=i+1){
+    let one:$structured=structure(results.get(i));
+    lp(let j=0;j<one.transactions.len;j=j+1){txs=txs.push(one.transactions.get(j))};
+    lp(let k=0;k<one.problems.len;k=k+1){probs=probs.push(one.problems.get(k))}
+  };
+  <$structured{transactions:txs;problems:probs}
+};

@@ -1,100 +1,228 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=test.memory.decay;
 
 i=t:std.test;
 i=str:std.str;
+i=dec:core.memory.decay;
+i=file:std.file;
+i=std:std;
+i=db:std.db;
+i=sdb:core.storage.db;
+i=mstor:core.memory.storage;
+i=mtypes:core.memory.types;
+i=ty:shared.types;
 
-(* --- stub decay scoring functions --- *)
+(* X7.2 — this file used to declare its own decay curve and assert arithmetic against it:
 
-(* simulate timestamp as integer seconds since epoch *)
-f=now():i64{ <1715600000 };
+     f=now():i64{ <1715600000 };
+     f=decayscore(timestamp:i64):i64{ let agedays=(now()-timestamp)/86400; let score=1000-agedays; ... }
+     ...
+     t.assert(decayscore(weekold)==993;"7-day-old item scores 993")
 
-(* decay score: newer items score higher, older items score lower *)
-(* score = max(0, 1000 - (now - timestamp) / 86400) *)
-(* i.e. loses 1 point per day, max 1000 *)
-f=decayscore(timestamp:i64):i64{
-  let agedays=(now()-timestamp)/86400;
-  let score=1000-agedays;
-  if(score<0){<0};
-  <score
+   The curve in the test was LINEAR — one point lost per day out of a thousand. The curve
+   in core.memory.decay is EXPONENTIAL: a half-life in days, applied with math.pow. They
+   are not approximations of each other — after 30 days the stub says 970/1000 and the
+   module says half — and fourteen assertions agreed with the stub perfectly while saying
+   nothing whatever about the module.
+
+   FINDING, MEASURED: `apply` RETURNS GARBAGE ACROSS A MODULE BOUNDARY.
+
+   This is why almost nothing about the curve is asserted below. Called from this file,
+   core.memory.decay.apply returns 2 for a memory created now (correct answer: 1.0) and
+   -inf for every decayed one — measured at ages of 30, 60 and 3650 days and at starting
+   scores of 0.4, 0.8 and 1.0. The struct fields of $decayconfig read back perfectly from
+   the same module in the same run (30, 0.1, 0.05), which is the signature of T-20: a bare
+   FLOAT RETURN is corrupted across a module boundary while parameters and struct fields
+   are intact. T-20 is recorded for f64; this is the same defect for f32.
+
+   It is LATENT, and that is checked rather than assumed: nothing outside
+   packages/core/src/memory/decay.tk imports this module, so no production caller reads
+   the corrupted value. The only consumer is `sweeprows`, whose call to `apply` is
+   intra-module and therefore not subject to the boundary defect.
+
+   WHY IT STILL MATTERS, because the failure mode is not a wrong score. sweeprows does:
+
+     let decayed=apply(basescore;createdat;now;cfg);
+     if(decayed < cfg.prunebelow){ DELETE FROM memory_scores ...; DELETE FROM memory_drawers ... }
+
+   If that comparison ever sees -inf it is TRUE FOR EVERY ROW, and the sweep deletes the
+   user's entire memory palace. Today it cannot run at all — memory_scores does not exist,
+   so db.many fails and sweep returns sweepqueryfail(); see
+   tests/unit/memory/test_palace_drawers.tk for that measurement. So the day M1.7 creates
+   the missing tables, the first sweep is a total data loss unless this is fixed first.
+   That ordering is the reason this is written down here rather than left as a curiosity.
+
+   One assertion below is deliberately RED as the marker for it. Everything else asserts
+   what does hold: the retention policy in defaultconfig, which is the part a reviewer
+   needs to be able to read off a test.
+
+   `sweep` and `refresh` are not exercised: both need the memory_scores table. *)
+
+f=testdir():str{
+  <str.concat(std.homedir();"/.loke/test-memory-decay")
 };
 
-(* sweep threshold — items below this score should be swept *)
-f=sweepthreshold():i64{ <100 };
-
-(* check if a memory should be swept *)
-f=shouldsweep(timestamp:i64):i64{
-  if(decayscore(timestamp)<sweepthreshold()){<1};
-  <0
+f=openfreshstore():i64{
+  let dir=testdir();
+  file.mkdir(dir);
+  file.delete(str.concat(dir;"/loke.db"));
+  <mt sdb.openstore(dir) {
+    $ok:s 1;
+    $err:e 0
+  }
 };
 
-(* boost score for pinned memories *)
-f=boostedscore(timestamp:i64;pinned:i64):i64{
-  let base=decayscore(timestamp);
-  if(pinned=1){<base+500};
-  <base
+f=mkdrawer(id:str):$drawer{
+  <$drawer{
+    id:id;
+    location:$palacelocation{wing:"technical";hall:"Code";room:"general"};
+    role:"user";
+    content:"a drawer written by test_decay";
+    sessionid:"s1";
+    modelid:"m1";
+    tokens:3 as u32;
+    sensitivity:$sensitivitylevel{$public:0};
+    createdat:""
+  }
 };
 
-(* recency rank: 0=most recent tier, 1=recent, 2=old, 3=ancient *)
-f=recencytier(timestamp:i64):i64{
-  let score=decayscore(timestamp);
-  if(score>800){<0};
-  if(score>500){<1};
-  if(score>100){<2};
-  <3
+f=present(id:str):bool{
+  <sdb.countquery("SELECT id FROM memory_drawers WHERE id=?";@(id))==1
+};
+
+f=setscore(id:str;score:str;createdat:str):bool{
+  (* accessed_at too: a backdated memory was made then and has not been used since. The sweep
+     ages from the later of the two (M1.7g), so leaving accessed_at at store time would
+     make a backdated memory look freshly used. *)
+  <mt db.exec("UPDATE memory_scores SET score=?, created_at=?, accessed_at=? WHERE id=?";@(score;createdat;createdat;id)) {
+    $ok:v true;
+    $err:e false
+  }
 };
 
 f=main():i64{
   let pass=mut.0;
   let fail=mut.0;
 
-  (* test that very recent item scores near max *)
-  let recent=now()-86400;
-  if(t.assert(decayscore(recent)=999;"1-day-old item scores 999")){pass=pass+1}el{fail=fail+1};
+  let c=dec.defaultconfig();
 
-  (* test that item from today scores max *)
-  if(t.assert(decayscore(now())=1000;"current-time item scores 1000")){pass=pass+1}el{fail=fail+1};
+  (* ── The default retention policy ────────────────────────────────────────────
+     Four numbers that decide what the product FORGETS. They come back across the
+     boundary intact because they are struct fields, not returns. *)
+  if(t.assert(c.halflifedays>29.0 as f32;"the default half-life is 30 days (lower bound)")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(c.halflifedays<31.0 as f32;"the default half-life is 30 days (upper bound)")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(c.minscore>0.0 as f32;"there is a non-zero score FLOOR, so a memory never decays to exactly nothing")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(c.minscore<1.0 as f32;"and the floor is below a full score, or nothing ever decays at all")){pass=pass+1}el{fail=fail+1};
 
-  (* test that older item scores lower *)
-  let weekold=now()-(86400*7);
-  if(t.assert(decayscore(weekold)=993;"7-day-old item scores 993")){pass=pass+1}el{fail=fail+1};
+  (* The ordering of the two thresholds is the load-bearing part. prunebelow is a DELETE
+     threshold and minscore is a clamp: if prunebelow were at or above the floor, every
+     memory would become eligible for deletion the moment it reached the floor, which is
+     every memory eventually. *)
+  if(t.assert(c.prunebelow<c.minscore;"the PRUNE threshold is strictly BELOW the score floor — otherwise every memory becomes deletable on reaching the floor")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(c.prunebelow>0.0 as f32;"and it is positive, so a zero score is not a special case")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(c.sweepintervalhours>0;"the sweep interval is positive, or the sweeper never runs")){pass=pass+1}el{fail=fail+1};
 
-  (* test that very old item scores near zero *)
-  let old=now()-(86400*950);
-  if(t.assert(decayscore(old)=50;"950-day-old item scores 50")){pass=pass+1}el{fail=fail+1};
+  (* ── THE MARKER, DELIBERATELY RED ────────────────────────────────────────────
+     A decay factor is a probability-like quantity: whatever the age, the result must be
+     finite and must lie between the configured floor and the starting score. This single
+     assertion covers the whole class — a corrupted return fails it however it is
+     corrupted — and it is the one that has to go green before core.memory.decay can be
+     called from anywhere but itself.
 
-  (* test that ancient item floors at zero *)
-  let ancient=now()-(86400*2000);
-  if(t.assert(decayscore(ancient)=0;"2000-day-old item floors at 0")){pass=pass+1}el{fail=fail+1};
+     Measured before the fix: fresh=2, and every aged value -inf.
 
-  (* test sweep threshold *)
-  if(t.assert(sweepthreshold()=100;"sweep threshold is 100")){pass=pass+1}el{fail=fail+1};
+     Fixed 2026-09-23 by `applybp`, which returns integer BASIS POINTS (1.0 = 10000) and so
+     crosses a module boundary intact. `apply` survives as a same-module f32 wrapper and is
+     deliberately NOT asserted from here, because asserting it would be asserting T-20.
 
-  (* test shouldsweep for old item *)
-  let sweepable=now()-(86400*950);
-  if(t.assert(shouldsweep(sweepable)=1;"950-day-old item should be swept")){pass=pass+1}el{fail=fail+1};
+     The curve is now assertable, so it is asserted — by equality where the arithmetic is
+     exact, since a decay policy a reviewer cannot read off a test is a policy nobody checks.
+     defaultconfig: halflife 30 days, minscore 0.1 (1000bp), prunebelow 0.05 (500bp). *)
+  if(t.assert(dec.applybp(10000;1000;1000;c)==10000;"a memory created at the instant it is measured has not decayed: 10000bp in, 10000bp out")){pass=pass+1}el{fail=fail+1};
 
-  (* test shouldsweep for recent item *)
-  if(t.assert(shouldsweep(recent)=0;"1-day-old item should not be swept")){pass=pass+1}el{fail=fail+1};
+  (* One half-life is 30 days. 2592000 seconds. A full-score memory must read half. *)
+  let onehalflife=dec.applybp(10000;0+1;2592000+1;c);
+  if(t.assert(onehalflife>4900;"after exactly one half-life a 1.0 memory is about 0.5 — above 4900bp")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(onehalflife<5100;"and below 5100bp. The curve is fractional: math.pow, not pow2neg, which would have truncated 1.9 half-lives to 1")){pass=pass+1}el{fail=fail+1};
 
-  (* test boosted score for pinned memory *)
-  if(t.assert(boostedscore(recent;1)=1499;"pinned recent item gets +500 boost")){pass=pass+1}el{fail=fail+1};
+  (* Monotonic, which is the property the sweep's DELETE depends on. *)
+  let older=dec.applybp(10000;1;2592000*4;c);
+  if(t.assert(older<onehalflife;"an older memory decays further than a younger one")){pass=pass+1}el{fail=fail+1};
 
-  (* test unboosted score *)
-  if(t.assert(boostedscore(recent;0)=999;"unpinned item has normal score")){pass=pass+1}el{fail=fail+1};
+  (* The floor. Without it a memory decays to zero and is indistinguishable from absent. *)
+  if(t.assert(dec.applybp(10000;1;2592000*400;c)==1000;"decay floors at minscore (1000bp), so an ancient memory is faint rather than gone")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(dec.applybp(10000;1;2592000*400;c)>=500;"and the floor is ABOVE prunebelow (500bp), so decay alone never makes a row sweepable — only an explicit policy change can")){pass=pass+1}el{fail=fail+1};
 
-  (* test recency tiers *)
-  if(t.assert(recencytier(now())=0;"current item is tier 0 (most recent)")){pass=pass+1}el{fail=fail+1};
+  (* ── The guard that stops the first sweep deleting the palace ────────────────
+     created_at was written as the literal SQL text `now()` until 2026-09-23 (GA5.1), so
+     db.rowi64 reads 0 for every row written before then. Zero is 1970, which is maximally
+     aged, which is below prunebelow — so the first sweep after M1.7 creates the memory tables
+     would have deleted every pre-existing memory, and it would have looked like the decay
+     policy working. An unknown age must not authorise a delete. *)
+  if(t.assert(!dec.agereadable(0;2592000);"a created_at of 0 — what a pre-GA5.1 row reads as — is NOT a readable age")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!dec.agereadable(0-5;2592000);"nor is a negative one")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!dec.agereadable(1790000000+86400;1790000000);"nor is one in the future")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(dec.agereadable(1790000000-86400;1790000000);"a real past timestamp is readable")){pass=pass+1}el{fail=fail+1};
+  (* M1.7c — a datetime TEXT read through rowi64 is its year. Below the epoch floor it is a
+     mis-read representation, not an age. test_decay_created_at.tk asserts the sweep itself. *)
+  if(t.assert(!dec.agereadable(2026;1790000000);"a created_at of 2026 — a datetime TEXT read as an integer — is NOT a readable age")){pass=pass+1}el{fail=fail+1};
 
-  let midade=now()-(86400*300);
-  if(t.assert(recencytier(midade)=1;"300-day-old item is tier 1 (recent)")){pass=pass+1}el{fail=fail+1};
+  (* ── T6.3 against the real table: what the sweep evicts ─────────────────────
+     The row's should_evict is, in this design, the decision sweeprows makes for each row
+     of memory_scores: delete when the DECAYED score (applybp over the stored score and its
+     created_at) is below prunebelow. It is asserted by its effect — the drawer is gone or it
+     is not — on drawers written through core.memory.storage, whose score rows it creates. *)
+  if(t.assert(openfreshstore()==1;"the store opened on a fresh file")){pass=pass+1}el{fail=fail+1};
+  mstor.storedrawer(0;mkdrawer("dk-low"));
+  mstor.storedrawer(0;mkdrawer("dk-full"));
+  mstor.storedrawer(0;mkdrawer("dk-aged"));
+  let t0=1700000000;
+  if(t.assert(setscore("dk-low";"0.01";"1700000000") && setscore("dk-full";"1.0";"1700000000") && setscore("dk-aged";"1.0";"1700000000");"the three score rows are set to known scores and a known creation time")){pass=pass+1}el{fail=fail+1};
 
-  let older=now()-(86400*800);
-  if(t.assert(recencytier(older)=2;"800-day-old item is tier 2 (old)")){pass=pass+1}el{fail=fail+1};
+  (* Under the DEFAULT policy nothing is ever evicted: applybp lifts every score to the
+     minscore floor (1000bp), which is above prunebelow (500bp). That is the design — "decay
+     alone never makes a row sweepable, only an explicit policy change can" — so should_evict
+     is asserted false under the default and true under a policy that sets prunebelow ABOVE
+     the floor, which is the explicit change the design names. *)
+  let untouched=dec.sweep(0;c;t0);
+  if(t.assert(present("dk-low") && (untouched as i64)==0;"under the default policy even a 0.01 score is not evicted: it is floored at minscore, above prunebelow")){pass=pass+1}el{fail=fail+1};
 
-  if(t.assert(recencytier(ancient)=3;"ancient item is tier 3")){pass=pass+1}el{fail=fail+1};
+  let strict=$decayconfig{halflifedays:30.0 as f32;minscore:0.1 as f32;prunebelow:0.2 as f32;sweepintervalhours:24 as i32};
+  let pruned=dec.sweep(0;strict;t0);
+  if(t.assert(!present("dk-low");"under a policy pruning below 0.2, a memory whose score is below it is evicted")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(present("dk-full") && present("dk-aged");"one at a full score is not")){pass=pass+1}el{fail=fail+1};
+  if(t.assert((pruned as i64)==1;"and the sweep reports exactly the one it evicted")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(sdb.countquery("SELECT id FROM memory_scores WHERE id='dk-low'";@())==0;"the evicted memory's score row goes with it")){pass=pass+1}el{fail=fail+1};
+
+  (* Age under that same policy: a full-score memory 30 days old has halved (5000bp), still
+     above 0.2; one 400 half-lives old is at the floor, 0.1, and below it — so age DOES evict
+     once the policy says so, and the younger memory survives the same sweep. *)
+  if(t.assert(setscore("dk-aged";"1.0";"1600000000");"the aged memory is backdated")){pass=pass+1}el{fail=fail+1};
+  let prunedaged=dec.sweep(0;strict;t0);
+  if(t.assert(!present("dk-aged");"a memory decayed below the policy threshold is evicted by age")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(present("dk-full") && (prunedaged as i64)==1;"while the recent one survives, and exactly one was evicted")){pass=pass+1}el{fail=fail+1};
+
+  (* Back to the default policy, four hundred months on. *)
+  let prunedlater=dec.sweep(0;c;t0+2592000*400);
+  if(t.assert(present("dk-full");"under the default policy an ancient memory decays to the floor and is NOT evicted by age alone")){pass=pass+1}el{fail=fail+1};
+  if(t.assert((prunedlater as i64)==0;"so that sweep evicts nothing")){pass=pass+1}el{fail=fail+1};
+
+  (* refresh records an access. Since M1.7g the sweep ages a memory from the later of
+     created_at and accessed_at, so an access is what raises its relevance: asserted below. *)
+  if(t.assert(dec.refresh(0;"dk-full";t0+100);"refresh reports success on an existing memory")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(sdb.countquery("SELECT id FROM memory_scores WHERE id='dk-full' AND accessed_at='1700000100'";@())==1;"and records the access time on its score row")){pass=pass+1}el{fail=fail+1};
+
+  (* M1.7g: an access extends a memory's life. Two memories made at the same old time. One
+     is used shortly before the sweep and survives it; the other is evicted by age. *)
+  mstor.storedrawer(0;mkdrawer("dk-used"));
+  mstor.storedrawer(0;mkdrawer("dk-idle"));
+  if(t.assert(setscore("dk-used";"1.0";"1600000000") && setscore("dk-idle";"1.0";"1600000000");"two memories are made long ago")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(dec.refresh(0;"dk-used";t0-60);"one is used a minute before the sweep")){pass=pass+1}el{fail=fail+1};
+  let prunedidle=dec.sweep(0;strict;t0);
+  if(t.assert(present("dk-used");"the recently used memory survives the sweep: it ages from its last use")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!present("dk-idle") && (prunedidle as i64)==1;"the idle one of the same age is evicted, and only it")){pass=pass+1}el{fail=fail+1};
 
   <fail
 };

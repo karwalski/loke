@@ -1,0 +1,1 @@
+The names a kill switch scope accepts (G1.6): `providers` and `usecases` (the use cases a request path passes: `browser-chat`, `cli-ask`, `cli-proxy`, `no-custody`). In a module of its own so that `core.governance.killswitch` and `core.privacy.orgpolicy` (whose `kill_switch` key names providers and use cases) check names against one list without an import cycle. No dependencies.

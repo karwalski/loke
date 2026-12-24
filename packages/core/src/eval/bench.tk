@@ -1,14 +1,18 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.eval.bench;
 
 i=t:shared.types;
 i=log:shared.log;
-i=prov:core.providers.types;
 i=disp:core.providers.dispatcher;
-i=json:std.json;
 i=str:std.str;
+i=prov:core.providers.types;
+i=ol:core.models.ollama;
+i=sink:core.eval.resultsink;
+i=iv:core.eval.interval;
+i=file:std.file;
+i=u8:shared.utf8;
 
 t=$benchcase{
   id:str;
@@ -26,7 +30,8 @@ t=$benchresult{
   keywordsmatched:i64;
   keywordstotal:i64;
   score:f64;
-  responsesnippet:str
+  responsesnippet:str;
+  ok:bool
 };
 
 t=$benchrun{
@@ -74,52 +79,97 @@ f=defaultcases():@$benchcase{
   )
 };
 
-f=runcase(bcase:$benchcase;model:str;dispatcher:i64):$benchresult{
-  log.info(str.concat("bench: running case ";str.concat(bcase.id;str.concat(" on model ";model)));"eval";"bench");
-  let startms=str.toint(str.fromint(t.nowms()));
-  let response=disp.dispatch(dispatcher;model;bcase.prompt);
-  let endms=str.toint(str.fromint(t.nowms()));
-  let elapsedms=endms-startms;
-  let resplower=t.strlower(response.text);
-  let matched=mut.0;
-  let total=bcase.expectedkeywords.len;
-  let i=mut.0;
-  lp(let lv=0;true;lv=lv){
-    if(i>total){
-      br
-    }el{
-      let kw=t.strlower(str.arrayget(bcase.expectedkeywords;i));
-      if(t.strcontains(resplower;kw)){
-        matched=matched+1
-      }el{
-        matched=matched
-      };
-      i=i+1
-    }
-  };
-  let scr=mut.0.0;
-  if(total>0){
-    let matchedf=str.tofloat(str.fromint(matched));
-    let totalf=str.tofloat(str.fromint(total));
-    scr=matchedf/totalf
+(* The provider is chosen from the model id. Benchmarking defaults to ollama so a
+   bench run cannot silently spend money on a hosted provider. *)
+f=providerformodel(model:str):$provider{
+  if(str.startswith(model;"claude")){
+    <$provider{$anthropic:0}
+  }el if(str.startswith(model;"gpt")){
+    <$provider{$openai:0}
   }el{
-    scr=0.0
+    <$provider{$ollama:0}
+  }
+};
+
+f=scorekeywords(response:$completionresponse;bcase:$benchcase):i64{
+  let resplower=t.strlower(response.content);
+  let matched=mut.0;
+  (* `i>total` ran one iteration past the end and read out of bounds. *)
+  lp(let i=0;i<bcase.expectedkeywords.len;i=i+1){
+    if(t.strcontains(resplower;t.strlower(bcase.expectedkeywords.get(i)))){
+      matched=matched+1
+    }el{}
   };
-  let snippet=t.strslice(response.text;0;120);
+  <matched
+};
+
+f=casefailed(bcase:$benchcase;model:str;elapsedms:i64;total:i64):$benchresult{
+  log.warn("bench: case \(bcase.id) failed against \(model)";"eval";"bench");
   <$benchresult{
     caseid:bcase.id;
     model:model;
     latencyms:elapsedms;
-    tokensused:response.tokensused;
+    tokensused:0;
+    costusd:0.0;
+    keywordsmatched:0;
+    keywordstotal:total;
+    score:0.0;
+    responsesnippet:"";
+    ok:false
+  }
+};
+
+f=caseresult(bcase:$benchcase;model:str;elapsedms:i64;response:$completionresponse):$benchresult{
+  let total=bcase.expectedkeywords.len as i64;
+  let matched=scorekeywords(response;bcase);
+  let scr=mut.0.0;
+  if(total>0){
+    scr=(mt str.tofloat(str.fromint(matched)){$ok:okv okv;$err:errv 0.0})/(mt str.tofloat(str.fromint(total)){$ok:okv okv;$err:errv 0.0})
+  }el{};
+  <$benchresult{
+    caseid:bcase.id;
+    model:model;
+    latencyms:elapsedms;
+    tokensused:(response.inputtokens+response.outputtokens) as i64;
     costusd:response.costusd;
     keywordsmatched:matched;
     keywordstotal:total;
     score:scr;
-    responsesnippet:snippet
+    responsesnippet:u8.prefix(response.content;120);
+    ok:true
   }
 };
 
-f=runbenchmark(model:str;cases:@$benchcase;dispatcher:i64):$benchrun{
+f=runcase(bcase:$benchcase;model:str;dispatcher:$dispatcher):$benchresult{
+  log.info("bench: running case \(bcase.id) on model \(model)";"eval";"bench");
+  let startms=t.nowms();
+  let req=$completionrequest{
+    modelid:model;
+    messages:@(prov.usermsg(bcase.prompt));
+    systemprompt:"";
+    maxtokens:1024 as u32;
+    temperature:0.0;
+    stream:false
+  };
+  (* LS1.1j — migrated off disp.dispatch onto disp.trydispatch.
+
+     The `mt outcome { $ok:response caseresult(...); $err:e ... }` this replaces was not a
+     mis-scored case, it was a crash: toke takes the FIRST arm of a match on a result whose
+     error side is a user-declared sum whatever the value is (T-18), so the $ok arm ran on
+     failure too and caseresult read response.content off a $lokeerr value. The benchmark
+     segfaulted on the first provider error. isdispatched is an `if` on a sentinel field,
+     which discriminates. *)
+  let outcome=disp.trydispatch(dispatcher;req;providerformodel(model));
+  let elapsedms=t.nowms()-startms;
+  if(disp.isdispatched(outcome)){
+    <caseresult(bcase;model;elapsedms;outcome)
+  }el{
+    log.warn("bench: dispatch failed — \(disp.dispatcherror(outcome))";"eval";"bench");
+    <casefailed(bcase;model;elapsedms;bcase.expectedkeywords.len as i64)
+  }
+};
+
+f=runbenchmark(model:str;cases:@$benchcase;dispatcher:$dispatcher):$benchrun{
   log.info(str.concat("bench: starting benchmark for model ";model);"eval";"bench");
   let results=mut.@();
   let totalscore=mut.0.0;
@@ -128,11 +178,11 @@ f=runbenchmark(model:str;cases:@$benchcase;dispatcher:i64):$benchrun{
   let n=cases.len;
   let i=mut.0;
   lp(let lv=0;true;lv=lv){
-    if(i>n){
+    if(i>=n){
       br
     }el{
-      let r=runcase(str.arrayget(cases;i);model;dispatcher);
-      results=@(results;r);
+      let r=runcase(cases.get(i);model;dispatcher);
+      results=results.push(r);
       totalscore=totalscore+r.score;
       totallatency=totallatency+r.latencyms;
       totalcost=totalcost+r.costusd;
@@ -142,9 +192,7 @@ f=runbenchmark(model:str;cases:@$benchcase;dispatcher:i64):$benchrun{
   let avgscr=mut.0.0;
   let avglat=mut.0;
   if(n>0){
-    let totalscf=totalscore;
-    let nf=str.tofloat(str.fromint(n));
-    avgscr=totalscf/nf;
+    avgscr=totalscore/str.tofloat(str.fromint(n));
     avglat=totallatency/n
   }el{
     avgscr=0.0
@@ -161,8 +209,7 @@ f=runbenchmark(model:str;cases:@$benchcase;dispatcher:i64):$benchrun{
 };
 
 f=formatrun(run:$benchrun):str{
-  let header=str.concat("Benchmark: ";str.concat(run.model;"
-"));
+  let header="Benchmark: \(run.model)\n";
   let sep="---
 ";
   let colhdr=str.concat(t.strpad("Case";16);str.concat(t.strpad("Score";8);str.concat(t.strpad("Latency";10);str.concat(t.strpad("Cost";10);"Keywords
@@ -171,18 +218,153 @@ f=formatrun(run:$benchrun):str{
   let i=mut.0;
   let n=run.results.len;
   lp(let lv=0;true;lv=lv){
-    if(i>n){
+    if(i>=n){
       br
     }el{
-      let r=str.arrayget(run.results;i);
-      let kwstr=str.concat(str.fromint(r.keywordsmatched);str.concat("/";str.fromint(r.keywordstotal)));
-      let row=str.concat(t.strpad(r.caseid;16);str.concat(t.strpad(t.f64tostr(r.score;2);8);str.concat(t.strpad(str.concat(str.fromint(r.latencyms);"ms");10);str.concat(t.strpad(str.concat("$";t.f64tostr(r.costusd;4));10);str.concat(kwstr;"
-")))));
+      let r=run.results.get(i);
+      let latstr="\(str.fromint(r.latencyms))ms";
+      let coststr="$\(t.f64fixed(r.costusd;4))";
+      let kwstr="\(str.fromint(r.keywordsmatched))/\(str.fromint(r.keywordstotal))";
+      let row="\(t.strpad(r.caseid;16))\(t.strpad(t.f64fixed(r.score;2);8))\(t.strpad(latstr;10))\(t.strpad(coststr;10))\(kwstr)\n";
       rows=str.concat(rows;row);
       i=i+1
     }
   };
-  let summary=str.concat(sep;str.concat(t.strpad("AVERAGE";16);str.concat(t.strpad(t.f64tostr(run.avgscore;2);8);str.concat(t.strpad(str.concat(str.fromint(run.avglatencyms);"ms");10);str.concat(t.strpad(str.concat("$";t.f64tostr(run.totalcostusd;4));10);str.concat(str.fromint(run.casesrun);" cases
+  let summary=str.concat(sep;str.concat(t.strpad("AVERAGE";16);str.concat(t.strpad(t.f64fixed(run.avgscore;2);8);str.concat(t.strpad(str.concat(str.fromint(run.avglatencyms);"ms");10);str.concat(t.strpad(str.concat("$";t.f64fixed(run.totalcostusd;4));10);str.concat(str.fromint(run.casesrun);" cases
 "))))));
-  <str.concat(header;str.concat(sep;str.concat(colhdr;str.concat(sep;str.concat(rows;summary)))))
+  <"\(header)\(sep)\(colhdr)\(sep)\(rows)\(summary)"
+};
+
+(* VM1.6 — the entry points `loke benchmark` uses, and persistence through the VM1.1 sink.
+
+   A benchmark only ever runs against a LOCAL model. providerformodel sends claude* and gpt*
+   to a hosted provider, so the CLI refuses those ids before anything is dispatched, and a
+   benchmark cannot spend money. *)
+f=iscloudmodel(model:str):bool{
+  <str.startswith(model;"claude") || str.startswith(model;"gpt")
+};
+
+(* Names the case set, not the model. *)
+f=defaultworkload():str{
+  <"bench-default-\(defaultcases().len)"
+};
+
+(* The installed model's Ollama digest, which is the pinned version VM1.1 requires; "" when
+   Ollama does not list the model. listmodels answers an empty list rather than an $err when
+   Ollama is down, because T-18 would send an $err to the first arm below. *)
+f=modelversion(ollamaurl:str;model:str):str{
+  let models=mt ol.listmodels(ol.new(ollamaurl)) {$ok:v v; $err:e @()};
+  let found=mut."";
+  lp(let i=0;i<models.len;i=i+1){
+    let m:$ollamamodel=models.get(i);
+    if(str.len(found)==0 && (str.eq(m.name;model) || str.eq(m.name;"\(model):latest"))){ found=m.digest }el{}
+  };
+  <found
+};
+
+f=allok(run:$benchrun):bool{
+  let ok=mut.true;
+  lp(let i=0;i<run.results.len;i=i+1){
+    if(!run.results.get(i).ok){ ok=false }el{}
+  };
+  <ok
+};
+
+(* ~/.loke/benchmarks/<date>.jsonl, creating the directory. HOME decides where ~ is. *)
+f=defaultresultspath():str{
+  let dir=t.lokefile("benchmarks");
+  file.mkdir(t.lokedir());
+  file.mkdir(dir);
+  let now:str=str.nowiso8601();
+  <"\(dir)/\(t.strslice(now;0;10)).jsonl"
+};
+
+(* VM1.3 — repetition. The case set is run `runs` times against the same model, the first
+   run is discarded as warm-up, and each figure is the mean of the kept runs' averages with
+   its BCa interval (core.eval.interval), as docs/research/toon-benchmark-methodology.md
+   specifies. The methodology asks for five runs of a local model, so that is the default.
+   At least three are needed, so that two survive the warm-up to give an interval; at most
+   eight, because core.eval.interval enumerates up to seven kept runs and refuses more. *)
+f=defaultruns():i64{
+  <5
+};
+
+f=minruns():i64{
+  <3
+};
+
+f=maxruns():i64{
+  <iv.maxruns()+1
+};
+
+f=runrepeated(model:str;cases:@$benchcase;dispatcher:$dispatcher;runs:i64):@$benchrun{
+  let out=mut.@();
+  lp(let i=0;i<runs;i=i+1){
+    log.info("bench: run \(i+1) of \(runs)";"eval";"bench");
+    out=out.push(runbenchmark(model;cases;dispatcher))
+  };
+  <out
+};
+
+(* Each kept run's average in millionths: its score (a ratio) when `latency` is false, its
+   mean latency (whole ms) when true. The warm-up, runs.get(0), is skipped. The struct is
+   bound to an annotated local before its fields are read, the shape that does not fault. *)
+f=keptmicros(runs:@$benchrun;latency:bool):@i64{
+  let out=mut.@();
+  lp(let i=1;i<runs.len;i=i+1){
+    let r:$benchrun=runs.get(i);
+    if(latency){ out=out.push(r.avglatencyms*1000000) }el{ out=out.push((r.avgscore*1000000.0+0.5) as i64) }
+  };
+  <out
+};
+
+f=runmeasurement(first:$benchrun;kept:i64;metric:str;units:str;digest:str;workload:str;ci:$interval):$measurement{
+  <$measurement{
+    metric:metric;
+    value:iv.microstr(ci.meanmicros);
+    units:units;
+    workload:workload;
+    n:first.casesrun*kept;
+    arm:"";
+    tokenizer:"";
+    model:first.model;
+    modelversion:digest;
+    seed:sink.noseed();
+    notes:"loke benchmark: keyword matching over \(first.casesrun) fixed prompts, run \(kept+1) times with the first discarded as warm-up; the value is the mean of the \(kept) kept runs' averages and n counts every kept case. Toolchain commits are not known to a running binary.";
+    caveat:"temperature is not forwarded to Ollama (core.models.ollama.sendchatplain), so the model sampled at its own default and a rerun may differ";
+    runs:kept;
+    cilow:iv.microstr(ci.lowmicros);
+    cihigh:iv.microstr(ci.highmicros);
+    cimethod:ci.method
+  }
+};
+
+(* Writes the two summary figures, or neither. Returns "" or why nothing was written. The
+   numbers are formatted to str here and in core.eval.interval, where they are computed, as
+   the result file's number text.
+
+   A set of runs in which any case failed to dispatch is refused: casefailed scores it 0.0,
+   and a network failure averaged in as a wrong answer is not a measurement of the model.
+   So is a set too short to leave two runs after the warm-up, because a single run is not a
+   result (VM1.3), and the sink would refuse it anyway. *)
+f=record(runs:@$benchrun;digest:str;workload:str;path:str):str{
+  if(runs.len<minruns()){ <"\(runs.len) run(s): at least \(minruns()) are needed, so that two remain after the warm-up is discarded" }el{};
+  lp(let i=0;i<runs.len;i=i+1){
+    if(!allok(runs.get(i))){ <"a case failed to dispatch, and a failure scored as zero is not a measurement of the model" }el{}
+  };
+  let kept=runs.len-1;
+  let first:$benchrun=runs.get(0);
+  let sci=iv.bca(keptmicros(runs;false);0.95);
+  if(!sci.ok){ <sci.reason }el{};
+  let lci=iv.bca(keptmicros(runs;true);0.95);
+  if(!lci.ok){ <lci.reason }el{};
+  let score=runmeasurement(first;kept;"keyword_score";"ratio";digest;workload;sci);
+  let latency=runmeasurement(first;kept;"latency_mean";"ms";digest;workload;lci);
+  let bad=sink.validate(score);
+  if(str.len(bad)>0){ <bad }el{};
+  let badl=sink.validate(latency);
+  if(str.len(badl)>0){ <badl }el{};
+  let wrote=sink.write(score;path);
+  if(str.len(wrote)>0){ <wrote }el{};
+  <sink.write(latency;path)
 };

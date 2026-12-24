@@ -1,12 +1,13 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.feedback.draft;
 
-i=http:std.http;
+i=json:std.json;
 i=str:std.str;
-i=arr:std.arr;
+i=jx:shared.jsonobj;
 i=log:shared.log;
+i=reach:shared.reachability;
 
 t=$draftcontext{
   requestid:str;
@@ -27,141 +28,101 @@ t=$draftresult{
 };
 
 f=builddraftprompt(ctx:$draftcontext):str{
-  let logcount=arr.len(ctx.pipelinelogs);
+  let logcount=ctx.pipelinelogs.len;
   let cappedlogs=mut.ctx.pipelinelogs;
   if(logcount > 50){
-    cappedlogs=arr.slice(ctx.pipelinelogs;0;50)
+    cappedlogs=ctx.pipelinelogs.slice(0;50)
   }el{};
-  let logsjoined=arr.join(cappedlogs;"
-");
+  let logsjoined=str.join("
+";cappedlogs);
   let errorsection=mut."";
   if(str.len(ctx.errorcode) > 0){
     errorsection=str.concat("
 Error code: ";ctx.errorcode)
   }el{};
-  let prompt=str.concat(
-    str.concat(
-      str.concat(
-        str.concat(
-          str.concat(
-            str.concat(
-              str.concat(
-                str.concat(
-                  str.concat(
-                    str.concat(
-                      str.concat(
-                        "You are helping draft a GitHub issue for the loke project.
-
-";
-                        "## User Description
-");
-                      ctx.userdescription);
-                    "
-
-## Pipeline Context
-");
-                  str.concat("Model: ";ctx.modelused));
-                str.concat("
-Provider: ";ctx.provider));
-              str.concat("
-Latency (ms): ";str.fromint(ctx.latencyms)));
-            errorsection);
-          "
-
-## Pipeline Logs (last 50 lines)
-```
-");
-        logsjoined);
-      "
-```
-
-");
-    "## Instructions
-\\
-Draft a GitHub issue in JSON format with these exact fields:
-\\
-- \"title\": a concise title under 72 characters
-\\
-- \"body\": a markdown body with sections: Description, Steps to Reproduce, Expected Behaviour, Actual Behaviour
-\\
-- \"labels\": an array of relevant labels chosen only from [\"bug\",\"enhancement\",\"privacy\",\"performance\",\"ux\"]
-\\
-- \"severity\": one of [\"critical\",\"high\",\"medium\",\"low\"]
-\\
-- \"confidence\": a float between 0.0 and 1.0 reflecting your confidence in the draft
-
-\\
-Respond with only valid JSON, no extra text.
-");
+  let prompt="You are helping draft a GitHub issue for the loke project.\n\n## User Description\n\(ctx.userdescription)\n\n## Pipeline Context\nModel: \(ctx.modelused)\nProvider: \(ctx.provider)\nLatency (ms): \(str.fromint(ctx.latencyms))\(errorsection)\n\n## Pipeline Logs (last 50 lines)\n```\n\(logsjoined)\n```\n\n## Instructions\n\\\nDraft a GitHub issue in JSON format with these exact fields:\n\\\n- \"title\": a concise title under 72 characters\n\\\n- \"body\": a markdown body with sections: Description, Steps to Reproduce, Expected Behaviour, Actual Behaviour\n\\\n- \"labels\": an array of relevant labels chosen only from [\"bug\",\"enhancement\",\"privacy\",\"performance\",\"ux\"]\n\\\n- \"severity\": one of [\"critical\",\"high\",\"medium\",\"low\"]\n\\\n- \"confidence\": a float between 0.0 and 1.0 reflecting your confidence in the draft\n\n\\\nRespond with only valid JSON, no extra text.\n";
   <prompt
 };
 
+(* F10.60. The draft is read as JSON with shared.jsonobj. It was read by hand: `confidence` was
+   the nine characters after its colon, so a value followed by `}` or `,` within them, or within
+   nine characters of the end, failed to parse and read as 0.0; an unterminated title read as ""
+   rather than falling back to "Untitled issue"; and a label or severity word anywhere in the
+   text (the body, say) counted. And `raw` is /api/pipeline's envelope, whose `response` holds
+   the model's answer as an escaped string, so `"title"` was never in it as written: every
+   draft read as "Untitled issue" with an empty body.
+
+   The model's answer is taken from `response` when there is one, else `raw` is the answer.
+   The draft is the first JSON object in it, which tolerates a fenced or prefaced reply. *)
+f=docof(raw:str):$jsonval{
+  <mt json.dec(raw){$ok:o o;$jsonerr:e jx.emptyobj()}
+};
+
+f=draftobject(raw:str):$jsonval{
+  let inner=jx.strvalue(docof(raw);"response";"");
+  let text=mut.raw;
+  if(str.len(inner)>0){ text=inner }el{};
+  let open=str.indexof(text;"{");
+  if(open<0){ <jx.emptyobj() }el{};
+  let from=jx.sliceor(text;open;str.len(text) as i64);
+  let end=jx.objend(from;str.len(from) as i64);
+  if(end<0){ <jx.emptyobj() }el{};
+  <docof(jx.sliceor(from;0;end))
+};
+
+f=allowedlabel(l:str):bool{
+  <str.eq(l;"bug") || str.eq(l;"enhancement") || str.eq(l;"privacy") || str.eq(l;"performance") || str.eq(l;"ux")
+};
+
+f=allowedseverity(s:str):bool{
+  <str.eq(s;"critical") || str.eq(s;"high") || str.eq(s;"medium") || str.eq(s;"low")
+};
+
+(* A confidence outside 0.0 to 1.0, or one that is not a number, reads as the 0.5 default. *)
+f=confidenceof(d:$jsonval):f64{
+  let text=jx.numtext(d;"confidence";"");
+  if(str.len(text)==0){ <0.5 }el{};
+  let v=mt str.tof64(text){$ok:okv okv;$err:errv 0.0-1.0};
+  if(v<0.0 || v>1.0){ <0.5 }el{};
+  <v
+};
+
+f=severityof(s:str):str{
+  if(allowedseverity(s)){ <s }el{};
+  <"medium"
+};
+
 f=parsedraftresponse(raw:str):$draftresult{
-  let title=mut."Untitled issue";
-  if(str.contains(raw;"\"title\"")){
-    let after=str.slice(raw;str.indexof(raw;"\"title\"");str.len(raw));
-    let colonpos=str.indexof(after;":");
-    let valstart=str.indexof(str.slice(after;colonpos;str.len(after));"\"");
-    let fromquote=str.slice(after;colonpos + valstart + 1;str.len(after));
-    let endquote=str.indexof(fromquote;"\"");
-    title=str.slice(fromquote;0;endquote)
-  }el{};
-  let body=mut."";
-  if(str.contains(raw;"\"body\"")){
-    let after=str.slice(raw;str.indexof(raw;"\"body\"");str.len(raw));
-    let colonpos=str.indexof(after;":");
-    let valstart=str.indexof(str.slice(after;colonpos;str.len(after));"\"");
-    let fromquote=str.slice(after;colonpos + valstart + 1;str.len(after));
-    let endquote=str.indexof(fromquote;"\"");
-    body=str.slice(fromquote;0;endquote)
-  }el{};
-  let severity=mut."medium";
-  if(str.contains(raw;"\"critical\"")){
-    severity="critical"
-  }el{
-    if(str.contains(raw;"\"high\"")){
-      severity="high"
-    }el{
-      if(str.contains(raw;"\"low\"")){
-        severity="low"
-      }el{}
-    }
-  };
+  let d=draftobject(raw);
+  let title=jx.strvalue(d;"title";"");
+  let severity=jx.strvalue(d;"severity";"medium");
   let labels=mut.@();
-  if(str.contains(raw;"\"bug\"")){ labels=arr.push(labels;"bug") }el{};
-  if(str.contains(raw;"\"enhancement\"")){ labels=arr.push(labels;"enhancement") }el{};
-  if(str.contains(raw;"\"privacy\"")){ labels=arr.push(labels;"privacy") }el{};
-  if(str.contains(raw;"\"performance\"")){ labels=arr.push(labels;"performance") }el{};
-  if(str.contains(raw;"\"ux\"")){ labels=arr.push(labels;"ux") }el{};
-  let confidence=mut.0.5;
-  if(str.contains(raw;"\"confidence\"")){
-    let after=str.slice(raw;str.indexof(raw;"\"confidence\"");str.len(raw));
-    let colonpos=str.indexof(after;":");
-    let valregion=str.slice(after;colonpos + 1;colonpos + 10);
-    let trimmed=str.trim(valregion);
-    confidence=str.tof64(trimmed)
-  }el{};
+  let given=jx.strelems(d;"labels");
+  lp(let i=0;i<given.len;i=i+1){
+    if(allowedlabel(given.get(i))){ labels=labels.push(given.get(i)) }el{}
+  };
+  let shown=if(str.len(str.trim(title))>0){ title }el{ "Untitled issue" };
   <$draftresult{
-    title:title;
-    body:body;
+    title:shown;
+    body:jx.strvalue(d;"body";"");
     labels:labels;
-    severity:severity;
-    confidence:confidence
+    severity:severityof(severity);
+    confidence:confidenceof(d)
   }
 };
 
-f=draftrespok(r:i64;requestid:str):$draftresult{
+f=draftrespok(raw:str;requestid:str):$draftresult{
   log.info(
     str.concat("draft pipeline response received for request: ";requestid);
     "feedback.draft";
     requestid
   );
-  <parsedraftresponse(r.body)
+  <parsedraftresponse(raw)
 };
 
-f=draftrespfail(e:i64;requestid:str;userdescription:str):$draftresult{
+f=draftrespfail(requestid:str;userdescription:str):$draftresult{
   log.warn(
-    str.concat("draft pipeline request failed: ";e.message);
+    "draft pipeline request failed: no answer from /api/pipeline";
     "feedback.draft";
     requestid
   );
@@ -175,66 +136,32 @@ f=draftrespfail(e:i64;requestid:str;userdescription:str):$draftresult{
   }
 };
 
+(* VM1.6f. The request was `http.postheaders(http.client(url);"";...)`. The runtime reads
+   postheaders' first argument as a URL string, so nothing was sent (T-48) and every draft
+   came back "draft failed". reach.localpost sends it, to loke's own /api/pipeline, so the
+   draft prompt goes through the privacy pipeline like any other request.
+
+   localpost carries no headers, so the bearer token this used to build is not sent. loke's
+   /api/pipeline reads no Authorization header, so it was never needed; `apikey` is kept
+   only so draft's signature does not change. The prompt is escaped with jx.escape: it is
+   multi-line, and json.enc escapes only quote and backslash. *)
+f=draftat(ctx:$draftcontext;baseurl:str):$draftresult{
+  let raw=reach.localpost(baseurl;"/api/pipeline";"{\"text\":\(jx.escape(builddraftprompt(ctx))),\"request_id\":\(jx.escape(ctx.requestid)),\"fallback_reason\":\"task_requires_prose\",\"fallback_selected_by\":\"user\"}");
+  if(str.len(raw)==0){ <draftrespfail(ctx.requestid;ctx.userdescription) }el{};
+  <draftrespok(raw;ctx.requestid)
+};
+
 f=draft(ctx:$draftcontext;apikey:str):$draftresult{
-  let prompt=builddraftprompt(ctx);
-  let payload=str.concat(
-    str.concat(
-      str.concat(
-        str.concat(
-          "{\"prompt\":\"";
-          str.escapejson(prompt));
-        "\",\"request_id\":\"");
-      ctx.requestid);
-    "\"}");
-  let resp=http.post(
-    "http://127.0.0.1:11430/api/pipeline";
-    payload;
-    @(
-      http.header("Content-Type";"application/json");
-      http.header("Authorization";str.concat("Bearer ";apikey))
-    )
-  );
-  mt resp {
-    $ok:r draftrespok(r;ctx.requestid);
-    $err:e draftrespfail(e;ctx.requestid;ctx.userdescription)
-  }
+  <draftat(ctx;"http://127.0.0.1:11430")
 };
 
 f=formatpreview(draft:$draftresult):str{
-  let labelline=str.concat("Labels: ";arr.join(draft.labels;", "));
+  let labelline=str.concat("Labels: ";str.join(", ";draft.labels));
   let severityline=str.concat("Severity: ";draft.severity);
   let confidencepct=str.concat(
     str.fromint(str.toi32(str.fromf64(draft.confidence * 100.0)));
     "%"
   );
   let confidenceline=str.concat("Confidence: ";confidencepct);
-  let divider="---";
-  <str.concat(
-    str.concat(
-      str.concat(
-        str.concat(
-          str.concat(
-            str.concat(
-              str.concat(
-                str.concat(
-                  str.concat(
-                    str.concat(
-                      str.concat("# ";draft.title);
-                      "
-
-");
-                    draft.body);
-                  "
-
-");
-                divider);
-              "
-");
-            labelline);
-          "
-");
-        severityline);
-      "
-");
-    confidenceline)
+  <"# \(draft.title)\n\n\(draft.body)\n\n---\n\(labelline)\n\(severityline)\n\(confidenceline)"
 };

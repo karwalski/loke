@@ -1,15 +1,14 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.agents.registry;
 
 
 
-i=t:shared.types;
-i=at:core.agents.types;
-i=govuc:core.governance.usecases;
 i=str:std.str;
 i=log:shared.log;
+i=t:shared.types;
+i=at:core.agents.types;
 
 t=$agentregistry{
   agents:@$agentdef;
@@ -17,6 +16,13 @@ t=$agentregistry{
 };
 
 
+(* Declared i64!$lokeerr, not void!$lokeerr, and returns $ok(0).
+
+   toke lowers a `void!$err` success type to LLVM `void`, so any call site that binds
+   the result — a match arm, for instance — emits `alloca void` and clang rejects the
+   module with "void type only allowed for function results". Filed as T-5 in
+   docs/upstream/toke-issues.md, same family as T-1 ($ok(<bool>)): only an i64-width
+   success type survives the `!$err` lowering today. *)
 f=newregistry():$agentregistry{
   <$agentregistry{
     agents:@();
@@ -27,35 +33,39 @@ f=newregistry():$agentregistry{
 
 
 
-f=register(reg:$agentregistry;agent:i64):void!$lokeerr{
-  if(str.eq(agent.name;"")){
-    <$configerr("agent must have a name")
-  }el{
-    if(str.eq(agent.prompttemplate;"")){
-      <$configerr("agent must have a prompt template")
-    }el{
-      if(agent.maxcostperrun>10.0){
-        log.warn(str.concat("agent max_cost_per_run exceeds $10: ";agent.id);"agent_registry";agent.id)
-      }el{
-        log.info("cost ok";"agent_registry";agent.id)
-      };
-      reg.agents=@(reg.agents;agent);
-      log.info(str.concat("agent registered: ";agent.id);"agent_registry";agent.id);
-      <$ok(void)
-    }
-  }
+(* AG1.9. A refused registration returns the registry UNCHANGED, as $ok, and logs why. Its
+   $err arms could not be observed by any caller (T-18), and two of them were not even
+   wrapped in $err, so a caller would have read a $configerr as a registry. The observable
+   outcome is the count: `has` or `list` tells a caller whether it took. A duplicate id is
+   refused; it used to be registered a second time. *)
+f=register(reg:$agentregistry;agent:$agentdef):$agentregistry!$lokeerr{
+  if(str.eq(agent.name;"") || str.eq(agent.prompttemplate;"")){
+    log.warn(str.concat("agent registration refused, name and prompt template are required: ";agent.id);"agent_registry";agent.id);
+    <$ok(reg)
+  }el{};
+  if(has(reg;agent.id)){
+    log.warn(str.concat("agent registration refused, id already registered: ";agent.id);"agent_registry";agent.id);
+    <$ok(reg)
+  }el{};
+  if(agent.maxcostperrun>10.0){
+    log.warn(str.concat("agent max_cost_per_run exceeds $10: ";agent.id);"agent_registry";agent.id)
+  }el{};
+  log.info(str.concat("agent registered: ";agent.id);"agent_registry";agent.id);
+  <$ok($agentregistry{ agents:reg.agents.push(agent); runs:reg.runs })
 };
 
 
-f=find(reg:$agentregistry;id:str):i64!$lokeerr{
+f=find(reg:$agentregistry;id:str):$agentdef!$lokeerr{
   let count=reg.agents.len;
   let i=mut.0;
-  let agent=mut.str.arrayget(reg.agents;0);
+  (* F10.22: `.get` traps out of bounds where str.arrayget returned 0, so the empty-registry
+     read of index 0 and the loop's read of index `count` (one past the end) are gone. *)
+  let agent=mut.at.newagent("";"";"";"");
   lp(let lv=0;true;lv=lv){
-    if(i>count){
+    if(i>=count){
       <$configerr(str.concat("agent not found: ";id))
     }el{
-      agent=str.arrayget(reg.agents;i);
+      agent=reg.agents.get(i);
       if(str.eq(agent.id;id)){
         <agent
       }el{
@@ -66,16 +76,59 @@ f=find(reg:$agentregistry;id:str):i64!$lokeerr{
 };
 
 
-f=enable(reg:$agentregistry;id:str):void!$lokeerr{
+(* ── enable and disable reported success and changed nothing ──────────────────────
+   Both built `newagents` correctly — the loop above rebuilds the array with the one agent's
+   `enabled` flag flipped — and then threw it away:
+
+       reg.agents==newagents;          (* a COMPARISON, discarded *)
+       <$ok(0)
+
+   toke has no assignment to a struct field (T-26), and `==` where `=` was meant is a legal
+   expression statement. So the registry was never updated, and the function returned `$ok(0)`:
+   **it reported success for work it had not done.** `listenabled` then returned the same set it
+   always had, whatever anyone enabled.
+
+   Returning `$agentregistry` is the fix toke allows. The old `i64!$lokeerr` was doubly useless
+   here: it carried no updated registry, and its error side is a user-declared sum, whose
+   discriminant toke never reads (T-18) — so `$ok` versus `$configerr` could not be told apart
+   by any caller regardless. A not-found id now returns the registry UNCHANGED, and `has` is how
+   a caller asks first. That is the sentinel-plus-predicate idiom this codebase uses everywhere
+   T-18 forces it (`cache.ishit`, `rtr.isrouted`, `discovery.isserver`).
+
+   No cross-module callers of either function exist (checked), so nothing breaks. *)
+f=has(reg:$agentregistry;id:str):bool{
+  let found=mut.false;
+  lp(let i=0;i<reg.agents.len;i=i+1){
+    let a:$agentdef=reg.agents.get(i);
+    if(str.eq(a.id;id)){ found=true }el{}
+  };
+  <found
+};
+
+(* T12.3 — lookup by id that a caller can read. `find` returns an $agentdef through an
+   `i64!$lokeerr`, and toke takes the first arm of that match whatever the value is (T-18), so
+   none of its three callers can tell found from not found. `get` returns the agent itself, or
+   an agent with an EMPTY id when none matches; `has` is the predicate to ask first. *)
+f=get(reg:$agentregistry;id:str):$agentdef{
+  let result=mut.at.newagent("";"";"";"");
+  lp(let i=0;i<reg.agents.len;i=i+1){
+    let a:$agentdef=reg.agents.get(i);
+    if(str.eq(a.id;id)){ result=a }el{}
+  };
+  <result
+};
+
+
+f=enable(reg:$agentregistry;id:str):$agentregistry{
   let count=reg.agents.len;
   let i=mut.0;
   let found=mut.false;
   let newagents=mut.@();
   lp(let lv=0;true;lv=lv){
-    if(i>count){
+    if(i>=count){
       br
     }el{
-      let agent=str.arrayget(reg.agents;i);
+      let agent=reg.agents.get(i);
       if(str.eq(agent.id;id)){
         let updated=$agentdef{
           id:agent.id;
@@ -93,35 +146,34 @@ f=enable(reg:$agentregistry;id:str):void!$lokeerr{
           enabled:true;
           prompttemplate:agent.prompttemplate
         };
-        newagents=@(newagents;updated);
+        newagents=newagents.push(updated);
         found=true;
         i=i+1
       }el{
-        newagents=@(newagents;agent);
+        newagents=newagents.push(agent);
         i=i+1
       }
     }
   };
   if(found){
-    reg.agents=newagents;
-    log.info(str.concat("agent enabled: ";id);"agent_registry";id);
-    <$ok(void)
+    log.info(str.concat("agent enabled: ";id);"agent_registry";id)
   }el{
-    <$configerr(str.concat("agent not found: ";id))
-  }
+    log.warn(str.concat("agent not found, registry unchanged: ";id);"agent_registry";id)
+  };
+  <$agentregistry{ agents:newagents; runs:reg.runs }
 };
 
 
-f=disable(reg:$agentregistry;id:str):void!$lokeerr{
+f=disable(reg:$agentregistry;id:str):$agentregistry{
   let count=reg.agents.len;
   let i=mut.0;
   let found=mut.false;
   let newagents=mut.@();
   lp(let lv=0;true;lv=lv){
-    if(i>count){
+    if(i>=count){
       br
     }el{
-      let agent=str.arrayget(reg.agents;i);
+      let agent=reg.agents.get(i);
       if(str.eq(agent.id;id)){
         let updated=$agentdef{
           id:agent.id;
@@ -139,22 +191,21 @@ f=disable(reg:$agentregistry;id:str):void!$lokeerr{
           enabled:false;
           prompttemplate:agent.prompttemplate
         };
-        newagents=@(newagents;updated);
+        newagents=newagents.push(updated);
         found=true;
         i=i+1
       }el{
-        newagents=@(newagents;agent);
+        newagents=newagents.push(agent);
         i=i+1
       }
     }
   };
   if(found){
-    reg.agents=newagents;
-    log.info(str.concat("agent disabled: ";id);"agent_registry";id);
-    <$ok(void)
+    log.info(str.concat("agent disabled: ";id);"agent_registry";id)
   }el{
-    <$configerr(str.concat("agent not found: ";id))
-  }
+    log.warn(str.concat("agent not found, registry unchanged: ";id);"agent_registry";id)
+  };
+  <$agentregistry{ agents:newagents; runs:reg.runs }
 };
 
 
@@ -168,12 +219,12 @@ f=listenabled(reg:$agentregistry):@$agentdef{
   let count=reg.agents.len;
   let i=mut.0;
   lp(let lv=0;true;lv=lv){
-    if(i>count){
+    if(i>=count){
       br
     }el{
-      let agent=str.arrayget(reg.agents;i);
+      let agent=reg.agents.get(i);
       if(agent.enabled){
-        result=@(result;agent)
+        result=result.push(agent)
       }el{
         result=result
       };
@@ -184,8 +235,8 @@ f=listenabled(reg:$agentregistry):@$agentdef{
 };
 
 
-f=recordrun(reg:$agentregistry;run:i64):void{
-  reg.runs=@(reg.runs;run)
+f=recordrun(reg:$agentregistry;run:$agentrun):$agentregistry{
+  <$agentregistry{ agents:reg.agents; runs:reg.runs.push(run) }
 };
 
 
@@ -194,12 +245,12 @@ f=getruns(reg:$agentregistry;agentid:str):@$agentrun{
   let count=reg.runs.len;
   let i=mut.0;
   lp(let lv=0;true;lv=lv){
-    if(i>count){
+    if(i>=count){
       br
     }el{
-      let run=str.arrayget(reg.runs;i);
+      let run=reg.runs.get(i);
       if(str.eq(run.agentid;agentid)){
-        matched=@(matched;run)
+        matched=matched.push(run)
       }el{
         matched=matched
       };
@@ -209,13 +260,13 @@ f=getruns(reg:$agentregistry;agentid:str):@$agentrun{
   let reversed=mut.@();
   let mc=matched.len;
   let j=mut.mc;
-  lp(let lv=0;true;lv=lv){
-    if(j=0){
+  lp(let lv2=0;true;lv2=lv2){
+    if(j==0){
       br
     }el{
       j=j-1;
-      let run=str.arrayget(matched;j);
-      reversed=@(reversed;run)
+      let run=matched.get(j);
+      reversed=reversed.push(run)
     }
   };
   <reversed

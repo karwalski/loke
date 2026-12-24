@@ -1,53 +1,163 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=mcpbroker.registry;
-i=t:shared.types;
 i=log:shared.log;
-i=http:std.http;
+i=reach:shared.reachability;
 i=str:std.str;
 
-t=$serverentry{ name:str; host:str; port:i32; toolprefix:str; healthy:bool; lastchecked:i64 };
+t=$serverentry{ name:str; host:str; port:i32; toolprefix:str; healthy:bool; lastchecked:i64; tools:@str };
 t=$brokerregistry{ servers:@$serverentry };
 
 f=newregistry():$brokerregistry{
   <$brokerregistry{ servers:@() }
 };
 
+(* `.push` and the result assigned, not `.append`: arrays have no append, and push
+   returns the new array rather than mutating in place (T-24). *)
 f=register(reg:$brokerregistry;entry:$serverentry):$brokerregistry{
-  let updated=reg.servers.append(entry);
-  <$brokerregistry{ servers:updated }
+  <$brokerregistry{ servers:reg.servers.push(entry) }
 };
 
+(* Returns an entry with an empty name when no server claims the tool prefix.
+   isfound() below is the predicate to test that with — comparing the returned struct
+   against a freshly built empty one compares handles, not contents. *)
 f=findfortool(reg:$brokerregistry;toolname:str):$serverentry{
-  let result=$serverentry{name:"";host:"";port:0;toolprefix:"";healthy:false;lastchecked:0};
-  lp(let i=0;i<str.arraylen(reg.servers);i=i+1){ let s=str.arrayget(reg.servers;i); if(toolname.startswith(s.toolprefix)){result=s} };
+  let result=mut.noserver();
+  lp(let i=0;i<reg.servers.len;i=i+1){
+    let s=reg.servers.get(i);
+    if(str.startswith(toolname;s.toolprefix)){result=s}el{}
+  };
   <result
 };
 
-f=defaultservers():@$serverentry{
-  let toke=$serverentry{ name:"mcp-toke"; host:"localhost"; port:11435; toolprefix:"toke."; healthy:true; lastchecked:0 };
-  let memory=$serverentry{ name:"mcp-memory"; host:"localhost"; port:11437; toolprefix:"memory."; healthy:true; lastchecked:0 };
-  <@(toke;memory)
+f=noserver():$serverentry{
+  <$serverentry{name:"";host:"";port:0;toolprefix:"";healthy:false;lastchecked:0;tools:@()}
 };
 
-f=healthcheckok(r:i64):bool{
-  let healthy=r.status=200;
-  <healthy
+f=isfound(entry:$serverentry):bool{
+  <str.len(entry.name)>0
+};
+
+(* ── T11.2: lookup by name, status and tool lists ───────────────────────────────
+   Each update returns a new registry: toke cannot mutate the caller's value (T-24). An
+   unknown name leaves the registry unchanged, and getserver answers noserver(). *)
+f=getserver(reg:$brokerregistry;name:str):$serverentry{
+  let result=mut.noserver();
+  lp(let i=0;i<reg.servers.len;i=i+1){
+    let s=reg.servers.get(i);
+    if(str.eq(s.name;name)){result=s}el{}
+  };
+  <result
+};
+
+f=servercount(reg:$brokerregistry):i64{
+  <reg.servers.len as i64
+};
+
+f=withstatus(s:$serverentry;healthy:bool;checkedat:i64):$serverentry{
+  <$serverentry{name:s.name;host:s.host;port:s.port;toolprefix:s.toolprefix;healthy:healthy;lastchecked:checkedat;tools:s.tools}
+};
+
+f=withtools(s:$serverentry;tools:@str):$serverentry{
+  <$serverentry{name:s.name;host:s.host;port:s.port;toolprefix:s.toolprefix;healthy:s.healthy;lastchecked:s.lastchecked;tools:tools}
+};
+
+f=setstatus(reg:$brokerregistry;name:str;healthy:bool;checkedat:i64):$brokerregistry{
+  let out=mut.@();
+  lp(let i=0;i<reg.servers.len;i=i+1){
+    let s=reg.servers.get(i);
+    if(str.eq(s.name;name)){ out=out.push(withstatus(s;healthy;checkedat)) }el{ out=out.push(s) }
+  };
+  <$brokerregistry{ servers:out }
+};
+
+(* Tool names are stored as the server reports them, without the prefix. *)
+f=settools(reg:$brokerregistry;name:str;tools:@str):$brokerregistry{
+  let out=mut.@();
+  lp(let i=0;i<reg.servers.len;i=i+1){
+    let s=reg.servers.get(i);
+    if(str.eq(s.name;name)){ out=out.push(withtools(s;tools)) }el{ out=out.push(s) }
+  };
+  <$brokerregistry{ servers:out }
+};
+
+(* Every tool as a client calls it: the server's routing prefix, then the tool name. That
+   is the name findfortool routes, so every name listed here routes back to its server. *)
+f=listtools(reg:$brokerregistry):@str{
+  let out=mut.@();
+  lp(let i=0;i<reg.servers.len;i=i+1){
+    let s=reg.servers.get(i);
+    lp(let j=0;j<s.tools.len;j=j+1){
+      let tool:str=s.tools.get(j);
+      out=out.push(str.concat(s.toolprefix;tool))
+    }
+  };
+  <out
+};
+
+(* MK6.20. The defaults start UNHEALTHY, with lastchecked 0 meaning never checked. They were
+   healthy:true from this literal, though no loke process serves the memory MCP server and
+   mcp-toke's own binary is never linked, so a fresh broker listed both as healthy and
+   aggregateall asked them for tools. A server reads healthy only once probeall has had an
+   answer from it. *)
+f=defaultservers():@$serverentry{
+  <@($serverentry{ name:"mcp-toke"; host:"localhost"; port:11460; toolprefix:"toke."; healthy:false; lastchecked:0; tools:@() };$serverentry{ name:"mcp-memory"; host:"localhost"; port:11437; toolprefix:"memory."; healthy:false; lastchecked:0; tools:@() })
+};
+
+(* MK6.20. Every server's status set from one healthcheck each, stamped checkedat. *)
+f=probeall(reg:$brokerregistry;checkedat:i64):$brokerregistry{
+  let out=mut.reg;
+  lp(let i=0;i<reg.servers.len;i=i+1){
+    let s=reg.servers.get(i);
+    out=setstatus(out;s.name;healthcheck(s);checkedat)
+  };
+  <out
+};
+
+(* MK6.22. How long a server's status stands before a tools/list probes it again, and how long
+   one probe may take. The tools/list that probes waits for it, so with the two defaults for about
+   two seconds at most. *)
+f=probeintervalms():i64{
+  <10000
+};
+
+f=probeseconds():i64{
+  <1
+};
+
+(* MK6.22. As probeall, for the servers last checked probeintervalms or more before `now`; the
+   rest keep the status they have. A status stamped after `now` (the clock was set back) is old. *)
+f=probedue(reg:$brokerregistry;now:i64):$brokerregistry{
+  let out=mut.reg;
+  lp(let i=0;i<reg.servers.len;i=i+1){
+    let s=reg.servers.get(i);
+    if(now-s.lastchecked>=probeintervalms() || s.lastchecked>now){
+      out=setstatus(out;s.name;healthcheck(s);now)
+    }el{}
+  };
+  <out
 };
 
 f=healthcheckerr(name:str;e:str):bool{
-  log.warn(str.concat("health check failed for ";str.concat(name;str.concat(": ";e)));"registry";"health_check");
+  log.warn("health check failed for \(name): \(e)";"registry";"health_check");
   <false
 };
 
+(* VM1.6h. This matched the one-argument `http.get`, which answers the response BODY, and read
+   `.status` off it. Measured against scripts/lib/http_recorder.py: the GET /health arrived and
+   an answering server was reported unhealthy, because the "status" was the body's first
+   eight bytes read as an integer. No status is visible through that call; an answer with a
+   body is healthy. The GET goes through shared.reachability.localanswerswithin (T-15 probe
+   first, and MK6.22's bound), and only to an upstream on this machine, as the aggregator and proxy do (VM1.6f). *)
 f=healthcheck(entry:$serverentry):bool{
-  let url=str.concat("http://";str.concat(entry.host;str.concat(":";str.concat(str.fromint(entry.port);"/health"))));
-  let resp=http.get(url);
-  mt resp {
-    $ok:r healthcheckok(r);
-    $err:e healthcheckerr(entry.name;e)
-  }
+  let portstr=str.fromint(entry.port);
+  let base="http://\(entry.host):\(portstr)";
+  if(!reach.isloopbackurl(base)){
+    <healthcheckerr(entry.name;"not on this machine; not checked")
+  }el{};
+  if(reach.localanswerswithin(base;"/health";probeseconds())){ <true }el{};
+  <healthcheckerr(entry.name;"no answer from /health")
 };
 
 f=formatregistry(reg:$brokerregistry):str{
@@ -58,9 +168,9 @@ f=formatregistry(reg:$brokerregistry):str{
     let s=reg.servers.get(i);
     let status=mut."unhealthy";
     if(s.healthy){ status="healthy" }el{};
-    let hostport=str.concat(s.host;str.concat(":";str.fromint(s.port)));
-    let row=str.concat(s.name;str.concat(" | ";str.concat(hostport;str.concat(" | ";str.concat(s.toolprefix;str.concat(" | ";str.concat(status;"\n")))))));
+    let hostport="\(s.host):\(str.fromint(s.port))";
+    let row="\(s.name) | \(hostport) | \(s.toolprefix) | \(status)\n";
     rows=str.concat(rows;row)
   };
-  <str.concat(header;str.concat(sep;rows))
+  <"\(header)\(sep)\(rows)"
 };

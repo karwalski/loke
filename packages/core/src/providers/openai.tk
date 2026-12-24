@@ -1,19 +1,21 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.providers.openai;
 
 
 
-i=t:shared.types;
-i=pt:core.providers.types;
-i=http:std.http;
 i=json:std.json;
+i=jx:shared.jsonobj;
 i=str:std.str;
 i=log:shared.log;
+i=t:shared.types;
+i=pt:core.providers.types;
+i=tr:core.providers.transport;
+i=cost:core.providers.cost;
 
 t=$openaiclient{
-  config:i64
+  config:$providerconfig
 };
 
 
@@ -31,82 +33,152 @@ f=new(apikey:str):$openaiclient{
 
 
 
+(* ── Cost, in integer NANODOLLARS ────────────────────────────────────────────────
+   1 nanodollar = 1e-9 USD. Rates are exact integers at this scale — $3/Mtok is 3000
+   nanodollars per token — so the arithmetic below involves no floating point at all.
+
+   It was introduced because `calccost` returns a BARE f64, and at toke 0b0bc4e a bare f64
+   return was corrupted across a module boundary (T-20): `calccost` returned 0 or a denormal
+   to a caller in another module. toke 3.1.0 fixed that (B5); re-measured 2026-10-01 from
+   another module on core.providers.anthropic's identical pair, calccost("claude-sonnet-5";
+   150;42) is 0.00072 and calccostnano is 720000 (LS1.1h). The nano form stays because it is
+   exact: rates are whole nanodollars per token, so a total is an integer with no rounding,
+   which is what a sum of many requests needs.
+   `calccost` may now be called from any module.
+
+   LS1.1y (2026-12-22): the rates moved to core.providers.cost, the one cost table, and
+   browser/pages/api/pipeline.tk now costs the audit row and the risk tier from it.
+
+   Rates as of 2026-09; if they change, docs/metrics-baseline.md is the only place that
+   publishes derived figures. *)
+
+(* LS1.1y: the rates live in core.providers.cost, the one table every price in loke is read
+   from; this provider's calccostnano is that table's openai row. *)
+f=calccostnano(modelid:str;inputtokens:u32;outputtokens:u32):i64{
+  <cost.calccostnano($provider{$openai:0};modelid;inputtokens;outputtokens)
+};
+
+(* USD, from the exact nanodollar total. The division is the only floating-point step, and it
+   happens after the exact integer total, so the f64 carries no accumulated error of its own. *)
 f=calccost(modelid:str;inputtokens:u32;outputtokens:u32):f64{
-  let costin=mut.0.0000025;
-  if(str.contains(modelid;"gpt-4o-mini")){costin=0.00000015}el{};
-  let costout=mut.0.00001;
-  if(str.contains(modelid;"gpt-4o-mini")){costout=0.0000006}el{};
-  let inputcost=(inputtokens as f64)*costin;
-  let outputcost=(outputtokens as f64)*costout;
-  <inputcost+outputcost
+  <(calccostnano(modelid;inputtokens;outputtokens) as f64)/1000000000.0
 };
 
 
 
 
-f=complete(client:$openaiclient;req:i64):i64!$lokeerr{
-  let url="https://api.openai.com/v1/chat/completions";
+
+(* LS1.1j — completeplain is the form the dispatcher can act on. complete returns
+   $completionresponse!$lokeerr, whose error side is a user-declared sum, and toke takes
+   the FIRST arm of a match on such a result whatever the value is (T-18) — so no caller
+   could tell an answer from a failure, and reading a field off the mis-bound value
+   segfaults. The two inner matches below are on STDLIB results (std.http, std.json), which
+   DO discriminate correctly; that distinction is the whole design. *)
+f=completeplain(client:$openaiclient;req:$completionrequest):$completionresponse{
+  <completeplainat(client;req;tr.openaiurl())
+};
+
+(* F5.3. The exact body completeplainat sends, so a caller that records the octets it sends
+   (core.providers.dispatcher.requestbody) builds it with the same function. *)
+f=requestbody(req:$completionrequest):str{
+  (* `@(sys;req.messages)` is a two-element array literal — [message, array] — not a
+     prepend. The body sent to OpenAI carried the system message and then a nested
+     array where the conversation should have been, so the system prompt was never
+     applied and the turns never arrived. Built front-first instead. *)
   let messages=mut.req.messages;
-  if(str.len(req.systemprompt)=0){}el{
-    let sys=$chatmessage{role:"system";content:req.systemprompt};
-    messages=@(sys;req.messages)
+  if(str.len(req.systemprompt)==0){}el{
+    let withsys=mut.@($chatmessage{role:"system";content:req.systemprompt});
+    lp(let mi=0;mi<req.messages.len;mi=mi+1){
+      withsys=withsys.push(req.messages.get(mi))
+    };
+    messages=withsys
   };
-  let body=json.enc($jsonobj{
-    model:req.modelid;
-    messages:messages;
-    maxtokens:req.maxtokens
-  });
-  let authvalue=str.concat("Bearer ";client.config.apikey);
-  let headers=@(
-    $httpheader{key:"Authorization";value:authvalue};
-    $httpheader{key:"content-type";value:"application/json"}
-  );
-  let result=http.postheaders(url;body;headers);
-  mt result {
-    $httperr:e $err($networkerr(str.concat("openai complete: HTTP error — ";json.enc(e))));
-    $ok:raw openaiparseraw(raw)
+  (* pt.openaibody, not json.enc($jsonobj{...}) — see the note above pt.messagesjson. *)
+  <pt.openaibody(req.modelid;messages;req.maxtokens)
+};
+
+(* F5.11. Sent through core.providers.transport, URL-first; see the note on
+   anthropic.completeplainat. The old call, `http.postheaders(http.client(...);path;...)`
+   with an @$httpheader array, was measured to send nothing (T-48). *)
+f=completeplainat(client:$openaiclient;req:$completionrequest;url:str):$completionresponse{
+  let raw=tr.post(url;requestbody(req);tr.openaiheaders(client.config.apikey));
+  if(str.len(raw)==0){
+    <pt.nocompletion("openai complete: no response from the provider")
+  }el{};
+  let r=openaiparseplain(raw);
+  if(pt.iscompletion(r) && str.len(r.content)==0){
+    <pt.nocompletion("openai complete: the reply carried no completion text")
+  }el{};
+  <r
+};
+
+f=openaiparseplain(raw:str):$completionresponse{
+  <mt json.dec(raw) {
+    $ok:obj openaibuildobj(obj);
+    $jsonerr:e pt.nocompletion("openai complete: failed to parse response JSON")
   }
 };
 
-f=openaiparseraw(raw:str):i64!$lokeerr{
-  let parsed=json.dec(raw);
-  mt parsed {
-    $jsonerr:e $err($modelerr("openai complete: failed to parse response JSON"));
-    $ok:obj openaiparseobj(obj)
+(* Kept for callers that already match this result, delegating as
+   core.storage.audit.logevent does. New callers use completeplain and
+   core.providers.types.iscompletion. *)
+f=complete(client:$openaiclient;req:$completionrequest):$completionresponse!$lokeerr{
+  let resp=completeplain(client;req);
+  if(pt.iscompletion(resp)){
+    <$ok(resp)
+  }el{
+    <$err($networkerr(pt.completionerror(resp)))
   }
 };
 
-f=openaiparseobj(obj:i64):i64!$lokeerr{
-  let choices=json.getarr(obj;"choices");
-  let first=choices.get(0);
-  let message=json.str(first;"message");
-  let msgobj=json.dec(message);
-  let text=mt msgobj {
-    $jsonerr:e "";
-    $ok:m json.str(m;"content")
-  };
-  let usage=json.str(obj;"usage");
-  let usageobj=json.dec(usage);
-  let inputtokens=mt usageobj {
-    $jsonerr:e 0;
-    $ok:u json.i64(u;"prompt_tokens")
-  };
-  let outputtokens=mt usageobj {
-    $jsonerr:e 0;
-    $ok:u json.i64(u;"completion_tokens")
-  };
-  let modelout=json.str(obj;"model");
-  let cost=calccost(modelout;inputtokens;outputtokens);
+f=openaiparseraw(raw:str):$completionresponse!$lokeerr{
+  let parsed=openaiparseplain(raw);
+  if(pt.iscompletion(parsed)){
+    <$ok(parsed)
+  }el{
+    <$err($modelerr(pt.completionerror(parsed)))
+  }
+};
+
+(* `obj:$jsonval` — see the note on anthropic.buildresponse.
+
+   choices[0].message.content is TWO levels deep, which is one more than Anthropic's
+   content[0].text, and that is the whole reason every OpenAI completion returned empty
+   text. The old code read `message` with json.str — typed `str!JsonErr`, which refuses an
+   object — so the decode that followed always errored and `text` fell to "". Measured: a
+   well-formed gpt-4o response yielded content "".
+
+   jx.elem descends the array with the typed json.arr; jx.nestedstr then brace-matches the
+   `message` object out of that element. *)
+f=openaibuildobj(obj:$jsonval):$completionresponse{
+  let text=jx.nestedstr(jx.elem(obj;"choices";0);"message";"content";"");
+  (* jx.nestedi64, because std.json cannot read a nested value at all (T-32).
+     This used to be `json.str(obj;"usage")` then `json.dec` on the result. json.str is typed
+     `str!JsonErr` and refuses an object, so the decode always errored and both counts fell to
+     their 0 default. Measured: every hosted completion reported inputtokens 0, outputtokens 0
+     and therefore costusd 0.0 — and those three columns go into audit_log, which is
+     append-only and hash-chained over them, so the zeros are permanent once written and the
+     chain attests to them.
+     json.getval + json.i64 is NOT the fix: it segfaults. See shared/jsonobj.tkc.md for the
+     four routes that were measured and how this one works. *)
+  let inputtokens=jx.nestedi64(obj;"usage";"prompt_tokens";0) as u32;
+  let outputtokens=jx.nestedi64(obj;"usage";"completion_tokens";0) as u32;
+  let modelout=mt json.str(obj;"model"){$ok:okv okv;$err:errv ""};
   let resp=$completionresponse{
     content:text;
     modelid:modelout;
     inputtokens:inputtokens;
     outputtokens:outputtokens;
     finishreason:"stop";
-    costusd:cost
+    costusd:calccost(modelout;inputtokens;outputtokens)
   };
   log.info(str.concat("openai complete: ok model=";modelout);"openai";"");
   <resp
+};
+
+(* Kept: it never had a failure path of its own. *)
+f=openaiparseobj(obj:$jsonval):$completionresponse!$lokeerr{
+  <$ok(openaibuildobj(obj))
 };
 
 

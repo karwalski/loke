@@ -1,14 +1,14 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.governance.quota;
 
 
 i=db:std.db;
 i=str:std.str;
-i=log:shared.log;
 i=time:std.time;
-i=json:std.json;
+i=s:core.storage.db;
+i=au:core.storage.audit;
 
 t=$quotarule{
   id:str;
@@ -27,51 +27,24 @@ t=$quotastatus{
 };
 
 
-f=ensuretables(store:i64):bool{
-  let sqlrules="CREATE TABLE IF NOT EXISTS quota_rules (
-  id TEXT PRIMARY KEY,
-  scope TEXT NOT NULL,
-  limit_tokens INTEGER NOT NULL DEFAULT 0,
-  limit_cost_usd REAL NOT NULL DEFAULT 0.0,
-  period TEXT NOT NULL
-)";
-  let sqlusage="CREATE TABLE IF NOT EXISTS quota_usage (
-  id TEXT PRIMARY KEY,
-  rule_id TEXT NOT NULL,
-  scope TEXT NOT NULL,
-  period_key TEXT NOT NULL,
-  used_tokens INTEGER NOT NULL DEFAULT 0,
-  used_cost_usd REAL NOT NULL DEFAULT 0.0,
-  UNIQUE(rule_id, period_key)
-)";
-  mt db.execparams(store.conn;sqlrules;@()) {
-    $ok:v void;
-    $err:e false
-  };
-  mt db.execparams(store.conn;sqlusage;@()) {
-    $ok:v true;
-    $err:e false
-  }
+(* What a scope has used in the current period. ok is false when quota_usage could not be read,
+   which is not the same as nothing used (GA5.33). *)
+t=$quotaused{
+  tokens:i64;
+  cost:f32;
+  ok:bool
 };
 
-
-
-
-
-
+(* A period is a UTC day, ISO week or calendar month. *)
 f=periodkey(period:str):str{
-  if(period="daily"){
+  if(period=="daily"){
     <time.formatnow("%Y-%m-%d")
+  }el if(period=="weekly"){
+    <time.formatnow("%G-W%V")
+  }el if(period=="monthly"){
+    <time.formatnow("%Y-%m")
   }el{
-    if(period="weekly"){
-      <time.formatnow("%Y-W%V")
-    }el{
-      if(period="monthly"){
-        <time.formatnow("%Y-%m")
-      }el{
-        <"all-time"
-      }
-    }
+    <"all-time"
   }
 };
 
@@ -82,161 +55,353 @@ f=defaultrule(scope:str):$quotarule{
     id:"";
     scope:scope;
     limittokens:0;
-    limitcostusd:0.0;
+    limitcostusd:0.0 as f32;
     period:""
   }
 };
 
-f=parserulerows(rows:i64;scope:str):$quotarule{
-  if(rows.len=0){
+f=parserulerows(rows:@$dbrow;scope:str):$quotarule{
+  if(rows.len==0){
     <defaultrule(scope)
   }el{
-    let row=rows.get(0);
+    let row:$dbrow=rows.get(0);
     <$quotarule{
-      id:json.str(row;"id");
-      scope:json.str(row;"scope");
-      limittokens:json.i64(row;"limit_tokens");
-      limitcostusd:json.getfloat(row;"limit_cost_usd");
-      period:json.str(row;"period")
+      id:db.rowstr(row;"id");
+      scope:db.rowstr(row;"scope");
+      limittokens:db.rowi64(row;"limit_tokens");
+      limitcostusd:((s.rowf64hundredths(row;"limit_cost_usd") as f64) / 100.0) as f32;
+      period:db.rowstr(row;"period")
     }
   }
 };
 
+(* GA5.33. The rule read when quota_rules cannot be: both limits zero, so it blocks everything
+   (blocksall below), under an id no caller sets. *)
+f=unreadableid():str{
+  <"unreadable"
+};
+
+f=isunreadable(rule:$quotarule):bool{
+  <str.eq(rule.id;unreadableid())
+};
+
+f=unreadablerule(scope:str):$quotarule{
+  <$quotarule{id:unreadableid();scope:scope;limittokens:0;limitcostusd:0.0 as f32;period:""}
+};
+
+(* A failed rules query is "no rule" only when the table is known not to exist: a store no
+   quota was ever set in. *)
+f=norulestable():bool{
+  <mt db.many("SELECT name FROM sqlite_master WHERE type='table' AND name='quota_rules'";@()) {
+    $ok:rows rows.len==0;
+    $err:e false
+  }
+};
+
+f=ruleorunreadable(scope:str):$quotarule{
+  if(norulestable()){ <defaultrule(scope) }el{};
+  <unreadablerule(scope)
+};
+
 f=findrule(store:i64;scope:str):$quotarule{
-  mt db.queryparams(
-    store.conn;
-    "SELECT id,scope,limit_tokens,limit_cost_usd,period FROM quota_rules WHERE scope=? LIMIT 1";
-    @(scope)
-  ) {
+  if(store==0){ <unreadablerule(scope) }el{};
+  <mt db.many("SELECT id,scope,limit_tokens,limit_cost_usd,period FROM quota_rules WHERE scope=? ORDER BY id LIMIT 1";@(scope)) {
     $ok:rows parserulerows(rows;scope);
-    $err:e defaultrule(scope)
+    $err:e ruleorunreadable(scope)
   }
 };
 
 
 
 
-f=computequotastatusrow(row:i64;rule:$quotarule):$quotastatus{
-  let usedtokens=json.i64(row;"used_tokens");
-  let usedcost=json.getfloat(row;"used_cost_usd");
+(* GA5.23 — which way the quota fails, as the owner decided it (2026-12-22).
+
+   A rule whose limits are BOTH zero allows nothing: it is reported exceeded with 0%
+   remaining, and wouldexceed refuses every request against it. It used to mean
+   "unlimited", so a rule created by a form left blank allowed unbounded spend; the
+   project treats an unknown or empty control as closed everywhere else (the kill switch,
+   NC1.9's refusal when no detection layer ran). A rule with ONE limit set still limits
+   only that one: a token-only rule has limitcostusd 0 and is not a zero cost allowance.
+
+   A scope with NO rule stays unlimited (check, wouldexceed and findrule's empty-id
+   sentinel below). That is deliberate: a fresh installation has no rules at all, and
+   failing closed there would lock a user out of their own tool on first run. A caller that
+   wants every scope limited sets a rule for it. *)
+f=blocksall(rule:$quotarule):bool{
+  <(!(rule.limittokens>0)) && (!(rule.limitcostusd>0.0 as f32))
+};
+
+f=blockedstatus(rule:$quotarule;usedtokens:i64;usedcost:f32):$quotastatus{
+  <$quotastatus{
+    ruleid:rule.id;
+    usedtokens:usedtokens;
+    usedcost:usedcost;
+    remainingpct:0.0 as f32;
+    exceeded:true
+  }
+};
+
+f=statusfrom(rule:$quotarule;usedtokens:i64;usedcost:f32):$quotastatus{
+  if(blocksall(rule)){ <blockedstatus(rule;usedtokens;usedcost) }el{};
   let tokenpct=mut.100.0;
   if(rule.limittokens>0){
-    let usedf=str.tofloat(str.fromint(usedtokens));
-    let limitf=str.tofloat(str.fromint(rule.limittokens));
-    tokenpct=(1.0-(usedf/limitf))*100.0
+    tokenpct=(1.0-((mt str.tofloat(str.fromint(usedtokens)){$ok:okv okv;$err:errv 0.0})/(mt str.tofloat(str.fromint(rule.limittokens)){$ok:okv okv;$err:errv 0.0})))*100.0
   }el{};
   let costpct=mut.100.0;
   if(rule.limitcostusd>0.0 as f32){
-    costpct=((rule.limitcostusd-usedcost)/rule.limitcostusd)*100.0
+    costpct=(((rule.limitcostusd-usedcost)/rule.limitcostusd) as f64)*100.0
   }el{};
   let remainingpct=mut.costpct;
   if(tokenpct<costpct){ remainingpct=tokenpct }el{};
-  let exceeded=!(remainingpct>0.0);
   <$quotastatus{
     ruleid:rule.id;
     usedtokens:usedtokens;
     usedcost:usedcost;
     remainingpct:remainingpct;
-    exceeded:exceeded
+    exceeded:(!(remainingpct>0.0))
   }
 };
 
+f=usedfrom(rows:@$dbrow):$quotaused{
+  if(rows.len==0){ <$quotaused{tokens:0;cost:0.0 as f32;ok:true} }el{};
+  let row:$dbrow=rows.get(0);
+  <$quotaused{
+    tokens:db.rowi64(row;"used_tokens");
+    cost:((s.rowf64hundredths(row;"used_cost_usd") as f64) / 100.0) as f32;
+    ok:true
+  }
+};
+
+f=usedby(rule:$quotarule):$quotaused{
+  <usedin(rule;periodkey(rule.period))
+};
+
+(* check answers "is this scope over its quota NOW?" — the reading a dashboard wants. Its
+   `tokens` and `cost` parameters are not read: the status is the quota's current state.
+   A caller that wants to know whether a request may go ahead asks wouldexceed instead,
+   BEFORE spending (GA5.22). A rule or usage that cannot be read is reported exceeded. *)
 f=check(store:i64;scope:str;tokens:i64;cost:f32):$quotastatus{
+  (* No rule: unlimited, so a fresh installation is not locked out (GA5.23, above). *)
   let rule=findrule(store;scope);
-  if(rule.id=""){
+  if(rule.id==""){
     <$quotastatus{
       ruleid:"";
       usedtokens:0;
-      usedcost:0.0;
-      remainingpct:100.0;
+      usedcost:0.0 as f32;
+      remainingpct:100.0 as f32;
       exceeded:false
     }
   }el{
-    let pk=periodkey(rule.period);
-    mt db.queryoneparams(
-      store.conn;
-      "SELECT used_tokens,used_cost_usd FROM quota_usage WHERE rule_id=? AND period_key=? LIMIT 1";
-      @(rule.id;pk)
-    ) {
-      $ok:row computequotastatusrow(row;rule);
-      $err:e $quotastatus{
-          ruleid:rule.id;
-          usedtokens:0;
-          usedcost:0.0;
-          remainingpct:100.0;
-          exceeded:false
-        }
-    }
+    let u=usedby(rule);
+    if(!u.ok){ <blockedstatus(rule;0;0.0 as f32) }el{};
+    <statusfrom(rule;u.tokens;u.cost)
   }
 };
 
 
 
+
+(* GA5.22 — pre-authorisation. check could not do it: it discards the size of the request
+   it is asked about, so against a 1000-token quota with nothing recorded it answered a
+   5000-token request "not exceeded". The owner's decision (2026-12-22) was a second
+   function rather than a new meaning for check, because a dashboard asking "am I over?"
+   and a gate asking "would this take me over?" are both right to expect their own answer.
+
+   wouldexceed answers true when recording THIS request (tokens, cost) would take the scope
+   past a limit it has: usage + request > limit, per limit that is set. A request that
+   brings usage to exactly the limit is allowed — the thousandth token of a 1000-token
+   quota is the last one allowed — and from then on check reports the quota exceeded and
+   any further request of a token or a cent is refused here.
+
+   No usage row yet counts as zero used, so a first request is judged by its own size and
+   not waved through as "100% remaining". Cost is compared in whole cents, the precision
+   quota_usage keeps (core.storage.db.rowf64hundredths), so f32 rounding cannot decide a
+   boundary. A negative amount is not a request any caller makes honestly, and subtracting
+   it would make room for the next one, so it is refused.
+
+   GA5.33: a cost limit is not a reason to refuse a request that costs nothing, so a local
+   model still answers after hosted spending has passed the limit. And a rule or usage that
+   cannot be read refuses every request. *)
+f=centsof(cost:f32):i64{
+  <(((cost as f64)*100.0)+0.5) as i64
+};
+
+f=projectedover(rule:$quotarule;usedtokens:i64;usedcost:f32;tokens:i64;cost:f32):bool{
+  if(blocksall(rule)){ <true }el{};
+  if(rule.limittokens>0){
+    if((usedtokens+tokens)>rule.limittokens){ <true }el{}
+  }el{};
+  if(rule.limitcostusd>0.0 as f32 && cost>0.0 as f32){
+    if((centsof(usedcost)+centsof(cost))>centsof(rule.limitcostusd)){ <true }el{}
+  }el{};
+  <false
+};
+
+f=wouldexceed(store:i64;scope:str;tokens:i64;cost:f32):bool{
+  let rule=findrule(store;scope);
+  if(rule.id==""){ <false }el{};
+  if(tokens<0 || cost<0.0 as f32){ <true }el{};
+  let u=usedby(rule);
+  if(!u.ok){ <true }el{};
+  <projectedover(rule;u.tokens;u.cost;tokens;cost)
+};
+
+(* Adds to what a rule has used in a period. Cost is in nanodollars, whole numbers, so that a
+   reservation and its settlement cancel exactly. Never below zero. *)
+f=addusage(rule:$quotarule;pk:str;tokens:i64;nanos:i64):bool{
+  let id=str.randhex(16);
+  <mt db.exec("INSERT INTO quota_usage (id,rule_id,scope,period_key,used_tokens,used_cost_usd)
+     VALUES (?,?,?,?,CAST(? AS INTEGER),CAST(? AS INTEGER)/1000000000.0)
+     ON CONFLICT(rule_id,period_key) DO UPDATE SET
+       used_tokens=MAX(0,used_tokens+excluded.used_tokens),
+       used_cost_usd=MAX(0.0,used_cost_usd+excluded.used_cost_usd)";@(id;rule.id;rule.scope;pk;str.fromint(tokens);str.fromint(nanos))) {
+    $ok:v true;
+    $err:e false
+  }
+};
 
 f=recordusage(store:i64;scope:str;tokens:i64;cost:f32):bool{
   let rule=findrule(store;scope);
-  if(rule.id=""){
-    <false
-  }el{
-    let pk=periodkey(rule.period);
-    let id=str.randhex(16);
-    let tokenss=str.fromint(tokens);
-    let costs=str.fromfloat(cost);
-    mt db.execparams(
-      store.conn;
-      "INSERT INTO quota_usage (id,rule_id,scope,period_key,used_tokens,used_cost_usd)
-       VALUES (?,?,?,?,?,?)
-       ON CONFLICT(rule_id,period_key) DO UPDATE SET
-         used_tokens=used_tokens+excluded.used_tokens,
-         used_cost_usd=used_cost_usd+excluded.used_cost_usd";
-      @(id;rule.id;scope;pk;tokenss;costs)
-    ) {
-      $ok:v true;
-      $err:e false
-    }
+  if(rule.id=="" || isunreadable(rule)){ <false }el{};
+  <addusage(rule;periodkey(rule.period);tokens;(((cost as f64)*1000000000.0)+0.5) as i64)
+};
+
+(* GA5.37. Room for a request is reserved before it is sent and settled after it, so that a long
+   reply, or several requests at once, cannot pass the limit between one check and the next.
+
+   hold reads the rule and the usage and adds the request in one write transaction. It answers:
+     ""                    no rule, so nothing is reserved (GA5.23)
+     "held:<period>|<rule>"  reserved; settle takes this back
+     "over"                it would pass a limit, or the rule or usage could not be read
+     "busy"                the write lock or the write was not had
+   settle replaces what was reserved by what was used, in the period it was reserved in. A
+   process that dies between the two leaves its reservation counted until the period ends. *)
+f=nanosused(rule:$quotarule;pk:str):i64{
+  <s.scalari64("SELECT CAST(ROUND(used_cost_usd*1000000000) AS INTEGER) AS n FROM quota_usage WHERE rule_id=? AND period_key=? LIMIT 1";@(rule.id;pk);"n";0)
+};
+
+f=usedin(rule:$quotarule;pk:str):$quotaused{
+  <mt db.many("SELECT used_tokens,used_cost_usd FROM quota_usage WHERE rule_id=? AND period_key=? LIMIT 1";@(rule.id;pk)) {
+    $ok:rows usedfrom(rows);
+    $err:e $quotaused{tokens:0;cost:0.0 as f32;ok:false}
   }
 };
 
+f=holdover(rule:$quotarule;pk:str;tokens:i64;nanos:i64):bool{
+  if(isunreadable(rule) || blocksall(rule) || tokens<0 || nanos<0){ <true }el{};
+  let u=usedin(rule;pk);
+  if(!u.ok){ <true }el{};
+  if(rule.limittokens>0 && (u.tokens+tokens)>rule.limittokens){ <true }el{};
+  (* A request that costs nothing is not refused by a cost limit (GA5.33). *)
+  if(rule.limitcostusd>0.0 as f32 && nanos>0){
+    if((nanosused(rule;pk)+nanos)>(centsof(rule.limitcostusd)*10000000)){ <true }el{}
+  }el{};
+  <false
+};
 
+(* Inside the transaction hold opened, which it always closes. *)
+f=holdlocked(store:i64;scope:str;tokens:i64;nanos:i64):str{
+  let rule=findrule(store;scope);
+  if(rule.id==""){
+    au.endtx(false);
+    <""
+  }el{};
+  let pk=periodkey(rule.period);
+  if(holdover(rule;pk;tokens;nanos)){
+    au.endtx(false);
+    <"over"
+  }el{};
+  if(au.endtx(addusage(rule;pk;tokens;nanos))){ <"held:\(pk)|\(rule.id)" }el{};
+  <"busy"
+};
 
-f=setrule(store:i64;rule:$quotarule):bool{
-  let tokenss=str.fromint(rule.limittokens);
-  let costs=str.fromfloat(rule.limitcostusd);
-  mt db.execparams(
-    store.conn;
-    "INSERT INTO quota_rules (id,scope,limit_tokens,limit_cost_usd,period)
-     VALUES (?,?,?,?,?)
-     ON CONFLICT(id) DO UPDATE SET
-       scope=excluded.scope,
-       limit_tokens=excluded.limit_tokens,
-       limit_cost_usd=excluded.limit_cost_usd,
-       period=excluded.period";
-    @(rule.id;rule.scope;tokenss;costs;rule.period)
-  ) {
+f=hold(store:i64;scope:str;tokens:i64;nanos:i64):str{
+  let rule=findrule(store;scope);
+  if(rule.id==""){ <"" }el{};
+  if(isunreadable(rule)){ <"over" }el{};
+  let out=mut."busy";
+  lp(let i=0;i<au.appendattempts() && str.eq(out;"busy");i=i+1){
+    if(au.begintx()){ out=holdlocked(store;scope;tokens;nanos) }el{}
+  };
+  <out
+};
+
+f=isheld(held:str):bool{
+  <str.startswith(held;"held:")
+};
+
+f=settle(held:str;heldtokens:i64;heldnanos:i64;usedtokens:i64;usednanos:i64):bool{
+  if(!isheld(held)){ <true }el{};
+  let parts=str.split(str.trimprefix(held;"held:");"|");
+  if(parts.len!=2){ <false }el{};
+  <mt db.exec("UPDATE quota_usage SET used_tokens=MAX(0,used_tokens+CAST(? AS INTEGER)),
+     used_cost_usd=MAX(0.0,used_cost_usd+CAST(? AS INTEGER)/1000000000.0)
+     WHERE period_key=? AND rule_id=?";@(str.fromint(usedtokens-heldtokens);str.fromint(usednanos-heldnanos);parts.get(0);parts.get(1))) {
     $ok:v true;
     $err:e false
   }
 };
 
 
+
+(* The limit is written as whole cents: str.fromfloat keeps six significant digits, which
+   would round a limit of $12345.67. *)
+f=writerule(rule:$quotarule):bool{
+  <mt db.exec("INSERT INTO quota_rules (id,scope,limit_tokens,limit_cost_usd,period)
+     VALUES (?,?,?,CAST(? AS INTEGER)/100.0,?)
+     ON CONFLICT(id) DO UPDATE SET
+       scope=excluded.scope,
+       limit_tokens=excluded.limit_tokens,
+       limit_cost_usd=excluded.limit_cost_usd,
+       period=excluded.period";@(rule.id;rule.scope;str.fromint(rule.limittokens);str.fromint(centsof(rule.limitcostusd));rule.period)) {
+    $ok:v true;
+    $err:e false
+  }
+};
+
+
+f=deleterule(id:str):bool{
+  <mt db.exec("DELETE FROM quota_rules WHERE id=?";@(id)) {
+    $ok:v true;
+    $err:e false
+  }
+};
+
+(* GA5.33. A change of the quota is audited, as a kill-switch change is: quota_set or
+   quota_removed, with what it was set to in correlation_id. The change and its row are one
+   transaction, so a quota is not changed without a record of it. *)
+f=changerow(store:i64;eventtype:str;what:str):bool{
+  <au.insertbound(store;$auditevent{eventtype:eventtype;usecase:"";modelid:"";provider:"";sensitivity:"";risktier:"";tokensin:0 as u32;tokensout:0 as u32;costusd:0.0;durationms:0 as u32;correlationid:what};"")
+};
+
+f=setrule(store:i64;rule:$quotarule):bool{
+  if(!au.begintx()){ <false }el{};
+  if(!writerule(rule)){ <au.endtx(false) }el{};
+  <au.endtx(changerow(store;"quota_set";"quota:\(rule.id):\(rule.period):tokens=\(rule.limittokens):cents=\(centsof(rule.limitcostusd))"))
+};
+
+(* Removing a rule that is not there changes nothing, so it writes no row. *)
+f=removerule(store:i64;id:str):bool{
+  if(!au.begintx()){ <false }el{};
+  if(!deleterule(id)){ <au.endtx(false) }el{};
+  if(s.scalari64("SELECT changes() AS n";@();"n";0)==0){ <au.endtx(true) }el{};
+  <au.endtx(changerow(store;"quota_removed";"quota:\(id)"))
+};
+
 f=listrules(store:i64):@$quotarule{
-  let rows=mt db.queryparams(
-    store.conn;
-    "SELECT id,scope,limit_tokens,limit_cost_usd,period FROM quota_rules ORDER BY scope";
-    @()
-  ) {
+  let rows=mt db.many("SELECT id,scope,limit_tokens,limit_cost_usd,period FROM quota_rules ORDER BY scope";@()) {
     $ok:rows rows;
     $err:e @()
   };
   let rules=mut.@();
   lp(let qi=0;qi<rows.len;qi=qi+1){
-    let row=rows.get(qi);
+    let row:$dbrow=rows.get(qi);
     rules=rules.push($quotarule{
-      id:json.str(row;"id");
-      scope:json.str(row;"scope");
-      limittokens:json.i64(row;"limit_tokens");
-      limitcostusd:json.getfloat(row;"limit_cost_usd");
-      period:json.str(row;"period")
+      id:db.rowstr(row;"id");
+      scope:db.rowstr(row;"scope");
+      limittokens:db.rowi64(row;"limit_tokens");
+      limitcostusd:((s.rowf64hundredths(row;"limit_cost_usd") as f64) / 100.0) as f32;
+      period:db.rowstr(row;"period")
     })
   };
   <rules

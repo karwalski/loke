@@ -1,0 +1,347 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=core.audit.hoprecord;
+
+i=str:std.str;
+i=t:shared.types;
+i=log:shared.log;
+i=pipe:core.privacy.pipeline;
+i=policy:core.governance.policy;
+i=ptyp:core.privacy.pipelinetypes;
+i=sdb:core.storage.db;
+i=audit:core.storage.audit;
+i=dl:core.audit.disclosure;
+i=lmx:core.audit.layermetrics;
+i=mc:core.metrics.collector;
+i=tr:core.governance.trace;
+
+(* F5.3 - the per-hop record of a dispatch made by core.router.fallback.dispatchchain (`loke
+   ask`), written the way the browser request path (page.api.pipeline) writes its own, with
+   the same modules and no second mechanism:
+
+     before a hop sends   the disclosure reservation and its `llm_dispatch` audit row, in one
+                          transaction (core.audit.disclosure.reserveaudited, DA1.7, DA1.9). A
+                          hop whose reservation cannot be written is not sent.
+     after it answered    the completion and its `llm_request` audit row, in one transaction
+     or failed            (completeaudited), `llm_request_failed` when nothing usable came
+                          back; then its decision trace (GA5.5) and its metrics_raw row (DA1.3)
+     a refused hop        no disclosure row, because nothing left the process; an audit row,
+                          `kill_switch_refused` for the kill switch, `quota_exceeded`
+                          for the spending quota and `llm_request_refused` otherwise, and its decision trace
+
+   Each hop is its own dispatch with its own correlation id, as F5.3a set for the browser: the
+   request id for the first hop and `<id>-h<n>` for hop n (hopid), because one id is reserved
+   once. The audit rows bind the disclosure row's digest (DA1.10) and the run's per-layer
+   metrics (F3b.10, recordlayers, written on the request id before any audit row; a hop's
+   rows bind them through core.storage.audit.requestof).
+
+   What a row carries is what the browser's carries, from the same functions (entitysummary,
+   detectionlayers and risklabel, which page.api.pipeline calls): entity types and counts,
+   never a value; the sensitivity and risk tier as labels; the body's octet count, never the
+   body. The facts are taken from the privacy run once (factsof) and are the same for every
+   hop.
+
+   Custody is redacted-data with the check not run, as on the browser path (spec C1-C3): that
+   is what this path sends. The fallback selection (NC1.8) is the caller's: `loke ask` is a
+   user typing prose to a model, so it passes user_choice, selected by user. *)
+t=$hopfacts{
+  requestid:str;
+  usecase:str;
+  sensitivity:str;
+  risktier:str;
+  entitytypes:str;
+  entitiestotal:i64;
+  layers:str;
+  fallbackreason:str;
+  fallbackby:str;
+  sessionid:str;
+  (* F5.3c. The organisation policy's decision for the run, as the decision trace labels it,
+     and what became of an approval. factsof sets not_evaluated and not_applicable: the CLI
+     proxy and the MCP broker evaluate no policy, and their traces say so. `loke ask` evaluates
+     it (decide) and records it here (withpolicy), so every hop's trace carries it. *)
+  policy:str;
+  approval:str;
+  (* PL1.3. The surrogate scope and style the run's placeholders were assigned under, for the
+     disclosure row (spec 3.3). *)
+  surrogatescope:str;
+  surrogatestyle:str
+};
+
+(* The risk tier as a label. The browser path (page.api.pipeline) writes it with this too. *)
+f=risklabel(tier:$risktier):str{
+  <mt tier {
+    $low:v "low";
+    $medium:v "medium";
+    $high:v "high";
+    $critical:v "critical"
+  }
+};
+
+f=factsof(run:$pipelinerun;usecase:str;fbreason:str;fbby:str):$hopfacts{
+  let res:$piidetectionresult=run.result;
+  <$hopfacts{
+    requestid:run.requestid;
+    usecase:usecase;
+    sensitivity:t.senslabel(res.sensitivity);
+    risktier:risklabel(policy.classifyrisk(res.sensitivity;$risktier{$low:0};0.0));
+    entitytypes:entitysummary(res);
+    entitiestotal:run.totalentities as i64;
+    layers:detectionlayers(run);
+    fallbackreason:fbreason;
+    fallbackby:fbby;
+    sessionid:dl.nosession();
+    policy:"not_evaluated";
+    approval:"not_applicable";
+    surrogatescope:run.surrogatescope;
+    surrogatestyle:run.surrogatestyle
+  }
+};
+
+(* F5.3c. The organisation policy's decision for a run, made as page.api.pipeline.decide makes
+   it for the browser: core.governance.policy.evaluate over the run's sensitivity and the risk
+   tier classifyrisk gives it, for the caller's use case. *)
+f=decide(run:$pipelinerun;usecase:str):$policydecision{
+  let res:$piidetectionresult=run.result;
+  <policy.evaluate(policy.classifyrisk(res.sensitivity;$risktier{$low:0};0.0);res.sensitivity;"";usecase)
+};
+
+(* The decision as the decision trace labels it; page.api.pipeline.decisionlabel's words. *)
+f=decisionlabel(d:$policydecision):str{
+  <mt d {
+    $allow:m "allow";
+    $allowwithwarning:m "allow_with_warning";
+    $requireapproval:m "require_approval";
+    $deny:m "deny"
+  }
+};
+
+f=isdeny(d:$policydecision):bool{
+  <str.eq(decisionlabel(d);"deny")
+};
+
+f=isrequireapproval(d:$policydecision):bool{
+  <str.eq(decisionlabel(d);"require_approval")
+};
+
+f=policymessage(d:$policydecision):str{
+  <mt d {
+    $allow:m "";
+    $allowwithwarning:m m;
+    $requireapproval:m m;
+    $deny:m m
+  }
+};
+
+(* The facts with the policy's decision recorded, and what became of an approval. A decision
+   that lets the run proceed needs none. A decision requiring one is REFUSED by `loke ask`:
+   a terminal has no approval page and the command takes no approval (decided 2026-12-22), so
+   its outcome is refused_no_approval_on_cli, beside the browser's held_pending. *)
+f=withpolicy(hf:$hopfacts;d:$policydecision):$hopfacts{
+  <$hopfacts{requestid:hf.requestid;usecase:hf.usecase;sensitivity:hf.sensitivity;risktier:hf.risktier;entitytypes:hf.entitytypes;entitiestotal:hf.entitiestotal;layers:hf.layers;fallbackreason:hf.fallbackreason;fallbackby:hf.fallbackby;sessionid:hf.sessionid;policy:decisionlabel(d);approval:approvalfor(d);surrogatescope:hf.surrogatescope;surrogatestyle:hf.surrogatestyle}
+};
+
+f=approvalfor(d:$policydecision):str{
+  <mt d {
+    $allow:m "not_required";
+    $allowwithwarning:m "not_required";
+    $requireapproval:m "refused_no_approval_on_cli";
+    $deny:m "not_applicable"
+  }
+};
+
+(* hop i's correlation id. *)
+f=hopid(hf:$hopfacts;i:i64):str{
+  if(i==0){ <hf.requestid }el{};
+  <"\(hf.requestid)-h\(i)"
+};
+
+f=stagelabel(st:$pipelinestage):str{
+  <mt st {
+    $regexscan:v "regex";
+    $nerscan:v "ner";
+    $presidioscan:v "presidio";
+    $dedup:v "dedup";
+    $anonymise:v "anonymise";
+    $guardianinject:v "guardian";
+    $privacyfilterscan:v "privacy_filter";
+    $modelscan:v "model"
+  }
+};
+
+(* F3b.7. How a detection stage is named in detection_layers: a registered model by its layer
+   id (model:<id>, which holds no comma or semicolon), every other stage by its label. *)
+f=stagename(sr:$stageresult):str{
+  if(str.eq(stagelabel(sr.stage);"model")){ <sr.layer }el{};
+  <stagelabel(sr.stage)
+};
+
+f=isdetectionstage(label:str):bool{
+  <str.eq(label;"regex") || str.eq(label;"ner") || str.eq(label;"presidio") || str.eq(label;"privacy_filter") || str.eq(label;"model")
+};
+
+(* "scanned=regex;skipped=ner,presidio". The browser path writes it with this too. *)
+f=detectionlayers(run:$pipelinerun):str{
+  let scanned=mut.@();
+  let skipped=mut.@();
+  lp(let i=0;i<run.stages.len;i=i+1){
+    let sr:$stageresult=run.stages.get(i);
+    if(isdetectionstage(stagelabel(sr.stage))){
+      if(sr.skipped){ skipped=skipped.push(stagename(sr)) }el{ scanned=scanned.push(stagename(sr)) }
+    }el{}
+  };
+  <"scanned=\(str.join(",";scanned));skipped=\(str.join(",";skipped))"
+};
+
+f=containsstr(xs:@str;x:str):bool{
+  let found=mut.false;
+  lp(let i=0;i<xs.len;i=i+1){
+    if(str.eq(xs.get(i);x)){ found=true }el{}
+  };
+  <found
+};
+
+(* Types and counts, in first-seen order: "email:1,credit_card:2", or "none". Never a value. *)
+f=entitysummary(res:$piidetectionresult):str{
+  let all=mut.@();
+  let types=mut.@();
+  lp(let i=0;i<res.entities.len;i=i+1){
+    let e:$piientity=res.entities.get(i);
+    all=all.push(e.entitytype);
+    if(containsstr(types;e.entitytype)){}el{ types=types.push(e.entitytype) }
+  };
+  if(types.len==0){ <"none" }el{};
+  let parts=mut.@();
+  lp(let j=0;j<types.len;j=j+1){
+    let ty:str=types.get(j);
+    let n=mut.0;
+    lp(let k=0;k<all.len;k=k+1){
+      if(str.eq(all.get(k);ty)){ n=n+1 }el{}
+    };
+    parts=parts.push("\(ty):\(n)")
+  };
+  <str.join(",";parts)
+};
+
+f=event(hf:$hopfacts;cid:str;eventtype:str;provider:str;modelid:str;tin:i64;tout:i64;durationms:i64):$auditevent{
+  <$auditevent{
+    eventtype:eventtype;
+    usecase:hf.usecase;
+    modelid:modelid;
+    provider:provider;
+    sensitivity:hf.sensitivity;
+    risktier:hf.risktier;
+    tokensin:tin as u32;
+    tokensout:tout as u32;
+    costusd:0.0;
+    durationms:durationms as u32;
+    correlationid:cid
+  }
+};
+
+(* F3b.10. The run's per-layer metrics, on the request id, before any audit row, so every
+   audit row on that id binds them. Not written is logged and not refused, as on the browser
+   path: the metrics describe the filter, they are not part of it. *)
+f=recordlayers(store:i64;run:$pipelinerun):bool{
+  if(store==0){ <false }el{};
+  let ok=lmx.record(run.requestid;run.layermetrics;run.consensus;run.vetoedby;run.resolved;run.voters;run.routingnotes);
+  if(ok){}el{
+    log.warn("per-layer privacy metrics were not recorded for this request";"audit.hoprecord";run.requestid)
+  };
+  <ok
+};
+
+(* The reservation, immediately before transport. `body` is the exact string about to be sent
+   and `question` the user's text as it appears in it, JSON-escaped, quotes excluded: the two
+   octet counts the record carries (spec 5.3). False means the hop must not be sent. *)
+f=reserve(store:i64;hf:$hopfacts;cid:str;provider:str;providerclass:str;modelid:str;host:str;bodybytes:i64;questionbytes:i64):bool{
+  if(store==0){ <false }el{};
+  <dl.reserveredacted(event(hf;cid;"llm_dispatch";provider;modelid;0;0;0);cid;hf.sessionid;providerclass;"";host;bodybytes;questionbytes;hf.entitytypes;hf.entitiestotal;hf.layers;hf.fallbackreason;hf.fallbackby;hf.surrogatescope;hf.surrogatestyle;store)
+};
+
+(* The decision trace, which stores the decision and never the text (core.governance.trace).
+   The policy decision and approval outcome are the facts' (F5.3c): `loke ask`'s decision, or
+   not_evaluated and not_applicable for a caller that evaluates none. *)
+f=trace(store:i64;hf:$hopfacts;cid:str;outcome:str;provider:str;modelid:str;durationms:i64;ksstate:str):bool{
+  if(store==0){ <false }el{};
+  let t0=tr.newtrace(cid;cid;"");
+  let t1=mut.t0;
+  if(hf.entitiestotal>0){ t1=tr.recordpii(t0;hf.entitytypes) }el{};
+  <tr.persist(tr.complete(tr.recordrouting(tr.recordpolicy(t1;hf.policy;hf.risktier);modelid;provider);durationms as u32);$assessorfields{outcome:outcome;detectionlayers:hf.layers;approvaloutcome:hf.approval;killswitchstate:ksstate})
+};
+
+f=islocalprovider(provider:str):bool{
+  <str.eq(provider;"ollama") || str.eq(provider;"local")
+};
+
+(* DA1.3 - one metrics_raw row per hop that sent, answered or not. *)
+f=metric(hf:$hopfacts;cid:str;provider:str;modelid:str;tin:i64;tout:i64;cost:f64):bool{
+  let n=hf.entitiestotal;
+  let ok=mc.insert($metricevent{requestid:cid;timestamp:str.fromint(t.nowi64());tokensbefore:tin;tokensafter:tin;tokenssaved:0;tokensout:tout;costbeforeusd:cost;costafterusd:cost;costsavedusd:0.0;piientitiesfound:n;piientitiesblocked:n;routedlocal:islocalprovider(provider);cachehit:false;modelid:modelid;providerid:provider;savingsbystage:"optimiser=none;reason=not_on_this_path"});
+  if(ok){}el{
+    log.warn("metrics row was not written for this dispatch";"audit.hoprecord";cid)
+  };
+  <ok
+};
+
+(* The outcome of a hop that sent: the completion and its audit row in one transaction, then
+   the trace and the metrics row. Returns whether the audit row was written. *)
+f=outcome(store:i64;hf:$hopfacts;cid:str;ok:bool;provider:str;modelid:str;responsebytes:i64;tin:i64;tout:i64;elapsed:i64;cost:f64):bool{
+  if(store==0){ <false }el{};
+  let eventtype=mut."llm_request_failed";
+  if(ok){ eventtype="llm_request" }el{};
+  if(dl.completeaudited(cid;ok;responsebytes;tin;tout;elapsed;store;event(hf;cid;eventtype;provider;modelid;tin;tout;elapsed))){}el{
+    log.warn("disclosure record was not completed with its audit row for this dispatch";"audit.hoprecord";cid)
+  };
+  trace(store;hf;cid;eventtype;provider;modelid;elapsed;"disengaged");
+  metric(hf;cid;provider;modelid;tin;tout;cost);
+  <sdb.scalari64("SELECT COUNT() AS n FROM audit_log WHERE correlation_id=? AND event_type=?";@(cid;eventtype);"n";0)>0
+};
+
+(* A hop refused before it sent. `code` is why: kill_switch, quota, not_permitted, no_client or
+   unrecorded. Nothing was sent, so there is no disclosure row. *)
+f=refused(store:i64;hf:$hopfacts;cid:str;code:str;provider:str;modelid:str;elapsed:i64):bool{
+  if(store==0){ <false }el{};
+  let eventtype=mut."llm_request_refused";
+  let ksstate=mut."disengaged";
+  if(str.eq(code;"kill_switch")){ eventtype="kill_switch_refused"; ksstate="engaged" }el{};
+  if(str.eq(code;"quota")){ eventtype="quota_exceeded" }el{};
+  let ok=audit.insertevent(store;event(hf;cid;eventtype;provider;modelid;0;0;elapsed));
+  trace(store;hf;cid;eventtype;provider;modelid;elapsed;ksstate);
+  <ok
+};
+
+(* F3b.8 (4). What the organisation policy did to the run, audited as page.api.pipeline's
+   orgpolicyaudit audits it: org_policy_violation when it refused the run, and
+   org_policy_override when it overrode the configuration, on the request id, so the trail of
+   every caller (loke ask, the CLI proxy, the MCP broker) shows which requests the policy acted
+   on. The row has no field for text; what the policy did is in the governance alert and
+   loke.log. True when every row due was written. *)
+f=orgpolicyaudit(store:i64;hf:$hopfacts;run:$pipelinerun):bool{
+  if(store==0){ <false }el{};
+  let refused=mut.true;
+  let overridden=mut.true;
+  if(str.len(run.policyerror)>0){ refused=audit.insertevent(store;event(hf;hf.requestid;"org_policy_violation";"none";"none";0;0;0)) }el{};
+  if(run.policynotes.len>0){ overridden=audit.insertevent(store;event(hf;hf.requestid;"org_policy_override";"none";"none";0;0;0)) }el{};
+  <refused && overridden
+};
+
+(* F3b.10. A run the privacy filter refused is audited as privacy_refused, on the request id,
+   as the browser path audits it. *)
+f=privacyrefused(store:i64;hf:$hopfacts):bool{
+  if(store==0){ <false }el{};
+  let ok=audit.insertevent(store;event(hf;hf.requestid;"privacy_refused";"none";"none";0;0;0));
+  trace(store;hf;hf.requestid;"privacy_refused";"none";"none";0;"disengaged");
+  <ok
+};
+
+(* F5.3c. A run the organisation policy did not let proceed, audited as the browser audits it:
+   policy_deny for a deny, policy_require_approval for a decision that needs an approval, on
+   the request id, with its decision trace. Nothing was sent, so there is no disclosure row.
+   True when the audit row was written. *)
+f=policyrefused(store:i64;hf:$hopfacts;eventtype:str):bool{
+  if(store==0){ <false }el{};
+  let ok=audit.insertevent(store;event(hf;hf.requestid;eventtype;"none";"none";0;0;0));
+  trace(store;hf;hf.requestid;eventtype;"none";"none";0;"disengaged");
+  <ok
+};

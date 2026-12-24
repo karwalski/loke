@@ -1,0 +1,165 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=test.moke.panellog;
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=os:std.os;
+i=args:std.args;
+i=process:std.process;
+i=pl:moke.panellog;
+
+(* MK6.18: moke.panellog rotates each panel log at a size cap, under a lock, and keeps a count of
+   what rotation discarded so a total survives it. Run against the production module under the
+   throwaway HOME run_tests gives every test.
+
+   The concurrent part is real concurrency: the test runs copies of its own binary as writer
+   processes ("writer <id>"), each appending numbered lines to one log with a cap small enough
+   that the log rotates every few lines, so appends from other processes land while a rotation
+   is under way. A lost line, a line counted twice, or a rotation clobbered by another shows as
+   a writer whose kept lines are not the unbroken tail of its sequence, or a total that is not
+   the number of lines written. *)
+
+f=writers():i64{ <4 };
+f=perwriter():i64{ <150 };
+f=smallcap():i64{ <600 };
+
+(* A zero reads as a parse error (T-33), which is why the fallback is 0. *)
+f=intof(s:str):i64{
+  <mt str.toint(s) {
+    $ok:v v;
+    $parseerr:e 0
+  }
+};
+
+f=writer(id:str):i64{
+  let bad=mut.0;
+  lp(let n=0;n<perwriter();n=n+1){
+    if(!pl.appendcapped("conc";"W\(id)\t\(n)\tpadding-to-make-the-line-longer";smallcap())){ bad=bad+1 }el{}
+  };
+  <bad
+};
+
+(* The sequence numbers kept for writer `id`, in file order. *)
+f=keptseqs(lines:@str;id:str):@i64{
+  let key="W\(id)";
+  let out=mut.@();
+  lp(let i=0;i<lines.len;i=i+1){
+    let fields=str.split(lines.get(i);"\t");
+    if(fields.len==3){
+      if(str.eq(fields.get(0);key)){ out=out.push(intof(fields.get(1))) }el{}
+    }el{}
+  };
+  <out
+};
+
+f=sizeof(p:str):i64{
+  <mt file.size(p) {
+    $ok:v v;
+    $err:e 0-1
+  }
+};
+
+f=check(ok:bool;msg:str):i64{
+  if(t.assert(ok;msg)){ <0 }el{ <1 }
+};
+
+f=main():i64{
+  let mode=mt args.get(1 as u64) {
+    $ok:v v;
+    $argserr:e ""
+  };
+  if(str.eq(mode;"writer")){
+    let wid=mt args.get(2 as u64) {
+      $ok:v v;
+      $argserr:e "x"
+    };
+    <writer(wid)
+  }el{};
+
+  let fail=mut.0;
+
+  (* ── One process: rotation, the two generations, the counts ─────────────────── *)
+  let line="0\tabcdefghij";
+  lp(let n=0;n<10;n=n+1){
+    let ok=pl.appendcapped("solo";line;40);
+    if(!ok){ fail=fail+1 }el{}
+  };
+  let h=pl.history("solo");
+  fail=fail+check(pl.total(h)==10;"the total counts every line appended, discarded or kept (got \(pl.total(h)))");
+  fail=fail+check(h.lines.len<10;"the log has been rotated: fewer than all ten lines are kept (kept \(h.lines.len))");
+  fail=fail+check(h.lines.len>=3;"and both generations are read: at least a full one is kept (kept \(h.lines.len))");
+  fail=fail+check(pl.droppedfor(h;"0")+(h.lines.len as i64)==10;"the discarded lines are counted under their key, 0");
+  fail=fail+check(pl.droppedfor(h;"1")==0;"and not under a key no line had");
+  let cursize=sizeof(pl.path("solo"));
+  let prevsize=sizeof(pl.prevpath("solo"));
+  fail=fail+check(cursize<=40;"the current generation is within the cap (\(cursize) bytes)");
+  fail=fail+check(prevsize<=40;"and so is the previous one (\(prevsize) bytes)");
+  fail=fail+check(!file.exists(pl.lockpath("solo"));"no lock is left behind");
+
+  (* A line with no tab, like the MCP panels' JSON, counts under "*". *)
+  lp(let n=0;n<10;n=n+1){
+    let ok=pl.appendcapped("json";"{\"tool\":\"anonymise\"}";50);
+    if(!ok){ fail=fail+1 }el{}
+  };
+  let hj=pl.history("json");
+  fail=fail+check(pl.total(hj)==10;"an untabbed log's total survives rotation (got \(pl.total(hj)))");
+  fail=fail+check(pl.droppedfor(hj;"*")>0;"and its discarded lines count under *");
+  fail=fail+check(pl.last(hj.lines;2).len==2;"last() still gives the newest lines");
+
+  (* Below the cap nothing rotates, and an absent log is empty. *)
+  let small=pl.append("tiny";"0\tx");
+  let ht=pl.history("tiny");
+  fail=fail+check(small && ht.lines.len==1 && pl.total(ht)==1 && !file.exists(pl.prevpath("tiny"));"under the cap a log is one generation and is not rotated");
+  fail=fail+check(pl.history("none").lines.len==0 && pl.total(pl.history("none"))==0;"a log never written is empty, total 0");
+
+  (* A lock left by a dead worker is taken as stale, not waited on for ever. *)
+  let made=os.mkdir(pl.lockpath("stale");448);
+  let stalok=pl.appendcapped("stale";"0\tafter a stale lock";1000);
+  fail=fail+check(made==0 && stalok && pl.lines("stale").len==1;"an append behind a stale lock still lands");
+  fail=fail+check(!file.exists(pl.lockpath("stale"));"and the stale lock is gone afterwards");
+
+  (* ── Concurrent writers across many rotations ───────────────────────────── *)
+  let self=mt args.get(0 as u64) {
+    $ok:v v;
+    $argserr:e ""
+  };
+  let handles=mut.@();
+  lp(let w=0;w<writers();w=w+1){
+    let hw=mt process.spawn(@(self;"writer";str.fromint(w))) {
+      $ok:p p;
+      $err:e 0
+    };
+    handles=handles.push(hw)
+  };
+  let exits=mut.0;
+  lp(let w=0;w<handles.len;w=w+1){
+    let hw=handles.get(w);
+    if(hw!=0){ exits=exits+(process.wait(hw) as i64) }el{ exits=exits+100 }
+  };
+  fail=fail+check(exits==0;"every writer process started and every append reported success (sum of exits \(exits))");
+  let hc=pl.history("conc");
+  let written=writers()*perwriter();
+  fail=fail+check(pl.total(hc)==written;"no line lost or counted twice: the total is every line written (\(pl.total(hc)) of \(written))");
+  fail=fail+check(pl.total(hc)>(hc.lines.len as i64);"the log was rotated while the writers ran");
+  lp(let w=0;w<writers();w=w+1){
+    let id=str.fromint(w);
+    let seqs=keptseqs(hc.lines;id);
+    let dropped=pl.droppedfor(hc;"W\(id)");
+    fail=fail+check(dropped+(seqs.len as i64)==perwriter();"writer \(id): discarded plus kept is every line it wrote (\(dropped) + \(seqs.len))");
+    let tail=mut.true;
+    lp(let k=0;k<seqs.len;k=k+1){
+      if(seqs.get(k)!=dropped+k){ tail=false }el{}
+    };
+    fail=fail+check(tail;"writer \(id): its kept lines are the unbroken tail of its sequence, in order");
+  };
+  let alllines=mut.true;
+  lp(let i=0;i<hc.lines.len;i=i+1){
+    if(str.split(hc.lines.get(i);"\t").len!=3){ alllines=false }el{}
+  };
+  fail=fail+check(alllines;"every kept line is whole: no two appends interleaved");
+  fail=fail+check(sizeof(pl.path("conc"))<=smallcap() && sizeof(pl.prevpath("conc"))<=smallcap();"both generations stay within the cap");
+  fail=fail+check(!file.exists(pl.lockpath("conc"));"and no lock is left behind");
+  <fail
+};

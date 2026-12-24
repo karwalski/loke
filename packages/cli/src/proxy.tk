@@ -1,24 +1,41 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=cli.proxy;
 
 i=t:shared.types;
 i=log:shared.log;
 i=out:cli.output;
-i=net:std.net;
 i=http:std.http;
 i=json:std.json;
+i=jx:shared.jsonobj;
 i=pipe:core.privacy.pipeline;
-i=disp:providers.dispatcher;
+i=ph:core.privacy.placeholder;
+i=ptypes:core.providers.types;
+i=router:core.router.router;
+i=disp:core.providers.dispatcher;
 i=cfg:shared.config;
+i=argv:std.args;
+i=ks:core.governance.killswitch;
+i=sdb:core.storage.db;
 i=str:std.str;
+i=hr:core.audit.hoprecord;
+i=fb:core.router.fallback;
+i=sg:core.governance.spendgate;
+i=org:shared.origin;
+i=hup:shared.hangup;
 
 t=$proxyconfig{
   port:i32;
   targettool:str;
   verbose:bool;
   dryrun:bool
+};
+
+(* An answer: the HTTP status and the body. *)
+t=$proxyanswer{
+  status:i64;
+  body:str
 };
 
 t=$proxysession{
@@ -30,6 +47,11 @@ t=$proxysession{
   startedat:i64
 };
 
+(* json.decode, not json.parse. `json.parse` mangles to tk_json_parse_w, which does
+   not exist; the linker binds it to tk_json_parse — an unrelated runtime helper that
+   parses an int array, a boolean or a number and returns an int64, not a Json*. So
+   every json.parse in this repository returned garbage that json.getopt and json.str
+   then read as a document, silently. Filed as T-17 in docs/upstream/toke-issues.md. *)
 f=defaultconfig(tool:str):$proxyconfig{
   <$proxyconfig{
     port:11431;
@@ -39,33 +61,34 @@ f=defaultconfig(tool:str):$proxyconfig{
   }
 };
 
+(* Every option assignment here was a `let` inside a branch, which declares a new
+   branch-local binding rather than assigning — so `loke proxy --port 9000 --verbose`
+   returned the defaults for all four fields. `let i=i+1` did the same to the cursor,
+   so the loop never advanced and never terminated either. toke also emits invalid IR
+   for a shadowing let, so this would have broken the link the moment packages/cli
+   entered the build (F10.23). See docs/upstream/toke-issues.md T-6. *)
 f=parseopts(args:@str):$proxyconfig{
-  let port=11431;
-  let tool="";
-  let verbose=false;
-  let dryrun=false;
-  let i=0;
-  lp(let lv=0;i<str.len(args);lv=lv){
+  let port=mut.11431;
+  let tool=mut."";
+  let verbose=mut.false;
+  let dryrun=mut.false;
+  let i=mut.0;
+  lp(let lv=0;i<args.len;lv=lv){
     let arg=args.get(i);
     if(str.eq(arg;"--port")){
-      let i=i+1;
-      if(i<str.len(args)){
-        let port=str.toint(args.get(i))
-      }
-    }el{
-      if(str.eq(arg;"--verbose")){
-        let verbose=true
-      }el{
-        if(str.eq(arg;"--dry-run")){
-          let dryrun=true
-        }el{
-          if(str.len(tool)<1){
-            let tool=arg
-          }
-        }
-      }
-    };
-    let i=i+1
+      i=i+1;
+      if(i<args.len){
+        (* F10.57: a --port that is not a number keeps the default; it used to become 0. *)
+        port=mt str.toint(args.get(i)){$ok:okv okv;$err:errv port}
+      }el{}
+    }el if(str.eq(arg;"--verbose")){
+      verbose=true
+    }el if(str.eq(arg;"--dry-run")){
+      dryrun=true
+    }el if(str.len(tool)<1){
+      tool=arg
+    }el{};
+    i=i+1
   };
   <$proxyconfig{
     port:port;
@@ -75,200 +98,403 @@ f=parseopts(args:@str):$proxyconfig{
   }
 };
 
-f=handlerequest(reqbody:str;session:$proxysession;cfg:$proxyconfig;pipecfg:i64):str{
+
+(* Rewritten against the interfaces the core modules export (F10.23d/GA1.2).
+
+   This function is the redact-and-forward path in its shortest honest form, and
+   nothing here had ever compiled. The legacy body called pipe.run with two arguments
+   when it takes three, matched its plain $pipelinerun return as if it were a result,
+   read piperesult.entitycount / .anonymised / .mapping (the real fields are
+   totalentities and result.{anonymised,entities}), called the nonexistent
+   pipe.defaultconfig, pipe.restore, disp.forward, json.setstr, json.tostr and
+   json.arrtostr, and matched json.decode twice with the second match's $err arm
+   reading the first arm's binding.
+
+   Restoration is core.privacy.placeholder.restore over a map built from the entities
+   the filter found — this call site and mcpbroker.proxy are the only two in the
+   repository, and both were in never-compiled trees. *)
+(* F3.9. The dispatcher is built from config.toml's providers.ollama_url, as `loke ask` builds
+   it. This used to pass "" for the Ollama address, so a request routed to the local model went
+   nowhere whatever the configuration said. *)
+f=handlerequest(reqbody:str;cfg:$proxyconfig;pipecfg:$pipelineconfig;store:i64;ollamaurl:str):str{
+  <handlerequestwith(reqbody;cfg;pipecfg;store;disp.new(disp.getapikeys();ollamaurl))
+};
+
+(* G1.6. The kill switch is asked first, before the request is read or scanned, as the
+   browser path asks it: the global switch, the target's provider and the "cli-proxy" use
+   case each refuse, and so does a store of 0 (ks.isblocked fails closed). `d` is the
+   dispatcher, a recorder's in tests. *)
+f=refusedbyswitch(store:i64;provider:str):str{
+  let why=ks.refusalmessage(store;provider;"cli-proxy");
+  <"{\"error\":\"kill_switch\",\"message\":\(jx.escape(why))}"
+};
+
+f=handlerequestwith(reqbody:str;cfg:$proxyconfig;pipecfg:$pipelineconfig;store:i64;d:$dispatcher):str{
+  let a=answerwith(reqbody;cfg;pipecfg;store;d);
+  <a.body
+};
+
+f=ok(body:str):$proxyanswer{
+  <$proxyanswer{status:200;body:body}
+};
+
+f=answerwith(reqbody:str;cfg:$proxyconfig;pipecfg:$pipelineconfig;store:i64;d:$dispatcher):$proxyanswer{
   let cid=log.newcorrelationid();
-  let parseresult=json.parse(reqbody);
-  let parseok=mt parseresult {
-    $ok:v true;
-    $err:e false
-  };
-  if(parseok=false){
-    log.error("proxy: failed to parse request body";"proxy";cid);
-    <"{\"error\":\"invalid request body\"}"
+  let provider:$provider=router.providerfromstr(cfg.targettool);
+  let pname=router.providerstr(provider);
+  if(ks.isblocked(store;pname;"cli-proxy")){
+    log.warn("proxy: refused by the kill switch, nothing sent";"proxy";cid);
+    <ok(refusedbyswitch(store;pname))
   }el{};
-  let parsed=mt parseresult {
-    $ok:v v;
-    $err:e v
+  let parsed=mt json.dec(reqbody) {
+    $ok:j j;
+    $jsonerr:e jx.emptyobj()
   };
-  let text=mt json.getstr(parsed;"prompt") {
-    $ok:v v;
-    $err:e mt json.getarr(parsed;"messages") {
-      $ok:v2 json.arrtostr(v2);
-      $err:e2 ""
-    }
+  let text=promptfrom(parsed);
+  if(str.len(text)>0){}el{
+    log.error("proxy: request body carried no prompt";"proxy";cid);
+    <ok("{\"error\":\"invalid request body\"}")
   };
-  let piperun=pipe.run(text;pipecfg);
-  let pipeok=mt piperun {
-    $ok:v true;
-    $err:e false
-  };
-  if(pipeok=false){
-    log.error("proxy: pipeline error";"proxy";cid);
-    <"{\"error\":\"pipeline failure\"}"
-  }el{};
-  let piperesult=mt piperun {
-    $ok:v v;
-    $err:e v
-  };
+
+  let piperun=pipe.run(text;"";pipecfg);
+  let detected=piperun.result;
+  (* F3b.19. The redact-and-forward selection the disclosure record names (NC1.8) is
+     user_choice, selected by the user, as `loke ask` records it: the user started the proxy to
+     send their own tool's prompts to a model. "none" is not in the closed vocabulary, so a
+     record reserved with it is refused and nothing would be sent. *)
+  let facts=hr.factsof(piperun;"cli-proxy";"user_choice";"user");
+  (* F3b.18. The run's per-layer metrics, on its request id, before any audit row, so every
+     row below binds them (F3b.10), as /api/pipeline and `loke ask` record them. *)
+  hr.recordlayers(store;piperun);
+  (* F3b.8 (4). The organisation policy's refusal or override, on the run's request id, as
+     /api/pipeline audits it. *)
+  hr.orgpolicyaudit(store;facts;piperun);
+
   if(cfg.verbose){
     log.info(
-      str.concat(
-        "proxy: redacted ";
-        str.concat(str.fromint(piperesult.entitycount);" entities")
-      );
+      "proxy: redacted \(str.fromint(piperun.totalentities as i64)) entities";
       "proxy";
       cid
     )
   }el{};
+
   if(cfg.dryrun){
-    <"{\"content\":\"[dry-run: would send to LLM]\"}"
+    <ok("{\"content\":\"[dry-run: would send to LLM]\"}")
   }el{};
-  let anonbody=json.setstr(parsed;"prompt";piperesult.anonymised);
-  let anonreq=json.tostr(anonbody);
-  let dispresult=disp.forward(anonreq;cfg.targettool);
-  let dispok=mt dispresult {
-    $ok:v true;
-    $err:e false
+
+  (* Fail closed. The gate is the only thing between a confidential prompt and a
+     provider, and CLAUDE.md is explicit that the filter must not fail open. *)
+  if(pipe.issafetoforward(piperun)){}el{
+    log.warn("proxy: blocked by sensitivity policy";"proxy";cid);
+    (* F3b.18. The refusal is audited as privacy_refused on the request id, as /api/pipeline
+       and `loke ask` audit it: no layer scanned, an unplaced span, a veto, a layer error or
+       the policy's refusal. The row carries labels and counts, never text. *)
+    hr.privacyrefused(store;facts);
+    (* F3b.8 (4). The organisation policy's refusal names its reason: layer ids and policy
+       values, never text. *)
+    if(str.len(piperun.policyerror)>0){
+      let why="blocked: \(piperun.policyerror)";
+      <ok("{\"error\":\(jx.escape(why))}")
+    }el{};
+    <ok("{\"error\":\"blocked: sensitivity exceeds forwarding policy\"}")
   };
-  if(dispok=false){
-    log.error("proxy: dispatch error";"proxy";cid);
-    <"{\"error\":\"upstream failure\"}"
+
+  (* F3.9. The organisation policy, decided as `loke ask` decides it (F5.3c), between the
+     privacy gate and the send: a deny is refused, and so is a decision requiring approval,
+     because the proxy, like the terminal, has no approval page (decided 2026-12-22). Either is
+     audited, policy_deny or policy_require_approval under use case cli-proxy, with its decision
+     trace, answered 403, and nothing is sent. The hop that does send carries the decision in its
+     trace (hr.withpolicy), where it used to say not_evaluated. *)
+  let decision=hr.decide(piperun;"cli-proxy");
+  let decided=hr.withpolicy(facts;decision);
+  let refusal=policyrefusal(store;decided;decision);
+  if(str.len(refusal)>0){
+    log.warn("proxy: refused by the organisation policy, nothing sent";"proxy";cid);
+    <$proxyanswer{status:403;body:refusal}
   }el{};
-  let rawresponse=mt dispresult {
-    $ok:v v;
-    $err:e v
+
+  let request=$completionrequest{
+    modelid:cfg.targettool;
+    messages:@(ptypes.usermsg(detected.anonymised));
+    systemprompt:piperun.finalsystemprompt;
+    maxtokens:(2048 as u32);
+    temperature:0.0;
+    stream:false
   };
-  let restored=mt pipe.restore(rawresponse;piperesult.mapping) {
-    $ok:v v;
-    $err:e rawresponse
+  (* F3b.19. The send is core.router.fallback.sendhop, the hop `loke ask` sends with: the
+     disclosure record and its llm_dispatch audit row are reserved before the body leaves the
+     process, and the hop is not sent when they cannot be written; the record is completed with
+     its llm_request or llm_request_failed row after. One hop, on the run's request id. It also
+     refuses a local model whose providers.ollama_url is not on this machine (MK6.21). It
+     replaces disp.trydispatch, which sent with no record (LS1.1j: trydispatch and isdispatched,
+     because `mt disp.dispatch(...)` could not see a failure, T-18). *)
+  let response=fb.sendhop(store;d;decided;hr.hopid(decided;0);request;provider;pname);
+  if(disp.isdispatched(response)){}el{
+    (* GA5.33. loke's own quota stopped it, and no model was asked: 429 and why, as
+       /api/pipeline answers it. *)
+    let failure=disp.dispatcherror(response);
+    if(sg.isquotareason(failure)){
+      <$proxyanswer{status:429;body:"{\"error\":\"quota_exceeded\",\"message\":\(jx.escape(failure))}"}
+    }el{};
+    log.error("proxy: dispatch failed — \(failure)";"proxy";cid);
+    <ok("{\"error\":\"upstream failure\"}")
   };
-  <restored
+  let raw=response.content;
+  if(str.len(raw)>0){}el{
+    log.error("proxy: dispatch returned no content";"proxy";cid);
+    <ok("{\"error\":\"upstream failure\"}")
+  };
+
+  <ok(ph.restore(raw;ph.mapfromentities(detected.entities)))
 };
 
-f=start(cfg:$proxyconfig;lokecfg:i64):i32{
+(* F3.9. The organisation policy's refusal for a decision: "" when the request may proceed (allow,
+   allow with a warning), else the JSON error to answer, after the refusal's audit row and decision
+   trace are written on the request id, as `loke ask` writes them. `decided` carries the decision
+   (hr.withpolicy). *)
+f=policyrefusal(store:i64;decided:$hopfacts;decision:$policydecision):str{
+  let why=hr.policymessage(decision);
+  if(hr.isdeny(decision)){
+    hr.policyrefused(store;decided;"policy_deny");
+    let msg="blocked by policy: \(why). Nothing was sent.";
+    <"{\"error\":\"policy_deny\",\"message\":\(jx.escape(msg))}"
+  }el{};
+  if(hr.isrequireapproval(decision)){
+    hr.policyrefused(store;decided;"policy_require_approval");
+    let msg="refused: \(why). loke proxy cannot take an approval, so this request was not processed and nothing was sent. Send it from the browser, where it is held for your approval.";
+    <"{\"error\":\"policy_require_approval\",\"message\":\(jx.escape(msg))}"
+  }el{};
+  <""
+};
+
+(* LS1.1w: jx.strvalue and json.arr over a typed $jsonval, where json.getstr and json.getarray
+   (std.json's untyped ABI helpers) read an i64 handle. jx.strvalue decodes the escapes, so a
+   prompt reaches the privacy filter as the text the user wrote. *)
+f=promptfrom(parsed:$jsonval):str{
+  let direct=jx.strvalue(parsed;"prompt";"");
+  if(str.len(direct)>0){
+    <direct
+  }el{};
+  let messages=mt json.arr(parsed;"messages") {
+    $ok:a a;
+    $jsonerr:e @()
+  };
+  let joined=mut."";
+  lp(let i=0;i<messages.len;i=i+1){
+    let m:$jsonval=messages.get(i);
+    let content=jx.strvalue(m;"content";"");
+    if(str.len(content)>0){
+      if(str.len(joined)>0){
+        joined="\(joined)\n\(content)"
+      }el{
+        joined=content
+      }
+    }el{}
+  };
+  <joined
+};
+
+(* F3.9f. The listener is std.http's server, on loopback, with a "*" POST route. It was an accept
+   loop over std.net, whose read has no timeout, so one client that sent nothing held every other.
+   std.http waits for a request's headers for ten seconds and never longer than that for its next
+   octets, answers 408 to a client that stalls, 413 to a body over 1 MiB and 400 to one it cannot
+   frame, all before the handler runs, and serves workers() connections at once.
+
+   A route handler is given only the request, so each one reads the options from argv and
+   config.toml, and opens the store, as loke's own pages do. *)
+f=workers():u64{
+  <(4 as u64)
+};
+
+(* The options of `loke proxy <options>`: what follows the subcommand. *)
+f=commandopts(args:@str):$proxyconfig{
+  let rest=mut.@();
+  lp(let i=2;i<args.len;i=i+1){
+    rest=rest.push(args.get(i))
+  };
+  <parseopts(rest)
+};
+
+(* The request std.http read, as the raw text answerraw judges: the headers it checks, and the
+   body. *)
+f=rawof(req:i64):str{
+  let host=http.reqheader(req;"Host");
+  let origin=http.reqheader(req;"Origin");
+  let length=http.reqheader(req;"Content-Length");
+  let head=mut."POST / HTTP/1.1";
+  if(str.len(host)>0){ head="\(head)\r\nHost: \(host)" }el{};
+  if(str.len(origin)>0){ head="\(head)\r\nOrigin: \(origin)" }el{};
+  if(str.len(length)>0){ head="\(head)\r\nContent-Length: \(length)" }el{};
+  <"\(head)\r\n\r\n\(http.reqbody(req))"
+};
+
+(* The answer std.http sends. A Content-Length header makes it send the body with its length rather
+   than chunked, as this proxy always has. *)
+f=resof(a:$proxyanswer):$res{
+  <$res{
+    status:a.status as u16;
+    headers:@(@("Content-Type";"text/plain; charset=utf-8");@("Content-Length";str.fromint(str.len(a.body) as i64)));
+    body:a.body
+  }
+};
+
+f=handle(req:i64):$res{
+  let lokecfg=cfg.loaded();
+  let pipecfg=pipe.withlokeconfig(pipe.newconfig(lokecfg.presidiourl;lokecfg.ollamaurl);lokecfg);
+  (* G1.6. The store the kill switch is read from; 0 refuses the request. *)
+  let store=mt sdb.openstore(lokecfg.datadir) { $ok:st 1; $err:e 0 };
+  <resof(answerraw(rawof(req);commandopts(argv.all());pipecfg;store;disp.new(disp.getapikeys();lokecfg.ollamaurl)))
+};
+
+f=start(cfg:$proxyconfig):i64{
   let cid=log.newcorrelationid();
-
-  out.printline(
-    str.concat(
-      "loke proxy listening on localhost:";
-      str.concat(
-        str.fromint(cfg.port);
-        str.concat(" → intercepting ";cfg.targettool)
-      )
-    )
-  );
-  out.printline(
-    str.concat(
-      "Set your tool to use proxy: export ANTHROPIC_BASE_URL=http://localhost:";
-      str.fromint(cfg.port)
-    )
-  );
-
-  let pipecfg=pipe.defaultconfig();
-
-  let session=$proxysession{
-    id:log.newcorrelationid();
-    tool:cfg.targettool;
-    requestsintercepted:0;
-    entitiesredacted:0;
-    tokenssaved:0;
-    startedat:net.nowunix()
-  };
-
-  let listenresult=net.listen(cfg.port);
-  let listenok=mt listenresult {
-    $ok:v true;
-    $err:e false
-  };
-  if(listenok=false){
+  out.printline(banner(cfg));
+  log.info("proxy: listening on port \(cfg.port as i64)";"proxy";cid);
+  if(!hup.stoponhangup()){
+    log.warn("proxy: closing its terminal will not stop this proxy; stop it with Ctrl-C or kill";"proxy";cid)
+  }el{};
+  (http.post("*";&handle));
+  if(http.serveworkerson("127.0.0.1";cfg.port as u64;workers())!=0){
     out.printerror("proxy: failed to bind port");
     <1
   }el{};
-  let listener=mt listenresult {
-    $ok:v v;
-    $err:e v
-  };
-  log.info(
-    str.concat("proxy: listening on port ";str.fromint(cfg.port));
-    "proxy";
-    cid
-  );
-  let running=mut.true;
-  lp(let lv=0;running;lv=lv){
-    let acceptresult=net.accept(listener);
-    let acceptok=mt acceptresult {
-      $ok:v true;
-      $err:e false
-    };
-    if(acceptok=false){
-      log.error("proxy: accept error";"proxy";cid);
-      running=false;
-      net.close(listener)
-    }el{
-      let conn=mt acceptresult {
-        $ok:v v;
-        $err:e v
-      };
-      let reqbody=mt net.readbody(conn) {
-        $ok:v v;
-        $err:e ""
-      };
-      if(str.len(reqbody)>0){
-        let response=handlerequest(reqbody;session;cfg;pipecfg);
-        mt net.write(conn;response) {
-          $ok:v 0;
-          $err:e log.error(str.concat("proxy: write error — ";e);"proxy";cid)
-        };
-        session=$proxysession{
-          id:session.id;
-          tool:session.tool;
-          requestsintercepted:session.requestsintercepted+1;
-          entitiesredacted:session.entitiesredacted;
-          tokenssaved:session.tokenssaved;
-          startedat:session.startedat
-        }
-      }el{};
-      net.closeconn(conn)
-    }
-  };
-
   out.printline("loke proxy shutdown");
-  out.printline(
-    str.concat(
-      "session stats — requests intercepted: ";
-      str.fromint(session.requestsintercepted)
-    )
-  );
-  out.printline(
-    str.concat(
-      "session stats — entities redacted: ";
-      str.fromint(session.entitiesredacted)
-    )
-  );
-  out.printline(
-    str.concat(
-      "session stats — tokens saved: ";
-      str.fromint(session.tokenssaved)
-    )
-  );
-
   <0
+};
+
+(* F3.9g. Where a prompt goes, as answerwith sends it: the tool name is looked up as a provider
+   name, and any other name is the local model's id. *)
+f=destination(tool:str):str{
+  let provider:$provider=router.providerfromstr(tool);
+  if(disp.islocal(provider)){
+    <"the local model (Ollama), asked for by the name \(tool)"
+  }el{};
+  let pname=router.providerstr(provider);
+  if(str.eq(pname;"anthropic") || str.eq(pname;"openai")){
+    <"\(pname)'s API, asking for a model named \(tool)"
+  }el{};
+  <"nowhere: loke has no client for \(pname), so each request fails"
+};
+
+f=banner(cfg:$proxyconfig):str{
+  let b=mut."loke proxy listening on http://127.0.0.1:\(cfg.port as i64)\n";
+  if(cfg.dryrun){
+    b=str.concat(b;"Dry run: each prompt is filtered and then dropped, not sent to a model.\n")
+  }el{
+    b="\(b)Each prompt is filtered, checked against policy and sent to \(destination(cfg.targettool)).\n"
+  };
+  <str.concat(b;"The reply is plain text, not a provider's API format, so a coding tool cannot use this proxy yet.")
+};
+
+f=sliced(s:str;from:i64;to:i64):str{
+  <mt str.slice(s;from;to){$ok:v v;$err:e ""}
+};
+
+(* The value of header `name` (lower case) in `head` (the request line and headers), lower-cased
+   and trimmed, or "" when it is absent. The first occurrence counts. *)
+f=headerof(head:str;name:str):str{
+  let lower=str.lower(head);
+  let at=str.indexof(lower;"\r\n\(name):");
+  if(at<0){ <"" }el{};
+  let rest=sliced(lower;at+3+(str.len(name) as i64);str.len(lower) as i64);
+  let eol=str.indexof(rest;"\r\n");
+  if(eol>=0){ <str.trim(sliced(rest;0;eol)) }el{};
+  <str.trim(rest)
+};
+
+(* The Content-Length header's value in `head`, or 0. *)
+f=contentlength(head:str):i64{
+  <mt str.toint(headerof(head;"content-length")){$ok:n n;$err:e 0}
+};
+
+(* Whether a request is short of what it announced: no blank line, or fewer body octets than
+   Content-Length. A bare JSON body (no request line) is taken as it arrived. *)
+f=wantsmore(raw:str):bool{
+  let n=str.len(raw) as i64;
+  if(n==0 || str.startswith(raw;"{")){ <false }el{};
+  let at=str.indexof(raw;"\r\n\r\n");
+  if(at<0){ <true }el{};
+  <n-(at+4)<contentlength(sliced(raw;0;at))
+};
+
+(* The body of an HTTP request, whatever follows the blank line; bytes with no blank line are
+   returned whole. *)
+f=httpbody(raw:str):str{
+  let at=str.indexof(raw;"\r\n\r\n");
+  if(at<0){ <raw }el{};
+  <sliced(raw;at+4;str.len(raw) as i64)
+};
+
+(* The request line and headers of an HTTP request, everything before the blank line; "" for
+   bytes with no blank line (a bare JSON body). *)
+f=httphead(raw:str):str{
+  let at=str.indexof(raw;"\r\n\r\n");
+  if(at<0){ <"" }el{};
+  <sliced(raw;0;at)
+};
+
+(* F3.9. The check every loke loopback API handler makes first (shared.origin.requestrefused),
+   over the proxy's raw request: a Host that is not loopback (DNS rebinding, GA2.7) or an Origin
+   that is not a loopback page (a web page's simple POST, GA2.6) is refused. An absent header is
+   allowed, as it is there: a request with neither is curl, a coding tool or a test, not a page. *)
+f=refusedrequest(raw:str):bool{
+  let head=httphead(raw);
+  <org.hostrefused(headerof(head;"host")) || org.originrefused(headerof(head;"origin"))
+};
+
+(* F3.9. A raw request answered: refused 403 with shared.origin's refusal body before anything is
+   read, scanned, recorded or sent when refusedrequest says so; otherwise its body through
+   answerwith.
+
+   F3.9f. A request that is not whole is refused 400 the same way: a body shorter than its
+   Content-Length (std.http's text of a body ends at a NUL octet), or none at all, which is also
+   how a body sent with neither Content-Length nor chunked encoding arrives. *)
+f=answerraw(raw:str;cfg:$proxyconfig;pipecfg:$pipelineconfig;store:i64;d:$dispatcher):$proxyanswer{
+  if(refusedrequest(raw)){
+    <$proxyanswer{status:403;body:org.refusalbody()}
+  }el{};
+  if(wantsmore(raw) || str.len(httpbody(raw))==0){
+    <$proxyanswer{status:400;body:"{\"error\":\"incomplete request\"}"}
+  }el{};
+  <answerwith(httpbody(raw);cfg;pipecfg;store;d)
+};
+
+f=httpanswer(a:$proxyanswer):str{
+  let reason=mut."OK";
+  if(a.status==403){ reason="Forbidden" }el{};
+  if(a.status==400){ reason="Bad Request" }el{};
+  <"HTTP/1.1 \(a.status) \(reason)\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(str.len(a.body) as i64)\r\nConnection: close\r\n\r\n\(a.body)"
+};
+
+(* Every answer but a refusal (403: shared.origin's, or the organisation policy's; 400, 408 and 413:
+   a request that is not whole or is too large, F3.9f; 429: the spending quota's) is 200 with the
+   text handlerequestwith returned: the model's reply restored, or
+   a JSON error object. What a coding tool expects back (the Anthropic Messages shape, status
+   codes, streaming) is not built: F3.9e. *)
+f=httpreply(body:str):str{
+  <httpanswer(ok(body))
 };
 
 f=usage():str{
   <"usage: loke proxy <tool> [options]
 
-tools:
-  claude-code    intercept Claude Code traffic
-  codex          intercept OpenAI Codex traffic
-  gemini-cli     intercept Gemini CLI traffic
+Listens on 127.0.0.1 for HTTP POSTs, filters each prompt, checks it against policy and
+sends it to a model, then answers with the restored reply as plain text.
+
+<tool> decides where the prompt goes:
+  anthropic, openai   that provider's API, with the name as the model id
+  any other name      the local model (Ollama), with the name as the model id;
+                      claude-code, codex and gemini-cli are such names
+
+A coding tool cannot use this proxy yet: the reply is not in a provider's API format,
+and the request's own model, system prompt and tools are dropped.
 
 options:
   --port N       listen port (default: 11431)
   --verbose      log redacted entity counts per request
-  --dry-run      intercept and anonymise but do not forward to LLM
+  --dry-run      filter each prompt but do not send it to a model
 
 example:
-  loke proxy claude-code --verbose
-  export ANTHROPIC_BASE_URL=http://localhost:11431"
+  loke proxy llama3 --verbose
+  curl http://127.0.0.1:11431 -d '{\"prompt\":\"hello\"}'"
 };

@@ -1,13 +1,492 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.storage.migrations;
 
 
+(* One migration is ONE SQL statement, and that is a constraint of the runner rather
+   than a style choice.
+
+   core.storage.db.runmigrations applies each `sql` with std.db.exec, which is
+   sqlite3_prepare_v2 followed by a step. prepare_v2 compiles the FIRST statement in
+   the string and hands back a tail pointer that db.exec discards, so a migration
+   holding two statements separated by a semicolon applies the first and silently
+   reports success for both. Nothing in the runner can see that. So a change needing
+   two statements gets two migration entries with consecutive versions, as versions 6
+   and 7 below do. *)
 t=$migration{
   version:u32;
   description:str;
   sql:str
+};
+
+(* ── The memory palace's tables ───────────────────────────────────────────────────
+   These live here, in the migrations, rather than only in `core.memory.schema`, and the
+   reason is T-30. `std.db` keeps ONE global connection: `db.open` returns something shaped
+   like a handle, but `conn_db` resolves only id 0, so a second `db.open` silently replaces
+   the first. The memory palace used to open its own `datadir/memory.db`, which hijacked the
+   process's connection — after that, `audit_log` and `settings` did not exist for any reader,
+   and before it `memory_drawers` did not. Both directions failed silently, because the row
+   accessors map a failed read to 0 or "".
+
+   So there is one database, and anything in it is created by the migration runner like
+   everything else. `core.memory.schema.createtables` calls these same functions, so the DDL
+   has one definition: a palace opened against a store whose migrations have already run finds
+   the tables present, and `CREATE TABLE IF NOT EXISTS` makes the second call a no-op.
+
+   `memory_scores` is the one that had no creator ANYWHERE — it was absent from
+   `core.memory.schema` as well, while `memory/decay.tk`, `memory/export.tk` and
+   `memory/privacy.tk` all read and write it. That is the root of M1.7.
+
+   Its `created_at` defaults to `datetime('now')` in the DDL rather than being supplied by a
+   writer, because supplying it is what went wrong everywhere else (GA5.1: eleven sites stored
+   the literal text `now()`). A default the database computes cannot be got wrong by a caller. *)
+f=memdrawerssql():str{
+  <"CREATE TABLE IF NOT EXISTS memory_drawers (
+  id TEXT PRIMARY KEY,
+  wing TEXT NOT NULL,
+  hall TEXT NOT NULL,
+  room TEXT NOT NULL,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  session_id TEXT,
+  model_id TEXT,
+  tokens INTEGER DEFAULT 0,
+  sensitivity TEXT DEFAULT 'PUBLIC',
+  created_at TEXT NOT NULL
+)"
+};
+
+f=memclosetssql():str{
+  <"CREATE TABLE IF NOT EXISTS memory_closets (
+  id TEXT PRIMARY KEY,
+  wing TEXT NOT NULL,
+  hall TEXT NOT NULL,
+  room TEXT NOT NULL,
+  aaak_summary TEXT NOT NULL,
+  drawer_ids TEXT NOT NULL,
+  created_at TEXT NOT NULL
+)"
+};
+
+f=memindexsql():str{
+  <"CREATE TABLE IF NOT EXISTS memory_index (
+  drawer_id TEXT NOT NULL,
+  keyword TEXT NOT NULL,
+  weight REAL DEFAULT 1.0,
+  PRIMARY KEY (drawer_id, keyword)
+)"
+};
+
+f=memscoressql():str{
+  <"CREATE TABLE IF NOT EXISTS memory_scores (
+  id TEXT PRIMARY KEY,
+  score REAL NOT NULL DEFAULT 1.0,
+  tags TEXT NOT NULL DEFAULT '',
+  pii_flagged INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  accessed_at TEXT
+)"
+};
+
+f=memdrawersidxsql():str{
+  <"CREATE INDEX IF NOT EXISTS idx_drawers_location ON memory_drawers(wing, hall, room)"
+};
+
+f=memkeywordidxsql():str{
+  <"CREATE INDEX IF NOT EXISTS idx_index_keyword ON memory_index(keyword)"
+};
+
+f=mempiiidxsql():str{
+  <"CREATE INDEX IF NOT EXISTS idx_scores_pii ON memory_scores(pii_flagged)"
+};
+
+(* ── Four tables that no migration created ────────────────────────────────────────
+   Measured 2026-09-24 by collecting every table named in a `FROM`, `INTO`, `UPDATE` or `JOIN`
+   across `packages/core/src` and subtracting every `CREATE TABLE IF NOT EXISTS` anywhere in the
+   tree — not just here, because several modules create their own at runtime. Five tables came
+   back created NOWHERE. Four of them are here; the fifth, `audit_entries`, is a different
+   problem and is filed as GA5.12 rather than created, because creating it would give loke a
+   SECOND audit trail.
+
+   `memory_graph_entities`, `memory_graph_relations` and `memory_settings` are M1.7's remaining
+   three — `memory_scores` was the fourth and landed with the palace in versions 10-16. Until
+   now every read in `core.memory.graph` and `core.memory.privacy` failed against a table that
+   was not there, and the row accessors map a failed read to `0` or `""` (LS1.1i), so **every
+   field of every memory-graph entity and relation was empty or zero and nothing reported it**.
+
+   `metrics_raw` is DA1.2's subject, and `core.metrics.collector` is the only writer. Its
+   `record` built a 15-placeholder INSERT against a table that did not exist, so no metric event
+   this project ever emitted was stored — which is worth stating plainly next to `eval/bench.tk`
+   reporting 0 ms for every benchmark (LS1.1q): between them, nothing measurable was being
+   measured.
+
+   Types follow what the code actually writes, not what would be tidiest. `confidence` and
+   `weight` are REAL because `memory/graph.tk` reads them through `s.rowf64hundredths` and
+   divides by 100. The `metrics_raw` counters are INTEGER and the costs REAL, matching the
+   `str.fromint` / `str.fromfloat` in `collector.record`. `timestamp` is INTEGER because
+   `event.timestamp` is an i64 and the summary query does arithmetic on it — unlike `created_at`
+   elsewhere in this schema, which is TEXT from `datetime('now')`. That inconsistency is real and
+   is left alone deliberately: changing it would change what `collector.summarise` returns. *)
+f=memgraphentitiessql():str{
+  <"CREATE TABLE IF NOT EXISTS memory_graph_entities (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  confidence REAL NOT NULL DEFAULT 1.0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+)"
+};
+
+f=memgraphrelationssql():str{
+  <"CREATE TABLE IF NOT EXISTS memory_graph_relations (
+  from_id TEXT NOT NULL,
+  to_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  weight REAL NOT NULL DEFAULT 1.0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (from_id, to_id, kind)
+)"
+};
+
+f=memsettingssql():str{
+  <"CREATE TABLE IF NOT EXISTS memory_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+)"
+};
+
+f=metricsrawsql():str{
+  <"CREATE TABLE IF NOT EXISTS metrics_raw (
+  request_id TEXT NOT NULL,
+  timestamp INTEGER NOT NULL,
+  tokens_before INTEGER NOT NULL DEFAULT 0,
+  tokens_after INTEGER NOT NULL DEFAULT 0,
+  tokens_saved INTEGER NOT NULL DEFAULT 0,
+  cost_before REAL NOT NULL DEFAULT 0.0,
+  cost_after REAL NOT NULL DEFAULT 0.0,
+  cost_saved REAL NOT NULL DEFAULT 0.0,
+  pii_found INTEGER NOT NULL DEFAULT 0,
+  pii_blocked INTEGER NOT NULL DEFAULT 0,
+  routed_local INTEGER NOT NULL DEFAULT 0,
+  cache_hit INTEGER NOT NULL DEFAULT 0,
+  model_id TEXT NOT NULL DEFAULT '',
+  provider_id TEXT NOT NULL DEFAULT '',
+  savings_by_stage TEXT NOT NULL DEFAULT ''
+)"
+};
+
+(* GA5.5 - the persisted decision trace, written by core.governance.trace.persist.
+
+   There is no column for the prompt, the anonymised prompt, the response or the restored
+   output, and that is the design rather than an omission: see the comment on `persist`.
+   `entities_detected` is types and counts only. `created_at_ms` is INTEGER epoch milliseconds,
+   not TEXT, so a window is a numeric comparison (GA5.11). `request_id` joins to
+   `audit_log.correlation_id` and `metrics_raw.request_id`. *)
+f=decisiontracesql():str{
+  <"CREATE TABLE IF NOT EXISTS decision_trace (
+  request_id TEXT NOT NULL,
+  correlation_id TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  outcome TEXT NOT NULL,
+  policy_decision TEXT NOT NULL,
+  risk_classification TEXT NOT NULL,
+  entities_detected TEXT NOT NULL,
+  detection_layers TEXT NOT NULL,
+  anonymisation_applied INTEGER NOT NULL,
+  compression_applied INTEGER NOT NULL,
+  model_selected TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  deanonymisation_applied INTEGER NOT NULL,
+  approval_outcome TEXT NOT NULL,
+  kill_switch_state TEXT NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  step_count INTEGER NOT NULL
+)"
+};
+
+(* GA5.33 - core.governance.quota's rules, and what has been used against each rule in each
+   period. used_cost_usd is REAL dollars, since one request can cost far less than a cent. *)
+f=quotarulessql():str{
+  <"CREATE TABLE IF NOT EXISTS quota_rules (
+  id TEXT PRIMARY KEY,
+  scope TEXT NOT NULL,
+  limit_tokens INTEGER NOT NULL DEFAULT 0,
+  limit_cost_usd REAL NOT NULL DEFAULT 0.0,
+  period TEXT NOT NULL
+)"
+};
+
+f=quotausagesql():str{
+  <"CREATE TABLE IF NOT EXISTS quota_usage (
+  id TEXT PRIMARY KEY,
+  rule_id TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  period_key TEXT NOT NULL,
+  used_tokens INTEGER NOT NULL DEFAULT 0,
+  used_cost_usd REAL NOT NULL DEFAULT 0.0,
+  UNIQUE(rule_id, period_key)
+)"
+};
+
+(* GA5.26 - one row per approval a held request asked for. No text column: the binding is a
+   sha256 over the unsalted anonymised text and the decision, and the text a re-submission
+   needs is held by the client. See core.governance.approvalgate. *)
+f=approvalrequestssql():str{
+  <"CREATE TABLE IF NOT EXISTS approval_requests (approval_id TEXT PRIMARY KEY, binding TEXT NOT NULL, state TEXT NOT NULL, created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL, decided_at_ms INTEGER NOT NULL DEFAULT 0, consumed_at_ms INTEGER NOT NULL DEFAULT 0)"
+};
+
+(* X4b.10 - the CLI's named sessions. They wrote to `sessions`, which migration 5 creates
+   with another shape, so every write failed. A separate table, because the two are
+   different things: that one is the browser's. *)
+f=clisessionssql():str{
+  <"CREATE TABLE IF NOT EXISTS cli_sessions (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at INT NOT NULL, last_active INT NOT NULL, request_count INT NOT NULL DEFAULT 0, active INT NOT NULL DEFAULT 0)"
+};
+
+(* T6.2 - a relation's end of validity, '' while it still holds. Two records of the same
+   relation that disagree about it are a contradiction core.memory.graph.contradictions
+   reports. *)
+f=relationvaliditysql():str{
+  <"ALTER TABLE memory_graph_relations ADD COLUMN valid_to TEXT NOT NULL DEFAULT ''"
+};
+
+(* DA1.7 - disclosure_log, one row per external dispatch, as specified in
+   docs/specifications/disclosure-accounting.md section 5. Written in two phases: the reserve
+   fields (5.1 to 5.4) BEFORE transport, the outcome fields (5.6) after. A row whose reserve
+   write fails is a dispatch that must not happen. The CHECK is acceptance A8: a token
+   estimate is not a figure without the tokeniser that produced it. The results-returned group
+   (5.5) belongs to the no-custody path, which does not dispatch yet (NC1), so its columns wait
+   for it. Like the rest of this store, it is plaintext on disk (X8), and fields_disclosed is
+   sensitive (spec X6). *)
+f=disclosurelogsql():str{
+  <"CREATE TABLE IF NOT EXISTS disclosure_log (
+  record_id TEXT PRIMARY KEY,
+  correlation_id TEXT NOT NULL UNIQUE,
+  request_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  parent_record_id TEXT,
+  occurred_at TEXT NOT NULL,
+  state TEXT NOT NULL,
+  dispatch_kind TEXT NOT NULL,
+  pipeline_disabled INTEGER NOT NULL,
+  provider TEXT NOT NULL,
+  provider_class TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  model_version TEXT NOT NULL,
+  endpoint_host TEXT NOT NULL,
+  jurisdiction TEXT,
+  retention_class TEXT NOT NULL,
+  bytes_body INTEGER NOT NULL,
+  bytes_headers INTEGER,
+  bytes_schema_profile INTEGER NOT NULL,
+  bytes_question INTEGER NOT NULL,
+  bytes_other INTEGER NOT NULL,
+  tokens_estimated INTEGER,
+  tokeniser_id TEXT,
+  tokens_source TEXT,
+  custody TEXT NOT NULL,
+  custody_check TEXT NOT NULL,
+  fallback_reason TEXT,
+  fallback_selected_by TEXT,
+  surrogate_style TEXT,
+  surrogate_scope TEXT,
+  datasets_disclosed TEXT NOT NULL,
+  fields_disclosed TEXT NOT NULL,
+  fields_disclosed_count INTEGER NOT NULL,
+  field_types_disclosed TEXT NOT NULL,
+  cardinality_disclosed INTEGER NOT NULL,
+  row_count_disclosed INTEGER NOT NULL,
+  entity_types TEXT NOT NULL,
+  entities_total INTEGER NOT NULL,
+  detection_layers TEXT NOT NULL,
+  real_values_included INTEGER NOT NULL,
+  real_value_count INTEGER,
+  sample_values_included INTEGER NOT NULL,
+  aggregates_included INTEGER NOT NULL,
+  qi_combination_present INTEGER,
+  qi_combination_fields TEXT NOT NULL,
+  response_bytes INTEGER,
+  tokens_in_reported INTEGER,
+  tokens_out_reported INTEGER,
+  duration_ms INTEGER,
+  outcome TEXT,
+  CHECK (tokens_estimated IS NULL OR tokeniser_id IS NOT NULL)
+)"
+};
+
+f=memgraphfromidxsql():str{
+  <"CREATE INDEX IF NOT EXISTS idx_graph_rel_from ON memory_graph_relations(from_id)"
+};
+
+f=memgraphtoidxsql():str{
+  <"CREATE INDEX IF NOT EXISTS idx_graph_rel_to ON memory_graph_relations(to_id)"
+};
+
+f=metricsrawtsidxsql():str{
+  <"CREATE INDEX IF NOT EXISTS idx_metrics_raw_ts ON metrics_raw(timestamp)"
+};
+
+(* ── Two more tables that nothing created ─────────────────────────────────────────
+   Found 2026-09-24 by `scripts/find_uncreated_tables.py` once it was narrowed enough to be
+   readable. Both are written AND read by their modules, so both were silently empty:
+
+   `compliance_events` — `core.policy.feedback` inserts a row per policy evaluation and then
+   counts violations over a time window. With no table, every insert failed and every count
+   returned zero, so **a policy-violation rate computed from it was always 0%** — the most
+   flattering possible number, reported as though measured.
+
+   `kv` — `core.storage.db`'s own generic key/value helpers at lines 309 and 317. A `SELECT value
+   FROM kv` against a missing table returns nothing and the row accessors map that to `""`
+   (LS1.1i), so every read answered "no value set".
+
+   `timestamp` is INTEGER here because `policy/feedback.tk` compares it against `i64` bounds, the
+   same reason `metrics_raw.timestamp` is. `violated` and `user_override` are INTEGER because
+   toke has no boolean column type and the module writes 0/1. *)
+f=complianceeventssql():str{
+  <"CREATE TABLE IF NOT EXISTS compliance_events (
+  request_id TEXT NOT NULL,
+  policy_id TEXT NOT NULL,
+  regulation TEXT NOT NULL DEFAULT '',
+  violated INTEGER NOT NULL DEFAULT 0,
+  user_override INTEGER NOT NULL DEFAULT 0,
+  timestamp INTEGER NOT NULL
+)"
+};
+
+f=kvsql():str{
+  <"CREATE TABLE IF NOT EXISTS kv (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  component TEXT NOT NULL DEFAULT ''
+)"
+};
+
+f=complianceeventstsidxsql():str{
+  <"CREATE INDEX IF NOT EXISTS idx_compliance_events_ts ON compliance_events(timestamp)"
+};
+
+(* NC1.10 - the ledger the query-shaped channel is bounded against. One row per artifact
+   presented to POST /api/artifact with a session id: executed, refused by the bound, or
+   rejected by the validator. core.nocustody.bound reads it back to decide whether the next
+   artifact in the same session may run.
+
+   What is NOT here is the point of the design. The filter value is the thing a probing
+   sequence is trying to learn, and this store is plaintext on disk (X8), so the value is not
+   stored in any form: not as text, and not as a hash either, because the values a probe tries
+   are exactly the low-entropy ones (a region, a postcode, a yes or no) that an unkeyed hash
+   gives straight back to a dictionary. The detector does not need it. It counts filtered runs
+   per filter column, so a repeated value is counted again, which errs towards refusing.
+   Column names appear only as SHA-256 digests, `predicate_fingerprint` over filter column, op
+   and column (spec 5.5) and `probe_key` over the filter column alone, because equality is all
+   the detector asks of them. No label or value from a result is stored: only how many rows
+   and cells were released to the caller.
+
+   rows_released and cells_released count what the route handed back to its caller. That is
+   not yet the spec's results_returned_* group. Under C5 a result is disclosure only when a
+   later dispatch serialises it into an outbound payload, and no dispatch does that yet
+   (NC1.12). It is the upper bound on what such a dispatch could carry from this session. *)
+f=ncartifactrunssql():str{
+  <"CREATE TABLE IF NOT EXISTS nc_artifact_runs (
+  run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  occurred_at TEXT NOT NULL DEFAULT (datetime('now')),
+  op TEXT NOT NULL,
+  predicate_fingerprint TEXT NOT NULL,
+  probe_key TEXT,
+  verdict TEXT NOT NULL,
+  refusal_code TEXT,
+  rows_released INTEGER NOT NULL,
+  cells_released INTEGER NOT NULL
+)"
+};
+
+f=ncartifactrunsidxsql():str{
+  <"CREATE INDEX IF NOT EXISTS idx_nc_artifact_runs_session ON nc_artifact_runs(session_id)"
+};
+
+(* NC1.13 - the sessions loke issues. core.nocustody.bound used to key its per-session budgets on
+   whatever session id the request named, so a caller that rotated ids started afresh each time
+   (spec U1). POST /api/session now issues the id, and core.nocustody.session accepts only an
+   id recorded here and not yet expired. Only the id and two times are kept: no origin, no
+   dataset, no request content. *)
+f=ncsessionssql():str{
+  <"CREATE TABLE IF NOT EXISTS nc_sessions (
+  session_id TEXT PRIMARY KEY,
+  issued_ms INTEGER NOT NULL,
+  expires_ms INTEGER NOT NULL
+)"
+};
+
+(* NC1.13 - the installation-wide window core.nocustody.bound sums over, across sessions,
+   needs a time it can do arithmetic on. occurred_at is second-resolution text; this is epoch
+   milliseconds from shared.types.nowms, written by every row recorded from now on. A row
+   recorded before this migration has NULL here and falls outside every window. *)
+f=ncartifactrunsmssql():str{
+  <"ALTER TABLE nc_artifact_runs ADD COLUMN occurred_ms INTEGER"
+};
+
+f=ncartifactrunsmsidxsql():str{
+  <"CREATE INDEX IF NOT EXISTS idx_nc_artifact_runs_occurred ON nc_artifact_runs(occurred_ms)"
+};
+
+(* F3b.10 - privacy_layer_metrics, what each privacy detection layer did with one request:
+   one `layer` row per layer (its state, mode, measured milliseconds and totals), one `type`
+   row per entity type it reported (count, accepted count, confidences in thousandths), and
+   one `consensus` row (strategy, voters, resolved, masked, passed, agreed, vetoed_by and the
+   entity-routing notes, which name types and layers). `routed` is how many accepted
+   detections entity routing kept (F3b.5).
+   Written by core.audit.layermetrics before the request's first audit row, and bound into
+   that row's hash by core.storage.audit (layer_digest). There is NO value column and no
+   hash of a value: a detected value is low-entropy, so a hash of it is reversible. *)
+f=privacylayermetricssql():str{
+  <"CREATE TABLE IF NOT EXISTS privacy_layer_metrics (
+  correlation_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  layer_id TEXT NOT NULL,
+  entity_type TEXT NOT NULL,
+  state TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  duration_ms INTEGER,
+  detections INTEGER NOT NULL,
+  accepted INTEGER NOT NULL,
+  routed INTEGER NOT NULL,
+  conf_min_milli INTEGER NOT NULL,
+  conf_max_milli INTEGER NOT NULL,
+  conf_sum_milli INTEGER NOT NULL,
+  strategy TEXT NOT NULL,
+  vetoed_by TEXT NOT NULL,
+  voters INTEGER NOT NULL,
+  resolved INTEGER NOT NULL,
+  masked INTEGER NOT NULL,
+  passed INTEGER NOT NULL,
+  agreed INTEGER NOT NULL,
+  routing_notes TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (correlation_id, seq)
+)"
+};
+
+(* F3b.8 (6). The governance alerts core.governance.alertledger de-duplicates: one row per
+   kind, severity and message, counting every occurrence and recording when it was first and
+   last seen and last sent. A message names layers, settings and policy values, never text a
+   user sent. *)
+f=governancealertledgersql():str{
+  <"CREATE TABLE IF NOT EXISTS governance_alert_ledger (
+  kind TEXT NOT NULL,
+  severity TEXT NOT NULL,
+  message TEXT NOT NULL,
+  occurrences INTEGER NOT NULL,
+  first_at INTEGER NOT NULL,
+  last_at INTEGER NOT NULL,
+  sent_at INTEGER NOT NULL,
+  PRIMARY KEY (kind, severity, message)
+)"
+};
+
+f=privacylayermetricsidxsql():str{
+  <"CREATE INDEX IF NOT EXISTS idx_privacy_layer_metrics_created ON privacy_layer_metrics(created_at)"
 };
 
 f=allmigrations():@$migration{
@@ -76,6 +555,322 @@ f=allmigrations():@$migration{
   created_at TEXT NOT NULL,
   last_active_at TEXT NOT NULL
 )"
+    };
+    (* GA5.9 — append-only on audit_log, enforced by the database rather than asserted
+       in prose.
+
+       Until now the trail was DESCRIBED as append-only and nothing stopped an ordinary
+       UPDATE or DELETE: no trigger, no constraint, no check. The hash chain (GA5.2) made
+       modification DETECTABLE after the fact; it never made it difficult. Those are
+       different controls and the claim needs both.
+
+       What these two triggers do and do not buy, stated plainly because the difference
+       decides how much the claim is worth:
+
+         - They stop every UPDATE and every DELETE that arrives over an ordinary SQLite
+           connection, including loke's own code, including a hand-typed statement in the
+           sqlite3 shell, including a DSAR erasure that tried to sweep the trail. Nothing
+           in the product has an exemption and there is no flag to turn them off.
+         - They do NOT stop an attacker who can already execute arbitrary SQL against the
+           file, because such an attacker can DROP TRIGGER first. Nor do they stop one who
+           can edit the file's bytes directly, or replace the file.
+
+       So the trigger is the control against accident and against ordinary application
+       paths, and the hash chain is the control against the attacker who defeats the
+       trigger. Neither is sufficient; together they are what "tamper-evident, append-only"
+       can honestly mean for a local SQLite file that the user owns and can read.
+
+       That layering is why tests/integration/test_audit_trail_e2e.tk drops these triggers
+       before it tampers: dropping them is exactly the move the threat model already grants
+       that attacker, so the tamper tests keep exercising the real schema and the real
+       verifier without any test-only escape hatch existing in the product.
+
+       core.storage.db.auditappendonlyenforced() reads back whether both triggers are
+       present, so the claim is evidenced at run time and a future migration that rebuilds
+       audit_log cannot drop the control silently. *)
+    $migration{
+      version:6;
+      description:"enforce append-only on audit_log: reject UPDATE";
+      sql:"CREATE TRIGGER IF NOT EXISTS audit_log_append_only_update
+BEFORE UPDATE ON audit_log
+BEGIN
+  SELECT RAISE(ABORT, 'audit_log is append-only: UPDATE is not permitted');
+END"
+    };
+    $migration{
+      version:7;
+      description:"enforce append-only on audit_log: reject DELETE";
+      sql:"CREATE TRIGGER IF NOT EXISTS audit_log_append_only_delete
+BEFORE DELETE ON audit_log
+BEGIN
+  SELECT RAISE(ABORT, 'audit_log is append-only: DELETE is not permitted');
+END"
+    };
+    (* X8.2 — the sealed mapping table, and the deliberate absence of a plaintext column.
+
+       placeholder_maps, version 4 above, had `original TEXT NOT NULL` and
+       `placeholder TEXT NOT NULL`: the pairing that turns an anonymised transcript back
+       into named people, in the clear, in a file the user's other processes can read. It
+       is rated Maximum in docs/threat-model.md:181 and it is the highest-value data loke
+       holds.
+
+       This table has NO column a plaintext value fits in. That is the point of replacing
+       the table rather than adding columns to it: a future writer cannot put a name in
+       here by accident, because there is nowhere for one to go. request_id and the
+       timestamps are the only cleartext, and they have to be — the row is looked up by
+       request id and expired by date.
+
+       ONE ROW PER REQUEST, not one per entity, and that is a privacy property rather than
+       a normalisation preference. Per-entity rows would make the row count for a request
+       equal to the number of entities detected in it, so `SELECT COUNT() ... WHERE
+       request_id=?` would report how many people a prompt mentioned to anybody who can
+       read the file — metadata about the subject, derived without the key. With one row
+       the whole mapping list is a single sealed payload and that count is not there to be
+       read. What remains is payload LENGTH, which is padded to a 256-byte boundary before
+       sealing so that short maps are indistinguishable from one another; a long map still
+       falls into a visible bucket, and that residual is stated in placeholderstore rather
+       than papered over.
+
+       payload_hex and nonce_hex are TEXT holding lowercase hex, NOT blobs. A BLOB read
+       back as text is a value whose representation SQLite chooses, and this project has
+       been bitten twice by exactly that — str.fromfloat(0.0) writing "0" where a REAL
+       column returns "0.0" broke the audit chain. Hex in a TEXT column has one spelling,
+       so what is read is what was written, byte for byte.
+
+       key_version records which HKDF info label sealed the row, so the derived key can be
+       rotated without a migration that rewrites ciphertext. *)
+    $migration{
+      version:8;
+      description:"create placeholder_map_records: the sealed mapping table";
+      sql:"CREATE TABLE IF NOT EXISTS placeholder_map_records (
+  request_id TEXT PRIMARY KEY,
+  key_version INTEGER NOT NULL,
+  nonce_hex TEXT NOT NULL,
+  payload_hex TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT
+)"
+    };
+    (* And the old plaintext table goes. Nothing ever wrote to it — core.privacy.
+       placeholderstore was the only module that named it and no caller in the repository
+       called that module — so there are no rows to migrate and no data to lose. Leaving it
+       in place would leave a plaintext-shaped hole in the schema for a future writer to
+       fall into, which is the whole reason X8.2 replaces the table instead of extending
+       it.
+
+       DROP frees the table's pages. core.storage.db.openstore sets PRAGMA secure_delete
+       BEFORE running migrations so that on an installation which somehow does hold rows
+       here, those pages are zeroed rather than merely unlinked — measured to happen, see
+       applysecuredelete in that module. One statement per migration: the runner applies
+       only the first statement of a multi-statement string and reports success for the
+       rest. *)
+    $migration{
+      version:9;
+      description:"drop the plaintext placeholder_maps table, superseded by placeholder_map_records";
+      sql:"DROP TABLE IF EXISTS placeholder_maps"
+    };
+    (* Versions 10-16: the memory palace, moved into the one database this toolchain can
+       address. Seven entries because one migration is ONE statement — see the note at the
+       top of this file. *)
+    $migration{
+      version:10;
+      description:"create memory_drawers";
+      sql:memdrawerssql()
+    };
+    $migration{
+      version:11;
+      description:"create memory_closets";
+      sql:memclosetssql()
+    };
+    $migration{
+      version:12;
+      description:"create memory_index";
+      sql:memindexsql()
+    };
+    $migration{
+      version:13;
+      description:"create memory_scores, which had no creator anywhere (M1.7)";
+      sql:memscoressql()
+    };
+    $migration{
+      version:14;
+      description:"index memory_drawers by location";
+      sql:memdrawersidxsql()
+    };
+    $migration{
+      version:15;
+      description:"index memory_index by keyword";
+      sql:memkeywordidxsql()
+    };
+    $migration{
+      version:16;
+      description:"index memory_scores by pii_flagged";
+      sql:mempiiidxsql()
+    };
+    (* Versions 17-23: four tables that no migration created and the indexes they need.
+       One statement per migration — see the note at the top of this file. *)
+    $migration{
+      version:17;
+      description:"create memory_graph_entities (M1.7)";
+      sql:memgraphentitiessql()
+    };
+    $migration{
+      version:18;
+      description:"create memory_graph_relations (M1.7)";
+      sql:memgraphrelationssql()
+    };
+    $migration{
+      version:19;
+      description:"create memory_settings (M1.7)";
+      sql:memsettingssql()
+    };
+    $migration{
+      version:20;
+      description:"create metrics_raw, which core.metrics.collector is the only writer to (DA1.2)";
+      sql:metricsrawsql()
+    };
+    $migration{
+      version:21;
+      description:"index memory_graph_relations by from_id";
+      sql:memgraphfromidxsql()
+    };
+    $migration{
+      version:22;
+      description:"index memory_graph_relations by to_id";
+      sql:memgraphtoidxsql()
+    };
+    $migration{
+      version:23;
+      description:"index metrics_raw by timestamp, which every summary query filters on";
+      sql:metricsrawtsidxsql()
+    };
+    $migration{
+      version:24;
+      description:"create compliance_events, so a violation rate is measured rather than always 0%";
+      sql:complianceeventssql()
+    };
+    $migration{
+      version:25;
+      description:"create kv, core.storage.db's own key/value helpers";
+      sql:kvsql()
+    };
+    $migration{
+      version:26;
+      description:"index compliance_events by timestamp, which both count queries filter on";
+      sql:complianceeventstsidxsql()
+    };
+    (* GA5.15 — two migrations, because db.exec applies one statement (T-40). Rename, not
+       rebuild: RENAME COLUMN is a schema change and rewrites no row, so the append-only
+       triggers are not engaged and no hashed value moves. See core.storage.db.auditcostcols. *)
+    $migration{
+      version:27;
+      description:"rename audit_log.cost_usd to cost_usd_legacy_dollars, so a stale reader fails loudly (GA5.15)";
+      sql:"ALTER TABLE audit_log RENAME COLUMN cost_usd TO cost_usd_legacy_dollars"
+    };
+    $migration{
+      version:28;
+      description:"add audit_log.cost_usd_cents, an exact integer (GA5.15)";
+      sql:"ALTER TABLE audit_log ADD COLUMN cost_usd_cents INTEGER"
+    };
+    (* DA1.6 - output tokens. metrics_raw recorded tokens before and after optimisation, which
+       are both INPUT counts, and had nowhere for what the provider returned, so a
+       per-provider breakdown could not report tokens out without inventing a figure. *)
+    $migration{
+      version:29;
+      description:"add metrics_raw.tokens_out, the provider-reported output tokens (DA1.6)";
+      sql:"ALTER TABLE metrics_raw ADD COLUMN tokens_out INTEGER NOT NULL DEFAULT 0"
+    };
+    $migration{
+      version:30;
+      description:"create decision_trace, one row per governance decision, with no content columns (GA5.5)";
+      sql:decisiontracesql()
+    };
+    $migration{
+      version:31;
+      description:"create disclosure_log, one row per external dispatch, reserved before transport (DA1.7)";
+      sql:disclosurelogsql()
+    };
+    $migration{
+      version:32;
+      description:"add memory_graph_relations.valid_to, so a relation can end and a contradiction can be found (T6.2)";
+      sql:relationvaliditysql()
+    };
+    $migration{
+      version:33;
+      description:"create cli_sessions for the CLI's named sessions, which wrote to the browser's sessions table (X4b.10)";
+      sql:clisessionssql()
+    };
+    $migration{
+      version:34;
+      description:"create nc_artifact_runs, the per-session ledger that bounds the query-shaped channel (NC1.10)";
+      sql:ncartifactrunssql()
+    };
+    $migration{
+      version:35;
+      description:"index nc_artifact_runs by session, which every bound check filters on (NC1.10)";
+      sql:ncartifactrunsidxsql()
+    };
+    $migration{
+      version:36;
+      description:"create approval_requests, the hold-until-approved gate for a require-approval decision, with no text column (GA5.26)";
+      sql:approvalrequestssql()
+    };
+    $migration{
+      version:37;
+      description:"create nc_sessions, the session ids loke issues for the no-custody bound (NC1.13)";
+      sql:ncsessionssql()
+    };
+    $migration{
+      version:38;
+      description:"add occurred_ms to nc_artifact_runs, for the installation-wide window (NC1.13)";
+      sql:ncartifactrunsmssql()
+    };
+    $migration{
+      version:39;
+      description:"index nc_artifact_runs by occurred_ms, which the installation-wide bound filters on (NC1.13)";
+      sql:ncartifactrunsmsidxsql()
+    };
+    (* DA1.10 - spec 6.3, A15. The digest of the disclosure_log row an audit row is bound
+       to, hashed into that row (core.storage.audit.digestbound). ADD COLUMN rewrites no row,
+       so the append-only triggers are not engaged, and an existing row reads NULL and hashes
+       as it did before. *)
+    $migration{
+      version:40;
+      description:"add audit_log.disclosure_digest, so the hash chain covers the disclosure record (DA1.10)";
+      sql:"ALTER TABLE audit_log ADD COLUMN disclosure_digest TEXT"
+    };
+    $migration{
+      version:41;
+      description:"create privacy_layer_metrics, per-layer detection counts, confidences and time for each request, with no value column (F3b.10)";
+      sql:privacylayermetricssql()
+    };
+    $migration{
+      version:42;
+      description:"index privacy_layer_metrics by created_at, which the dashboard aggregates over (F3b.10)";
+      sql:privacylayermetricsidxsql()
+    };
+    (* F3b.10. The digest of a request's privacy_layer_metrics rows, hashed into each audit
+       row on its correlation id (core.storage.audit.digestbound). As with migration 40, an
+       existing row reads NULL and hashes as it did before. *)
+    $migration{
+      version:43;
+      description:"add audit_log.layer_digest, so the hash chain covers the per-layer privacy metrics (F3b.10)";
+      sql:"ALTER TABLE audit_log ADD COLUMN layer_digest TEXT"
+    };
+    $migration{
+      version:44;
+      description:"create governance_alert_ledger, so a governance alert raised on every run is sent once an hour and counted (F3b.8)";
+      sql:governancealertledgersql()
+    };
+    $migration{
+      version:45;
+      description:"create quota_rules, the spending limits the request paths ask (GA5.33)";
+      sql:quotarulessql()
+    };
+    $migration{
+      version:46;
+      description:"create quota_usage, what has been used against each rule in each period (GA5.33)";
+      sql:quotausagesql()
     }
   )
 };

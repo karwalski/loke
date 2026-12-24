@@ -1,0 +1,776 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=moke.finance.budget;
+i=str:std.str;
+i=ft:moke.finance.types;
+i=fc:moke.finance.category;
+
+(* MK21.8 - budget review and planning, computed locally from the session's transactions
+   (MK21.6) and their category assignments (the moke.finance.category contract).
+
+   Every output is a $financefigure carrying an NC1.6 provenance state. A figure is "resolved"
+   only when the data in hand determines it; when it cannot (a month the statements cover only in
+   part, uncategorised spending in the month, too little history for a projection) it is
+   "unresolved", and when there is nothing to compute from it is "no-data". An unresolved or
+   no-data figure has cents 0 and must not be shown as a value.
+
+   No figure here comes from a model: this module imports only std.str and the two finance
+   contracts, and test_finance_budget checks that its import lines stay that way.
+
+   Session-only, like the rest of moke.finance (MK21.2 is undecided): nothing is written to
+   disk or the database, logged or sent. Methods and labels carry no statement value; the
+   merchant in a $recurring is the user's own session data, returned for display only.
+
+   The rules, stated once:
+   - A month is "YYYY-MM". Coverage is a list of inclusive ISO date periods the statements
+     cover; a month is FULL when every day of it is inside some period, PARTIAL when some are,
+     NONE otherwise. coverageof gives each statement's period from its earliest to its latest
+     transaction. The days between two statements are covered only when the later one opens on
+     the balance the earlier one closed on: nothing happened in between. That is taken as proof
+     only for a gap of up to 27 days, shorter than any monthly statement, so a missing month is
+     never covered by balances that agree by chance; never for a nil balance, which any emptied
+     account has; and not when it would fit two different statements. Days before the first
+     statement's first transaction and after the last one's last are not covered, unless the
+     caller adds the period the statement states. Coverage is not kept per account.
+   - Spend is the sum of DEBITS (amountcents below 0) as positive cents; a credit is never
+     spend, so refunds and income do not net it down. Because of that, known spend can only
+     grow as missing data arrives, which is what lets an unresolved month still be called
+     "over" a budget it already exceeds.
+   - A category's spend in a month is resolved when the month is FULL and no debit in that
+     month is uncategorised; unresolved when the month is PARTIAL or some debit in it is
+     uncategorised; no-data when the month is NONE. Zero spend in a full, fully categorised
+     month is a resolved 0.
+   - A transaction's category is the LAST assignment naming its txindex; an assignment outside
+     the list is ignored; none, or category "", is uncategorised.
+   - Budgets are monthly, in positive cents, set by the user per category.
+   - Recurring: transactions grouped by exact cleaned merchant (non-empty) and direction (debit
+     or credit). Walking back from the latest, the run continues while each gap between
+     consecutive dates falls in the same band as the latest gap: weekly 6-8 days, fortnightly
+     13-15, monthly 27-33. A run of 3 or more whose every amount is within 10 percent of the
+     run's median amount is recurring. The typical amount is that median (the lower middle
+     for an even count), signed as the transactions are.
+   - Movers between two months: per category, change is spend after minus spend before,
+     resolved only when both are. Resolved movers come first by size of change, largest
+     first (ties keep category order); the rest follow in category order, never ranked.
+   - Projected position: the starting balance plus the horizon in months times the average
+     monthly net flow (all transactions, credits less debits) over the three most recent FULL
+     months, rounded half away from zero to the cent. Unresolved with fewer than three full
+     months or an unresolved starting balance; no-data when the starting balance is no-data. *)
+
+(* An inclusive span of days the statements cover, as ISO YYYY-MM-DD. *)
+t=$period{from:str;to:str};
+
+(* A user-set monthly budget for one category, in positive cents. *)
+t=$budgetamount{category:str;cents:i64};
+
+(* One category's spend in one month. *)
+t=$categoryspend{category:str;month:str;spent:$financefigure};
+
+(* One month for the whole session: coverage is "full", "partial" or "none". *)
+t=$monthsummary{month:str;coverage:str;spent:$financefigure;uncategorised:$financefigure;net:$financefigure};
+
+(* One category against its budget in one month. status is "within" (resolved spend at or under
+   budget), "over" (known spend already above budget, resolved or not), "unresolved" (spend not
+   resolved and not yet over) or "no-data". *)
+t=$budgetline{category:str;month:str;spent:$financefigure;budget:$financefigure;remaining:$financefigure;status:str};
+
+(* One category's change between two months. *)
+t=$mover{category:str;before:$financefigure;after:$financefigure;change:$financefigure};
+
+(* One detected recurring payment. direction is "debit" or "credit"; cadence "weekly",
+   "fortnightly" or "monthly"; count, firstdate and lastdate describe the regular run. *)
+t=$recurring{merchant:str;direction:str;cadence:str;count:i64;firstdate:str;lastdate:str;typical:$financefigure};
+
+(* A projected position and the history it rests on: average is the monthly net flow used,
+   history the months it was averaged over. *)
+t=$projection{position:$financefigure;average:$financefigure;history:@str;months:i64};
+
+(* One (day, cents) point of a merchant's history, for recurring detection. *)
+t=$point{day:i64;cents:i64;date:str};
+
+(* One import's period, and the running balance before its first transaction and after its last;
+   opens and closes are false where that cannot be known. *)
+t=$importends{period:$period;opens:bool;opening:i64;closes:bool;closing:i64;currency:str};
+
+(* ── Dates ─────────────────────────────────────────────────────────────────────────── *)
+
+f=sub(s:str;a:i64;b:i64):str{
+  <mt str.slice(s;a;b){$ok:v v;$err:e ""}
+};
+
+(* The value of a run of ASCII digits, -1 when empty or not all digits. *)
+f=digits(s:str):i64{
+  let n=str.len(s) as i64;
+  if(n==0){<0-1}el{};
+  let v=mut.0;
+  let ok=mut.true;
+  lp(let i=0;i<n;i=i+1){
+    let c=str.charat(s;i);
+    if(c>47 && c<58){v=v*10+(c-48)}el{ok=false}
+  };
+  if(ok){<v}el{<0-1}
+};
+
+f=pad2(n:i64):str{
+  if(n<10){<"0\(n)"}el{};
+  <"\(n)"
+};
+
+f=isleap(y:i64):bool{
+  <(y%4==0 && y%100!=0) || y%400==0
+};
+
+f=daysinmonth(y:i64;mo:i64):i64{
+  if(mo==2){
+    if(isleap(y)){<29}el{<28}
+  }el{};
+  if(mo==4 || mo==6 || mo==9 || mo==11){<30}el{};
+  <31
+};
+
+(* Days since 1970-01-01 of a civil date (proleptic Gregorian, years 0 and on). *)
+f=civilday(y0:i64;mo:i64;d:i64):i64{
+  let y=if(mo<=2){y0-1}el{y0};
+  let era=y/400;
+  let yoe=y-era*400;
+  let doy=(153*(if(mo>2){mo-3}el{mo+9})+2)/5+d-1;
+  <era*146097+yoe*365+yoe/4-yoe/100+doy-719468
+};
+
+(* The day number of an ISO YYYY-MM-DD date, -1 when it is not one. *)
+f=dayno(iso:str):i64{
+  if((str.len(iso) as i64)!=10){<0-1}el{};
+  let y=digits(sub(iso;0;4));
+  let mo=digits(sub(iso;5;7));
+  let d=digits(sub(iso;8;10));
+  if(y<1 || mo<1 || mo>12 || d<1){<0-1}el{};
+  if(d>daysinmonth(y;mo)){<0-1}el{};
+  <civilday(y;mo;d)
+};
+
+(* A month as a count of months (year*12 + month-1), -1 when the text is not YYYY-MM. *)
+f=monthkey(month:str):i64{
+  if((str.len(month) as i64)!=7){<0-1}el{};
+  let y=digits(sub(month;0;4));
+  let mo=digits(sub(month;5;7));
+  if(y<1 || mo<1 || mo>12){<0-1}el{};
+  <y*12+mo-1
+};
+
+f=monthtext(key:i64):str{
+  let y=key/12;
+  <"\(y)-\(pad2(key%12+1))"
+};
+
+(* The month of an ISO date, "" when it is not one. *)
+f=monthof(iso:str):str{
+  if(dayno(iso)<0){<""}el{};
+  <sub(iso;0;7)
+};
+
+(* ── Coverage ──────────────────────────────────────────────────────────────────────── *)
+
+(* cover with one more period, joined to any it overlaps or adjoins. *)
+f=withperiod(cover:@$period;added:$period):@$period{
+  let from=mut.added.from;
+  let to=mut.added.to;
+  let out=mut.@();
+  lp(let i=0;i<cover.len;i=i+1){
+    let p:$period=cover.get(i);
+    if(dayno(p.from)<=dayno(to)+1 && dayno(p.to)>=dayno(from)-1){
+      if(dayno(p.from)<dayno(from)){from=p.from}el{};
+      if(dayno(p.to)>dayno(to)){to=p.to}el{}
+    }el{out=out.push(p)}
+  };
+  <out.push($period{from:from;to:to})
+};
+
+(* The transactions dated on one day, in statement order. *)
+f=ondate(txs:@$transaction;date:str):@$transaction{
+  let out=mut.@();
+  lp(let i=0;i<txs.len;i=i+1){
+    let tx:$transaction=txs.get(i);
+    if(str.eq(tx.date;date)){out=out.push(tx)}el{}
+  };
+  <out
+};
+
+(* mine is one import's transactions and period its span. The opening balance is the first
+   transaction's running balance less its amount. *)
+f=endsof(mine:@$transaction;period:$period):$importends{
+  let early=ondate(mine;period.from);
+  let late=ondate(mine;period.to);
+  let a=edgeofday(mine;early;false);
+  let z=edgeofday(mine;late;true);
+  let first:$transaction=early.get(if(a<0){0}el{a});
+  let last:$transaction=late.get(if(z<0){0}el{z});
+  <$importends{period:period;opens:a>=0 && first.hasbalance;opening:first.balancecents-first.amountcents;closes:z>=0 && last.hasbalance;closing:last.balancecents;currency:last.currency}
+};
+
+f=longestgap():i64{
+  <27
+};
+
+(* Whether b can be the statement straight after a: the rule at the top of this file, less the
+   check that no other statement fits. *)
+f=follows(a:$importends;b:$importends):bool{
+  if(!a.closes || !b.opens || a.closing!=b.opening || a.closing==0 || !str.eq(a.currency;b.currency)){<false}el{};
+  let between=dayno(b.period.from)-dayno(a.period.to)-1;
+  <between>=0 && between<=longestgap()
+};
+
+(* The days between two statements that follow on, as periods running from the last transaction of
+   one to the first of the next. One that fits two statements starting, or ending, on different
+   days is left out: the balance does not say which it belongs to. *)
+f=quietgaps(ends:@$importends):@$period{
+  let out:@$period=mut.@();
+  lp(let i=0;i<ends.len;i=i+1){
+    let a:$importends=ends.get(i);
+    lp(let j=0;j<ends.len;j=j+1){
+      let b:$importends=ends.get(j);
+      if(follows(a;b)){
+        let alone=mut.true;
+        lp(let k=0;k<ends.len;k=k+1){
+          let c:$importends=ends.get(k);
+          if(follows(a;c) && !str.eq(c.period.from;b.period.from)){alone=false}el{};
+          if(follows(c;b) && !str.eq(c.period.to;a.period.to)){alone=false}el{}
+        };
+        if(alone){out=out.push($period{from:a.period.to;to:b.period.from})}el{}
+      }el{}
+    }
+  };
+  <out
+};
+
+(* Each import's period from its earliest to its latest dated transaction, with the quiet days
+   between statements whose balances follow on, overlapping and adjoining ones joined; empty when no date is readable. Imports are told apart by
+   ft.importsof. Pass every imported transaction, those deduplication hid included (a
+   moke.finance.dedup $session's all): without them a statement's period is understated. *)
+f=coverageof(txs:@$transaction):@$period{
+  <coverageofimports(txs;ft.importsof(txs))
+};
+
+(* The same, with each transaction's import number given, index-aligned with txs. Numbers that
+   do not cover txs are not used. *)
+f=coverageofimports(txs:@$transaction;given:@i64):@$period{
+  let imports:@i64=if(given.len==txs.len){given}el{ft.importsof(txs)};
+  let cover:@$period=mut.@();
+  let done:@i64=mut.@();
+  let ends:@$importends=mut.@();
+  lp(let i=0;i<imports.len;i=i+1){
+    let id=imports.get(i);
+    let seen=mut.false;
+    lp(let k=0;k<done.len;k=k+1){
+      if(done.get(k)==id){seen=true}el{}
+    };
+    if(!seen){
+      done=done.push(id);
+      let mine=mut.@();
+      lp(let j=i;j<txs.len;j=j+1){
+        if(imports.get(j)==id){mine=mine.push(txs.get(j))}el{}
+      };
+      let span=spanof(mine);
+      if(span.len==1){
+        cover=withperiod(cover;span.get(0));
+        ends=ends.push(endsof(mine;span.get(0)))
+      }el{}
+    }el{}
+  };
+  let gaps=quietgaps(ends);
+  lp(let g=0;g<gaps.len;g=g+1){cover=withperiod(cover;gaps.get(g))};
+  <cover
+};
+
+(* One import's period from its earliest to its latest dated transaction; empty when none has a
+   readable date. *)
+f=spanof(txs:@$transaction):@$period{
+  let lo=mut.0-1;
+  let hi=mut.0-1;
+  let lod=mut."";
+  let hid=mut."";
+  lp(let i=0;i<txs.len;i=i+1){
+    let tx:$transaction=txs.get(i);
+    let d=dayno(tx.date);
+    if(d>=0){
+      if(lo<0 || d<lo){lo=d;lod=tx.date}el{};
+      if(hi<0 || d>hi){hi=d;hid=tx.date}el{}
+    }el{}
+  };
+  if(lo<0){
+    let none:@$period=@();
+    <none
+  }el{};
+  <@($period{from:lod;to:hid})
+};
+
+f=covered(day:i64;cover:@$period):bool{
+  let hit=mut.false;
+  lp(let i=0;i<cover.len;i=i+1){
+    let p:$period=cover.get(i);
+    let a=dayno(p.from);
+    let b=dayno(p.to);
+    if(a>=0 && b>=0 && day>=a && day<=b){hit=true}el{}
+  };
+  <hit
+};
+
+(* "full", "partial" or "none": how much of the month the periods cover. *)
+f=monthcoverage(month:str;cover:@$period):str{
+  let key=monthkey(month);
+  if(key<0){<"none"}el{};
+  let y=key/12;
+  let mo=key%12+1;
+  let first=civilday(y;mo;1);
+  let n=daysinmonth(y;mo);
+  let inside=mut.0;
+  lp(let k=0;k<n;k=k+1){
+    if(covered(first+k;cover)){inside=inside+1}el{}
+  };
+  if(inside==n){<"full"}el{};
+  if(inside>0){<"partial"}el{};
+  <"none"
+};
+
+(* Every month from the earliest to the latest found in the transactions and the coverage, in
+   order, including months between with nothing in them. *)
+f=monthspan(txs:@$transaction;cover:@$period):@str{
+  let lo=mut.0-1;
+  let hi=mut.0-1;
+  let dates=mut.@();
+  lp(let i=0;i<txs.len;i=i+1){
+    dates=dates.push(txs.get(i).date)
+  };
+  lp(let j=0;j<cover.len;j=j+1){
+    let p:$period=cover.get(j);
+    dates=dates.push(p.from);
+    dates=dates.push(p.to)
+  };
+  lp(let k=0;k<dates.len;k=k+1){
+    let mk=monthkey(monthof(dates.get(k)));
+    if(mk>=0){
+      if(lo<0 || mk<lo){lo=mk}el{};
+      if(hi<0 || mk>hi){hi=mk}el{}
+    }el{}
+  };
+  let out=mut.@();
+  if(lo>=0){
+    lp(let q=lo;q<=hi;q=q+1){out=out.push(monthtext(q))}
+  }el{};
+  <out
+};
+
+(* ── Categories ────────────────────────────────────────────────────────────────────── *)
+
+(* Each transaction's category, index-aligned with txs; "" for uncategorised. The last
+   assignment naming an index wins; an index outside the list is ignored. *)
+f=categoriesof(txs:@$transaction;assigns:@$categoryassignment):@str{
+  let out=mut.@();
+  lp(let i=0;i<txs.len;i=i+1){
+    let cat=mut."";
+    lp(let k=0;k<assigns.len;k=k+1){
+      let a:$categoryassignment=assigns.get(k);
+      if(a.txindex==i){cat=a.category}el{}
+    };
+    out=out.push(cat)
+  };
+  <out
+};
+
+f=hasstr(xs:@str;s:str):bool{
+  let hit=mut.false;
+  lp(let i=0;i<xs.len;i=i+1){
+    if(str.eq(xs.get(i);s)){hit=true}el{}
+  };
+  <hit
+};
+
+f=hascategory(xs:@str;name:str):bool{
+  let hit=mut.false;
+  lp(let i=0;i<xs.len;i=i+1){
+    if(fc.samecategory(xs.get(i);name)){hit=true}el{}
+  };
+  <hit
+};
+
+(* The distinct non-empty categories in use, in the order they first appear in txs. *)
+f=categoriesinuse(cats:@str):@str{
+  let out=mut.@();
+  lp(let i=0;i<cats.len;i=i+1){
+    let c:str=cats.get(i);
+    if(str.len(c)>0 && !hascategory(out;c)){out=out.push(c)}el{}
+  };
+  <out
+};
+
+(* ── Spend ─────────────────────────────────────────────────────────────────────────── *)
+
+(* Debits in the month, as positive cents. which is the category to count, or "" with
+   uncatonly true for the uncategorised debits, or every debit with all true. *)
+f=debits(txs:@$transaction;cats:@str;month:str;which:str;all:bool):i64{
+  let sum=mut.0;
+  lp(let i=0;i<txs.len;i=i+1){
+    let tx:$transaction=txs.get(i);
+    if(tx.amountcents<0 && str.eq(monthof(tx.date);month)){
+      if(all || fc.samecategory(cats.get(i);which)){sum=sum-tx.amountcents}el{}
+    }el{}
+  };
+  <sum
+};
+
+f=netflow(txs:@$transaction;month:str):i64{
+  let sum=mut.0;
+  lp(let i=0;i<txs.len;i=i+1){
+    let tx:$transaction=txs.get(i);
+    if(str.eq(monthof(tx.date);month)){sum=sum+tx.amountcents}el{}
+  };
+  <sum
+};
+
+f=hasuncategorised(txs:@$transaction;cats:@str;month:str):bool{
+  let hit=mut.false;
+  lp(let i=0;i<txs.len;i=i+1){
+    let tx:$transaction=txs.get(i);
+    if(tx.amountcents<0 && str.eq(monthof(tx.date);month) && str.len(cats.get(i))==0){hit=true}el{}
+  };
+  <hit
+};
+
+(* The figure for a month-level amount that needs only coverage to resolve. *)
+f=coveredfigure(label:str;cents:i64;coverage:str;method:str):$financefigure{
+  if(str.eq(coverage;"none")){<fc.nodatafigure(label;"no statement covers this month")}el{};
+  if(str.eq(coverage;"partial")){<fc.unresolvedfigure(label;"the statements cover only part of this month")}el{};
+  <fc.resolvedfigure(label;cents;method)
+};
+
+(* One category's spend in one month, given the per-transaction categories. *)
+f=spendwith(txs:@$transaction;cats:@str;cover:@$period;category:str;month:str):$financefigure{
+  let label="\(category) spend \(month)";
+  let cv=monthcoverage(month;cover);
+  if(!str.eq(cv;"full")){<coveredfigure(label;0;cv;"")}el{};
+  if(hasuncategorised(txs;cats;month)){<fc.unresolvedfigure(label;"some spending this month is uncategorised")}el{};
+  <fc.resolvedfigure(label;debits(txs;cats;month;category;false);"sum of the month's debits in this category")
+};
+
+(* One category's spend in one month. *)
+f=spend(txs:@$transaction;assigns:@$categoryassignment;cover:@$period;category:str;month:str):$financefigure{
+  <spendwith(txs;categoriesof(txs;assigns);cover;category;month)
+};
+
+(* Every category in use against every month in the span, category-major. *)
+f=spendtable(txs:@$transaction;assigns:@$categoryassignment;cover:@$period):@$categoryspend{
+  let cats=categoriesof(txs;assigns);
+  let names=categoriesinuse(cats);
+  let months=monthspan(txs;cover);
+  let out=mut.@();
+  lp(let c=0;c<names.len;c=c+1){
+    lp(let k=0;k<months.len;k=k+1){
+      let nm:str=names.get(c);
+      let mo:str=months.get(k);
+      out=out.push($categoryspend{category:nm;month:mo;spent:spendwith(txs;cats;cover;nm;mo)})
+    }
+  };
+  <out
+};
+
+(* Each month in the span: total spend, uncategorised spend and net flow, each resolved only
+   when the month is fully covered. *)
+f=monthsummaries(txs:@$transaction;assigns:@$categoryassignment;cover:@$period):@$monthsummary{
+  let cats=categoriesof(txs;assigns);
+  let months=monthspan(txs;cover);
+  let out=mut.@();
+  lp(let k=0;k<months.len;k=k+1){
+    let mo:str=months.get(k);
+    let cv=monthcoverage(mo;cover);
+    let sp=coveredfigure("spend \(mo)";debits(txs;cats;mo;"";true);cv;"sum of the month's debits");
+    let un=coveredfigure("uncategorised spend \(mo)";debits(txs;cats;mo;"";false);cv;"sum of the month's uncategorised debits");
+    out=out.push($monthsummary{month:mo;coverage:cv;spent:sp;uncategorised:un;net:coveredfigure("net flow \(mo)";netflow(txs;mo);cv;"the month's credits less its debits")})
+  };
+  <out
+};
+
+(* ── Budgets ───────────────────────────────────────────────────────────────────────── *)
+
+f=lineformonth(txs:@$transaction;cats:@str;cover:@$period;b:$budgetamount;month:str):$budgetline{
+  let sp=spendwith(txs;cats;cover;b.category;month);
+  let bf=fc.resolvedfigure("\(b.category) budget \(month)";b.cents;"the monthly budget the user set");
+  let rlabel="\(b.category) remaining \(month)";
+  let known=debits(txs;cats;month;b.category;false);
+  if(str.eq(sp.state;"no-data")){
+    <$budgetline{category:b.category;month:month;spent:sp;budget:bf;remaining:fc.nodatafigure(rlabel;"no statement covers this month");status:"no-data"}
+  }el{};
+  if(str.eq(sp.state;"unresolved")){
+    <$budgetline{category:b.category;month:month;spent:sp;budget:bf;remaining:fc.unresolvedfigure(rlabel;"the month's spend is not resolved");status:if(known>b.cents){"over"}el{"unresolved"}}
+  }el{};
+  <$budgetline{category:b.category;month:month;spent:sp;budget:bf;remaining:fc.resolvedfigure(rlabel;b.cents-sp.cents;"budget less the month's spend");status:if(sp.cents>b.cents){"over"}el{"within"}}
+};
+
+(* Each budget against each month in the span, budget-major: the trend of a category against
+   its budget is its lines in month order. *)
+f=budgettrend(txs:@$transaction;assigns:@$categoryassignment;cover:@$period;budgets:@$budgetamount):@$budgetline{
+  let cats=categoriesof(txs;assigns);
+  let months=monthspan(txs;cover);
+  let out=mut.@();
+  lp(let b=0;b<budgets.len;b=b+1){
+    lp(let k=0;k<months.len;k=k+1){
+      out=out.push(lineformonth(txs;cats;cover;budgets.get(b);months.get(k)))
+    }
+  };
+  <out
+};
+
+(* ── Movers ────────────────────────────────────────────────────────────────────────── *)
+
+f=absval(n:i64):i64{
+  if(n<0){<0-n}el{};
+  <n
+};
+
+f=moverfor(txs:@$transaction;cats:@str;cover:@$period;category:str;before:str;after:str):$mover{
+  let bf=spendwith(txs;cats;cover;category;before);
+  let af=spendwith(txs;cats;cover;category;after);
+  let label="\(category) change \(before) to \(after)";
+  if(str.eq(bf.state;"resolved") && str.eq(af.state;"resolved")){
+    <$mover{category:category;before:bf;after:af;change:fc.resolvedfigure(label;af.cents-bf.cents;"spend in the later month less spend in the earlier")}
+  }el{};
+  if(str.eq(bf.state;"unresolved") || str.eq(af.state;"unresolved")){
+    <$mover{category:category;before:bf;after:af;change:fc.unresolvedfigure(label;"one of the months' spend is not resolved")}
+  }el{};
+  <$mover{category:category;before:bf;after:af;change:fc.nodatafigure(label;"no statement covers one of the months")}
+};
+
+(* Every category in use, the resolved changes first, largest change first. *)
+f=movers(txs:@$transaction;assigns:@$categoryassignment;cover:@$period;before:str;after:str):@$mover{
+  let cats=categoriesof(txs;assigns);
+  let names=categoriesinuse(cats);
+  let ranked=mut.@();
+  let rest=mut.@();
+  lp(let c=0;c<names.len;c=c+1){
+    let mv=moverfor(txs;cats;cover;names.get(c);before;after);
+    if(str.eq(mv.change.state;"resolved")){
+      (* Insert after every ranked mover at least as large, so ties keep category order. *)
+      let size=absval(mv.change.cents);
+      let next=mut.@();
+      let placed=mut.false;
+      lp(let k=0;k<ranked.len;k=k+1){
+        let r:$mover=ranked.get(k);
+        if(!placed && absval(r.change.cents)<size){next=next.push(mv);placed=true}el{};
+        next=next.push(r)
+      };
+      if(!placed){next=next.push(mv)}el{};
+      ranked=next
+    }el{
+      rest=rest.push(mv)
+    }
+  };
+  lp(let q=0;q<rest.len;q=q+1){ranked=ranked.push(rest.get(q))};
+  <ranked
+};
+
+(* ── Recurring payments ────────────────────────────────────────────────────────────── *)
+
+f=cadence(gap:i64):str{
+  if(gap>=6 && gap<=8){<"weekly"}el{};
+  if(gap>=13 && gap<=15){<"fortnightly"}el{};
+  if(gap>=27 && gap<=33){<"monthly"}el{};
+  <""
+};
+
+f=directionof(cents:i64):str{
+  if(cents<0){<"debit"}el{};
+  <"credit"
+};
+
+(* The merchant's dated points in one direction, sorted by day (stable). *)
+f=pointsfor(txs:@$transaction;merchant:str;direction:str):@$point{
+  let pts=mut.@();
+  lp(let i=0;i<txs.len;i=i+1){
+    let tx:$transaction=txs.get(i);
+    let d=dayno(tx.date);
+    if(d>=0 && str.eq(tx.merchant;merchant) && str.eq(directionof(tx.amountcents);direction)){
+      let p=$point{day:d;cents:tx.amountcents;date:tx.date};
+      let next=mut.@();
+      let placed=mut.false;
+      lp(let k=0;k<pts.len;k=k+1){
+        let q:$point=pts.get(k);
+        if(!placed && q.day>d){next=next.push(p);placed=true}el{};
+        next=next.push(q)
+      };
+      if(!placed){next=next.push(p)}el{};
+      pts=next
+    }el{}
+  };
+  <pts
+};
+
+(* The lower-middle of the absolute amounts. *)
+f=medianabs(pts:@$point):i64{
+  let sorted=mut.@();
+  lp(let i=0;i<pts.len;i=i+1){
+    let v=absval(pts.get(i).cents);
+    let next=mut.@();
+    let placed=mut.false;
+    lp(let k=0;k<sorted.len;k=k+1){
+      let s:i64=sorted.get(k);
+      if(!placed && s>v){next=next.push(v);placed=true}el{};
+      next=next.push(s)
+    };
+    if(!placed){next=next.push(v)}el{};
+    sorted=next
+  };
+  if(sorted.len==0){<0}el{};
+  <sorted.get((sorted.len-1)/2)
+};
+
+(* The regular run ending at the latest point, latest first; empty when the latest gap is in
+   no band. *)
+f=latestrun(pts:@$point):@$point{
+  let none:@$point=@();
+  if(pts.len<2){<none}el{};
+  let last:$point=pts.get(pts.len-1);
+  let prev:$point=pts.get(pts.len-2);
+  let band=cadence(last.day-prev.day);
+  if(str.len(band)==0){<none}el{};
+  let run=mut.@(last;prev);
+  let going=mut.true;
+  lp(let i=(pts.len as i64)-3;i>=0;i=i-1){
+    if(going){
+      let p:$point=pts.get(i);
+      if(str.eq(cadence(run.get(run.len-1).day-p.day);band)){run=run.push(p)}el{going=false}
+    }el{}
+  };
+  <run
+};
+
+f=detectone(txs:@$transaction;merchant:str;direction:str):@$recurring{
+  let none:@$recurring=@();
+  let run=latestrun(pointsfor(txs;merchant;direction));
+  if(run.len<3){<none}el{};
+  let med=medianabs(run);
+  let near=mut.true;
+  lp(let i=0;i<run.len;i=i+1){
+    if(absval(absval(run.get(i).cents)-med)*10>med){near=false}el{}
+  };
+  if(!near){<none}el{};
+  let newest:$point=run.get(0);
+  let second:$point=run.get(1);
+  let oldest:$point=run.get(run.len-1);
+  let typ=fc.resolvedfigure("typical recurring amount";if(str.eq(direction;"debit")){0-med}el{med};"median of the regular payments");
+  <@($recurring{merchant:merchant;direction:direction;cadence:cadence(newest.day-second.day);count:run.len;firstdate:oldest.date;lastdate:newest.date;typical:typ})
+};
+
+(* Every recurring payment in txs, in the order each merchant and direction first appears. *)
+f=findrecurring(txs:@$transaction):@$recurring{
+  let seen=mut.@();
+  let out=mut.@();
+  lp(let i=0;i<txs.len;i=i+1){
+    let tx:$transaction=txs.get(i);
+    let dir=directionof(tx.amountcents);
+    let key="\(dir) \(tx.merchant)";
+    if(str.len(tx.merchant)>0 && !hasstr(seen;key)){
+      seen=seen.push(key);
+      let found=detectone(txs;tx.merchant;dir);
+      lp(let k=0;k<found.len;k=k+1){out=out.push(found.get(k))}
+    }el{}
+  };
+  <out
+};
+
+(* ── Projection ────────────────────────────────────────────────────────────────────── *)
+
+(* The last transaction of one day of one import, or with last false the first, as an index into
+   day (that day's rows, in statement order); -1 when it cannot be known. The day's running balances decide when they
+   follow in one direction only; otherwise the order the import's dates run in. *)
+f=edgeofday(all:@$transaction;day:@$transaction;last:bool):i64{
+  if(day.len<2){<(day.len as i64)-1}el{};
+  let down=ft.chainbreaks(day;false);
+  let up=ft.chainbreaks(day;true);
+  let order=mut.ft.dateorder(all);
+  if(down==0 && up>0){order="oldest"}el{};
+  if(up==0 && down>0){order="newest"}el{};
+  if(str.len(order)==0){<0-1}el{};
+  if(str.eq(order;"oldest")==last){<(day.len as i64)-1}el{};
+  <0
+};
+
+(* The balance after the last transaction of the latest date, whether the statement lists the
+   oldest or the newest first. Unresolved when that row states no balance, when the order of the
+   day's rows cannot be known, or when two statements end that day on different balances; no-data
+   when there are no dated transactions. *)
+f=latestbalance(txs:@$transaction):$financefigure{
+  let label="latest balance";
+  let best=mut.0-1;
+  lp(let i=0;i<txs.len;i=i+1){
+    let d=dayno(txs.get(i).date);
+    if(d>best){best=d}el{}
+  };
+  if(best<0){<fc.nodatafigure(label;"no dated transactions")}el{};
+  let imports=ft.importsof(txs);
+  let lastid=mut.0;
+  lp(let i=0;i<imports.len;i=i+1){
+    if(imports.get(i)>lastid){lastid=imports.get(i)}el{}
+  };
+  let ends=mut.0;
+  let cents=mut.0;
+  lp(let id=0;id<=lastid;id=id+1){
+    let mine=mut.@();
+    let day=mut.@();
+    lp(let j=0;j<txs.len;j=j+1){
+      if(imports.get(j)==id){
+        let tx:$transaction=txs.get(j);
+        mine=mine.push(tx);
+        if(dayno(tx.date)==best){day=day.push(tx)}el{}
+      }el{}
+    };
+    if(day.len>0){
+      let at=edgeofday(mine;day;true);
+      if(at<0){<fc.unresolvedfigure(label;"the order of the latest day's transactions cannot be known")}el{};
+      let end:$transaction=day.get(at);
+      if(!end.hasbalance){<fc.unresolvedfigure(label;"the statement states no running balance")}el{};
+      if(ends>0 && end.balancecents!=cents){<fc.unresolvedfigure(label;"two statements end on the latest day with different balances")}el{};
+      ends=ends+1;
+      cents=end.balancecents
+    }el{}
+  };
+  <fc.resolvedfigure(label;cents;"the running balance after the latest transaction")
+};
+
+(* n divided by d (d above 0), rounded half away from zero. *)
+f=rounddiv(n:i64;d:i64):i64{
+  if(n<0){<0-((0-n)*2+d)/(2*d)}el{};
+  <(n*2+d)/(2*d)
+};
+
+f=historyneeded():i64{
+  <3
+};
+
+(* The position months ahead of start, by the method at the top of this file. *)
+f=project(txs:@$transaction;cover:@$period;start:$financefigure;months:i64):$projection{
+  let label="projected position in \(months) months";
+  let alabel="average monthly net flow";
+  let span=monthspan(txs;cover);
+  let hist=mut.@();
+  lp(let k=(span.len as i64)-1;k>=0;k=k-1){
+    let mo:str=span.get(k);
+    if(hist.len<historyneeded() && str.eq(monthcoverage(mo;cover);"full")){hist=hist.push(mo)}el{}
+  };
+  if(hist.len<historyneeded()){
+    let few="fewer than three complete months of history";
+    <$projection{position:fc.unresolvedfigure(label;few);average:fc.unresolvedfigure(alabel;few);history:hist;months:months}
+  }el{};
+  let total=mut.0;
+  lp(let q=0;q<hist.len;q=q+1){total=total+netflow(txs;hist.get(q))};
+  let avg=rounddiv(total;historyneeded());
+  let af=fc.resolvedfigure(alabel;avg;"mean net flow of the three most recent complete months");
+  if(months<1){
+    <$projection{position:fc.unresolvedfigure(label;"the horizon must be at least one month");average:af;history:hist;months:months}
+  }el{};
+  if(str.eq(start.state;"no-data")){
+    <$projection{position:fc.nodatafigure(label;"there is no starting balance");average:af;history:hist;months:months}
+  }el{};
+  if(!str.eq(start.state;"resolved")){
+    <$projection{position:fc.unresolvedfigure(label;"the starting balance is not resolved");average:af;history:hist;months:months}
+  }el{};
+  <$projection{position:fc.resolvedfigure(label;start.cents+months*avg;"starting balance plus the months times the average monthly net flow");average:af;history:hist;months:months}
+};

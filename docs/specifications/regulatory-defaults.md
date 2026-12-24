@@ -12,6 +12,24 @@ loke intercepts, anonymises, and routes LLM traffic on behalf of users. Differen
 
 Each preset is a **starting point**. Users and enterprise administrators can override any individual setting. The default preset is **EU GDPR**, chosen because it is the most restrictive general-purpose baseline and provides the safest out-of-box experience.
 
+> **What a preset is, and what it is not.** loke ships a **policy preset** for each regulation named here:
+> a set of defaults for detection scope, consensus strategy, confidence thresholds, retention, provider
+> allow-listing and audit behaviour, chosen to be a defensible opening position under that regulation.
+> Selecting a preset does not make a deployment compliant with the regulation, and this document does not
+> claim it does. Compliance is a property of an organisation's processing as a whole — its lawful basis, its
+> contracts, its processes and its assessment — and it is determined by that organisation and its assessor.
+> Where a statement below reads as a determination rather than a configuration, treat it as a bug and report
+> it. Detection is also not guaranteed: this project's own threat model states that no combination of layers
+> guarantees complete detection (`docs/threat-model.md` §10.6), and there is no recall measurement against a
+> labelled corpus yet (AD1.1).
+>
+> **The YAML blocks below are the specified configuration schema, not a description of running behaviour.**
+> Four fields in them are not honoured by any code today, and a reader should not infer the behaviour from
+> the setting: `placeholder_format` (the placeholder generator emits `[TYPE_N]` unconditionally and reads no
+> format setting), `hash_chain` (the stored digest covers two non-secret fields and does not incorporate the
+> previous row — **GA5.2**, **GA5.3**), and `pipeline_failure_action` / `outbound_validation` (no outbound
+> re-scan exists, and the detection path currently fails **open** — **NC1.9**).
+
 ---
 
 ## Table of Contents
@@ -28,6 +46,7 @@ Each preset is a **starting point**. Users and enterprise administrators can ove
 10. [Colorado AI Act](#10-colorado-ai-act)
 11. [Cross-Regulation Conflicts and Resolution](#11-cross-regulation-conflicts-and-resolution)
 12. [loke Configuration Schema Reference](#12-loke-configuration-schema-reference)
+13. [APRA Prudential Standards CPS 234 and CPS 230](#13-apra-prudential-standards-cps-234-and-cps-230)
 
 ---
 
@@ -55,7 +74,7 @@ GDPR is enforced by national Data Protection Authorities (DPAs). Maximum fines a
 
 ### 2.2 Key Requirements Relevant to loke
 
-- **Lawful basis for processing** (Art. 6): loke's processing of user data locally relies on legitimate interest or contract performance. Sending data to cloud LLMs requires a lawful basis — loke's anonymisation pipeline is designed to remove the need for one by ensuring no personal data leaves the device.
+- **Lawful basis for processing** (Art. 6): loke's processing of user data locally relies on legitimate interest or contract performance. Sending data to cloud LLMs requires a lawful basis — loke's anonymisation pipeline is designed to reduce what is disclosed. It does **not** remove the need for a lawful basis: pseudonymised data remains personal data, as this document itself states below, and loke holds the re-identification mapping. Recent case law makes personal-data status context-dependent rather than absolute, which is a matter for the deployment's own assessment.
 - **Data minimisation** (Art. 5(1)(c)): Only data adequate, relevant, and limited to what is necessary may be processed. loke's token optimisation pipeline directly serves this principle.
 - **Purpose limitation** (Art. 5(1)(b)): Data collected for one purpose must not be repurposed. loke must not use PII mappings or audit data for any purpose beyond the original interaction.
 - **Storage limitation** (Art. 5(1)(e)): Personal data must not be kept longer than necessary. PII mapping tables must be purged after the interaction lifecycle completes.
@@ -92,11 +111,65 @@ GDPR distinguishes between **anonymisation** (irreversible, data is no longer pe
 
 **loke EU GDPR preset behaviour:**
 
-- **Outbound data to cloud LLMs:** Full anonymisation by default. Placeholder tokens ($c1, $l2) must not be reversible by the LLM provider. The mapping table is stored locally and never transmitted.
-- **Local processing:** Pseudonymisation is acceptable because the data never leaves the device and the mapping is under the user's control.
-- **Reversibility:** The local mapping table enables response restoration. This is acceptable because the mapping never leaves the device. Under GDPR, pseudonymised data on a single device under user control carries minimal risk.
-- **Special category data (Art. 9):** Must be fully anonymised before any cloud transmission. No pseudonymised special category data may be sent externally, even with safeguards. loke must block or fully redact (replace with generic tokens, not consistent placeholders) special category data when the EU GDPR preset is active.
-- **Recital 26 threshold:** Anonymisation must render re-identification "reasonably unlikely" considering "all the means reasonably likely to be used." Consistent placeholder tokens across a conversation are acceptable provided the conversation context alone does not enable re-identification.
+- **Outbound data to cloud LLMs on the fallback path:** detected entities are replaced with placeholder
+  tokens of the form `[EMAIL_1]`, `[PERSON_2]`, which must not be reversible by the LLM provider. The
+  mapping table is stored locally and never transmitted. Note the terminology: because loke retains the
+  mapping, this is **pseudonymisation** in the Art. 4(5) sense, not anonymisation — the preset's job is to
+  minimise what is disclosed, not to take the data outside the Regulation. On the **primary** path no
+  entity values are transmitted at all (`docs/architecture.md` §4.1), which is the stronger position and
+  the one to prefer where the task allows it.
+- **Local processing:** Pseudonymisation is acceptable because the data never leaves the device and the
+  mapping is under the user's control.
+- **Reversibility:** The local mapping table enables response restoration within the originating request.
+  The mapping never leaves the device. Two qualifications belong with that: the mapping database is
+  **plaintext on disk** today, because the toolchain links plain SQLite and silently ignores the encryption
+  pragma (X8), so the "under the user's control" argument currently rests on OS file permissions and
+  full-disk encryption rather than on application-level encryption; and loke holding the mapping is
+  precisely what keeps loke a controller of personal data. Whether the *provider* also holds personal data
+  is a separate, context-dependent question (CJEU C-413/23 P, 4 September 2025) and is a matter for the
+  deployment's own assessment.
+- **Special category data (Art. 9):** Must be fully anonymised before any cloud transmission. No pseudonymised special category data may be sent externally, even with safeguards. loke must block or fully redact special category data when the EU GDPR preset is active. The instruction previously read "replace with generic tokens, not consistent placeholders", which presumed a distinction the implementation does not make — see the Recital 26 bullet below. Until PL1.3 chooses a scoping policy there are no consistent placeholders to contrast generic tokens *with*; the operative requirement for this preset is that the token carries no distinguishing information about the entity it replaced.
+- **Recital 26 threshold:** Anonymisation must render re-identification "reasonably unlikely" considering
+  "all the means reasonably likely to be used." This document previously reasoned at length about whether
+  *consistent* placeholder tokens across a conversation meet that threshold. **That reasoning assumed a
+  property the code does not have, and it is withdrawn.** What the code does:
+  - Placeholder indices come from `makeplaceholder(entitytype, index)`, and the index passed in is the
+    length of the **whole entity array** (`regex.tk:85`, `presidio.tk:166`). So an index is ordinal within
+    a single request and is shared across entity types — the second entity found is `_2` whether it is an
+    email or a card number.
+  - Consequently the same value receives a **different token in a different prompt**, depending only on
+    where in that prompt it happened to be found. There is no cross-prompt consistency, and therefore no
+    linkage channel arising *from* consistency — because there is no consistent mapping to link on.
+  - The stored mapping is scoped `WHERE request_id=?` with a 24-hour expiry, so it is not reused across
+    requests either.
+
+  **The Recital 26 question is therefore still open, not answered.** Deciding the scoping policy
+  deliberately — stable-per-entity tokens, which aid coherence and do introduce a cross-prompt linkage
+  channel, versus per-session salted tokens, which defeat it and cost cross-session continuity — is story
+  **PL1.3**, with the surrogate *style* (opaque token versus type-consistent realistic value) as a second
+  axis. Measuring the residual after whichever defence is chosen is **PL1.4**. Neither the existence of a
+  linkage channel from stable surrogates nor the per-session-scoping defence is a novel observation: the
+  first is how the standard pseudonymity vocabulary defines the trade, and published work already scopes
+  surrogate mappings per conversation (`docs/research/disclosure-measurement-findings.md` §2). Only the
+  magnitude, the scoping frontier and the residual are open questions.
+
+  **PL1.3 (2026-12-23) built both axes as settings and left the policy open.** `privacy.surrogate_scope`
+  takes `per_request` (the default: tokens numbered within one request and salted with its id, which is
+  what loke did before the setting existed) or `per_session` (a token keyed by HMAC on the loke-issued
+  session id, so one value has one token within a session and another in the next; a request with no
+  session is numbered per request). `privacy.surrogate_style` takes `opaque_token` (the default).
+  `global` and `type_consistent` are refused by name: neither is built. Every redacted-data disclosure
+  row records the scope and style its placeholders were assigned under (`surrogate_scope`,
+  `surrogate_style`, disclosure-accounting spec 3.3). **The defaults record current behaviour; they are
+  not a chosen policy.** Which scope loke should default to, and the Recital 26 answer that depends on
+  it, remain the user's decision, informed by PL1.4.
+
+  **A separate and more serious defect sits underneath this one.** Both NER layers return a hardcoded
+  constant token, `"[" + label + "_NER_1]"` (`ner.tk:83-87`, `ner_local.tk:59-62`), so every entity of a
+  given type in one prompt collapses to a single token — and `placeholder.tk`'s `restore()` then replaces
+  that token with whichever original it encounters first. **A response can return person A's name where
+  person B was referenced.** That is a live correctness and disclosure defect, tracked as **PL1.1**, and it
+  must be read as affecting any assessment of this preset today.
 
 ### 2.5 Data Retention
 
@@ -114,7 +187,14 @@ GDPR Chapter V (Arts. 44-49) restricts transfers of personal data outside the EE
 - **Provider allow-list by jurisdiction:** Only providers in countries with an EU adequacy decision are permitted by default. As of April 2026, adequacy decisions cover: Andorra, Argentina, Canada (PIPEDA), Faroe Islands, Guernsey, Israel, Isle of Man, Japan, Jersey, New Zealand, Republic of Korea, Switzerland, United Kingdom, United States (EU-US Data Privacy Framework participants), and Uruguay.
 - **US providers:** Permitted only if the provider is listed on the EU-US Data Privacy Framework (DPF) participant list. OpenAI, Anthropic, and Google are DPF-certified. loke maintains a provider metadata registry that includes DPF status.
 - **Non-adequate jurisdictions:** Blocked by default. Enterprise administrators can override with documentation of Standard Contractual Clauses (SCCs) or Binding Corporate Rules (BCRs).
-- **Practical implication for loke:** Because loke anonymises data before transmission, and truly anonymised data is outside GDPR scope (Recital 26), the cross-border restriction applies only if anonymisation is incomplete or disabled. The preset enforces maximum anonymisation to make this moot.
+- **Practical implication for loke:** Truly anonymised data is outside GDPR scope (Recital 26), so the
+  strength of the cross-border restriction depends on how complete the anonymisation actually is. The
+  preset selects the widest-coverage settings available, but it does not make the restriction moot:
+  detection is not guaranteed — this project's threat model states that no combination of layers
+  guarantees complete detection (`docs/threat-model.md` §10.6) — there is no recall measurement against a
+  labelled corpus yet (AD1.1), and loke holds the re-identification mapping, which keeps the transmitted
+  data pseudonymised rather than anonymous for loke as controller. Treat the provider allow-list as the
+  operative control here and anonymisation as a reduction on top of it, not as a replacement for it.
 
 ### 2.7 Provider Restrictions
 
@@ -125,17 +205,35 @@ GDPR Chapter V (Arts. 44-49) restricts transfers of personal data outside the EE
 
 ### 2.8 Audit Requirements
 
-- **Art. 30 — Records of processing activities:** Enterprises must maintain records. loke's audit trail serves this requirement by logging: what data categories were processed, which provider received data, what anonymisation was applied, timestamps.
+- **Art. 30 — Records of processing activities:** Enterprises must maintain records. loke's audit trail
+  contributes to this far less than it should today — in fact not at all yet: `logevent` has no production
+  caller and no row is written (GA5, DA1). The record it *specifies* holds event type, use case, model,
+  provider, sensitivity, risk tier, token counts, cost, duration and correlation ID. It does **not** specify what
+  anonymisation was applied, which entities or categories were detected, which layer detected them, or the
+  policy decision — those fields live only on an unpersisted decision-trace structure (**GA5.5**) — and
+  `created_at` currently receives a string literal rather than a time, so there is no reliable timestamp
+  (**GA5.1**). As it stands the trail is a per-interaction usage and cost ledger; see
+  `docs/architecture.md` §7.
 - **Art. 5(2) — Accountability:** The controller must demonstrate compliance. loke's audit export (PDF/CSV/JSON per story A3.4) enables this.
 - **Log retention:** 5 years recommended, aligned with typical limitation periods for DPA enforcement actions.
-- **Log contents:** Timestamp, interaction ID, PII entity types detected (not values), anonymisation method applied, provider name and jurisdiction, token counts (input/output), routing decision rationale, user overrides and confirmations.
+- **Log contents (specified):** Timestamp, interaction ID, PII entity types detected (not values),
+  anonymisation method applied, provider name and jurisdiction, token counts (input/output), routing decision
+  rationale, user overrides and confirmations. **Actual, today:** of that list only the interaction
+  (correlation) ID, provider, model and token counts are persisted, plus event type, use case, sensitivity,
+  risk tier, cost and duration. Entity types detected, anonymisation method, routing rationale and user
+  overrides are not persisted (**GA5.5**), and the timestamp column receives a string literal (**GA5.1**).
 
 ### 2.9 Breach Notification
 
 - **Art. 33:** Controller must notify the supervisory authority within **72 hours** of becoming aware of a personal data breach, unless the breach is unlikely to result in a risk to rights and freedoms.
 - **Art. 34:** Data subjects must be notified without undue delay if the breach is likely to result in a **high risk** to their rights and freedoms.
 - **loke relevance:** A breach in loke's context would be: PII transmitted to an LLM provider without anonymisation due to a pipeline failure, PII mapping table exfiltrated, audit logs containing PII leaked.
-- **loke safeguards:** The privacy pipeline includes a final validation step (outbound content scan) that blocks transmission if PII is detected after anonymisation. Pipeline failures trigger a local alert and block transmission rather than failing open.
+- **loke safeguards (specified, and not yet in force):** the design calls for a final validation step — an
+  outbound content scan that blocks transmission if PII is detected after anonymisation — and for pipeline
+  failures to alert locally and block rather than fail open. **Neither exists in the code today.** There is
+  no outbound re-scan anywhere, and when the detection sidecar is unavailable the pipeline falls back to five
+  `str.contains` checks that only count occurrences, leaves the text unmodified, and transmits (**NC1.9**).
+  A deployment relying on these safeguards to bound its breach exposure does not have them.
 
 ### 2.10 loke Configuration Mapping
 
@@ -174,8 +272,8 @@ privacy:
   anonymisation:
     strength: full              # Full anonymisation for outbound, pseudonymisation local-only
     reversible: true            # Local mapping retained for response restoration
-    placeholder_format: "$t{n}" # e.g., $c1, $l2, $p3
-    special_category_mode: irreversible_redact  # Generic tokens, not consistent placeholders
+    placeholder_format: "[TYPE_N]" # e.g. [EMAIL_1], [PERSON_2]. Not configurable in code — see note in Purpose
+    special_category_mode: irreversible_redact  # Token carries no information about the entity replaced
 
 data_retention:
   pii_mappings: 24h             # Purged 24h after session close
@@ -201,12 +299,12 @@ audit:
   log_pii_values: false         # Never log actual PII
   log_retention: 5y
   export_formats: [pdf, csv, json]
-  hash_chain: true              # Tamper detection
+  hash_chain: true              # Specified; not tamper-evident in code today — GA5.2, GA5.3
   siem_forwarding: optional
 
 breach:
-  pipeline_failure_action: block_and_alert  # Never fail open
-  outbound_validation: enabled   # Final PII scan before transmission
+  pipeline_failure_action: block_and_alert  # Specified; the code currently fails open — NC1.9
+  outbound_validation: enabled   # Specified; no outbound re-scan exists in code — NC1.9
   notification_window: 72h       # For enterprise alerting integration
 ```
 
@@ -218,13 +316,21 @@ breach:
 
 The **Privacy Act 1988** (Cth), together with the **Australian Privacy Principles (APPs)**, governs the handling of personal information by Australian Government agencies and private sector organisations with annual turnover above AUD 3 million (with exceptions for health service providers, certain small businesses handling personal information, and those trading in personal information).
 
-The **Privacy and Other Legislation Amendment (Tranche 1) Act 2024**, which received Royal Assent in November 2024, introduced significant changes effective in stages through 2025-2026:
+The **Privacy and Other Legislation Amendment Act 2024** (No. 128, 2024; the "first tranche" of the reforms) received Royal Assent on 10 December 2024. It is **enacted**. Most of it has been in force since 11 December 2024:
 
-- A statutory tort for serious invasion of privacy (effective mid-2025)
-- A Children's Online Privacy Code (development commenced 2025, expected enforcement 2026)
-- Enhanced enforcement powers for the Office of the Australian Information Commissioner (OAIC)
-- Criminalisation of doxxing (malicious release of personal data)
-- Expanded definition of "personal information" to explicitly include inferred and technical data
+- APP 11.3: the reasonable steps APP 11 requires include technical and organisational measures (Schedule 1 Part 5)
+- A mechanism to prescribe countries and binding schemes with substantially similar protection, as an exception to APP 8.1 (Part 6). The sources read name none prescribed
+- Eligible data breach declarations by the Minister, permitting handling to prevent or reduce harm (Part 7)
+- A mid-tier civil penalty for interferences with privacy and infringement notices for specified breaches, such as a deficient privacy policy (Part 8)
+- Broader Federal Court orders, public inquiries, determinations and investigation powers for the Office of the Australian Information Commissioner (OAIC) (Parts 9 to 14)
+- A Children's Online Privacy Code, which the OAIC must register by 10 December 2026 (Part 4)
+- A statutory tort for serious invasions of privacy, in force from 10 June 2025 (Schedule 2)
+- Criminal Code offences for doxxing, the malicious release of personal data (Schedule 3)
+- A duty to describe substantially automated decisions that significantly affect individuals in the privacy policy, **from 10 December 2026** and so not yet in force when this was written (Schedule 1 Part 15)
+
+The 2024 Act did **not** change the definition of "personal information" and did not prohibit re-identification. Earlier versions of this section said it did; that was wrong. Both are among the **proposed** second-tranche reforms. The Privacy Amendment (Personal Data Protection) Bill 2026 was released as an exposure draft for consultation on 31 August 2026 and, in the sources read on 2026-09-27, had not been introduced. Proposals in it include a "relates to" definition of personal information, a fair and reasonable test, a controller and processor framework and 72-hour breach notification. None of that is law, and the preset records it as log-only rules.
+
+Sources, read 2026-09-27: the Act as made on the Federal Register of Legislation (C2024A00128), the OAIC's statement on the Bill's passage and its Children's Online Privacy Code page, and a law-firm summary of the exposure draft. loke has not read the exposure draft itself.
 
 The Privacy Act is enforced by the OAIC. Maximum penalties for serious or repeated interferences with privacy are AUD 50 million, three times the benefit obtained, or 30% of adjusted turnover, whichever is greatest (post-2022 amendments).
 
@@ -236,11 +342,11 @@ The Privacy Act is enforced by the OAIC. Maximum penalties for serious or repeat
 - **APP 11 — Security:** Entities must take reasonable steps to protect personal information from misuse, interference, loss, and unauthorised access or disclosure. loke's encryption and local-first architecture directly serve this.
 - **APP 12 — Access:** Individuals have the right to access their personal information. loke's audit trail supports this.
 - **APP 13 — Correction:** Individuals can request correction of inaccurate personal information.
-- **2024 amendments — Inferred data:** The expanded definition of "personal information" now explicitly covers data inferred or generated about an individual. This is relevant because LLM outputs may contain inferences about users.
+- **Opinions and inferences:** "Personal information" already includes "information or an opinion" about a reasonably identifiable individual (s 6(1)), so a model's statement about an identifiable person can be personal information today. This is relevant because LLM outputs may contain inferences about users. The 2024 Act did not change the definition; a broader "relates to" definition is a tranche 2 proposal (section 3.1).
 
 ### 3.3 PII Entity Types
 
-The Privacy Act defines "personal information" as information or an opinion about an identified individual, or an individual who is reasonably identifiable, whether or not the information is true and whether recorded in a material form or not. Post-2024 amendments, this explicitly includes technical and inferred data.
+The Privacy Act defines "personal information" as information or an opinion about an identified individual, or an individual who is reasonably identifiable, whether or not the information is true and whether recorded in a material form or not. The 2024 Act did not change this definition. Technical and inferred data are addressed by a proposed, not enacted, "relates to" definition (section 3.1).
 
 **Entities loke must detect under AU Privacy Act preset:**
 
@@ -259,7 +365,7 @@ The Privacy Act defines "personal information" as information or an opinion abou
 | **Sexual orientation** | Sexual orientation references (sensitive information) | SLM NER |
 | **Criminal record** | Criminal history (sensitive information) | SLM NER |
 | **Trade union membership** | Union membership (sensitive information) | SLM NER |
-| **Inferred information** | LLM-generated inferences about individuals (post-2024 amendments) | SLM NER (outbound response scanning) |
+| **Inferred information** | LLM-generated inferences or opinions about identifiable individuals (s 6(1) "information or an opinion") | SLM NER (outbound response scanning) |
 
 ### 3.4 Anonymisation Requirements
 
@@ -267,9 +373,13 @@ The Privacy Act does not prescribe specific anonymisation techniques. De-identif
 
 **loke AU Privacy Act preset behaviour:**
 
-- **Outbound data:** De-identification via placeholder replacement. The standard is "reasonable steps in the circumstances" — loke's four-layer pipeline exceeds this.
+- **Outbound data:** De-identification via placeholder replacement. The standard is "reasonable steps in
+  the circumstances". A multi-layer pipeline is evidence toward reasonable steps; whether it *is* reasonable
+  in a given deployment's circumstances is for that deployment and its assessor to determine, not for loke
+  to assert. Note also that only two layers are enabled by default (regex and NER) — Presidio and the
+  privacy-filter sidecar are optional and not bundled.
 - **Sensitive information:** Stronger protections apply. The preset applies the same irreversible redaction as EU GDPR for health, biometric, racial, political, religious, sexual orientation, criminal, and trade union data.
-- **Re-identification prohibition:** The Privacy Act 2024 amendments reinforce that re-identification of de-identified data is prohibited. loke's mapping tables must be secured accordingly.
+- **Re-identification:** No enacted provision prohibits re-identification as such, and the 2024 Act added none. loke's local mapping table is nonetheless a re-identification capability, so as a design choice under APP 11 and APP 11.2 it is secured and kept short-lived (section 3.5).
 
 ### 3.5 Data Retention
 
@@ -284,10 +394,10 @@ The Privacy Act does not prescribe specific anonymisation techniques. De-identif
 
 **loke AU Privacy Act preset behaviour:**
 
-- **No adequacy list:** Australia does not maintain an equivalence or adequacy list. The obligation is on the disclosing entity to satisfy itself about the recipient's practices.
+- **No adequacy list in force:** The 2024 Act created a mechanism to prescribe countries and binding schemes (section 3.1), and the sources read name none prescribed. Until a recipient is prescribed, the obligation is on the disclosing entity to satisfy itself about the recipient's practices. The built-in preset keeps cross-border disclosure off until the entity turns it on.
 - **Default:** All cloud LLM providers are permitted, but loke logs a compliance notice that the user/enterprise is responsible for assessing the provider's privacy practices.
 - **Enterprise override:** Enterprise administrators can restrict providers by jurisdiction or require specific contractual terms.
-- **Practical implication:** Because loke anonymises before transmission, APP 8 obligations are largely mitigated — de-identified data is outside the Act's scope.
+- **Practical implication:** Anonymising before transmission reduces what is disclosed under APP 8. It does not place the data outside the Act's scope as a matter of course — de-identification is a question of whether re-identification is reasonably likely in context, and loke retains the mapping. Treat this as a factor in a deployment's own assessment, not as a conclusion loke can reach on its behalf.
 
 ### 3.7 Provider Restrictions
 
@@ -345,7 +455,7 @@ privacy:
       - sexual_orientation
       - criminal_record
       - trade_union
-      - inferred_personal_info    # Post-2024 amendment coverage
+      - inferred_personal_info    # s 6(1) "information or an opinion"; not a 2024 change
     sensitive_info_handling: block_or_full_redact
   anonymisation:
     strength: de_identification   # "Reasonable steps" standard
@@ -453,9 +563,12 @@ HIPAA provides two explicit de-identification methods:
 
 **loke HIPAA preset behaviour:**
 
-- **Safe Harbor enforcement:** All 18 identifier categories are detected and replaced. No exceptions.
+- **Safe Harbor enforcement:** Detection is attempted for all 18 identifier categories. It is **not** guaranteed — this project's own threat model states that no combination of layers guarantees 100% detection, and no recall measurement against a labelled corpus exists yet (AD1.1, AD1.2). Do not rely on this for a Safe Harbor determination.
 - **Clinical data:** Diagnosis codes, medication names, and clinical notes are anonymised (replaced with generic medical category tokens) to prevent indirect identification.
-- **Reversibility:** Mapping tables are retained locally under the same encryption and access controls as ePHI. The mapping table itself is treated as PHI.
+- **Reversibility:** The mapping table is treated as PHI and retained locally. It is **not** encrypted at
+  rest today — the toolchain links plain SQLite and silently ignores the encryption pragma (X8) — so the
+  access controls protecting it are OS file permissions and whatever full-disk encryption the host provides.
+  A deployment that needs application-level encryption of the mapping table does not have it yet.
 - **Re-identification:** Only permitted by the covered entity, and only with proper safeguards. loke's local restoration of placeholders is re-identification — this is acceptable because it occurs on the covered entity's device under their control.
 
 ### 4.5 Data Retention
@@ -482,7 +595,10 @@ HIPAA does not contain an explicit prohibition on cross-border transfers of PHI.
 
 ### 4.7 Provider Restrictions
 
-- **BAA mandatory:** Any cloud LLM provider receiving data (even de-identified, as a precautionary measure in healthcare settings) must have a BAA in place. loke blocks transmission to providers without BAA status confirmed in the provider registry.
+- **BAA mandatory:** Any cloud LLM provider receiving data (even de-identified, as a precautionary measure
+  in healthcare settings) must have a BAA in place. This preset records `baa_required` as a rule, but
+  **nothing in the code blocks transmission on BAA status** — there is no BAA field in a provider registry
+  and no check against one. Treat BAA verification as an operator responsibility until that gate is built.
 - **Provider BAA status (as of April 2026):**
   - Anthropic: BAA available for enterprise plans
   - OpenAI: BAA available for enterprise plans
@@ -519,7 +635,14 @@ The **HITECH Act** (2009) and the **Breach Notification Rule** (45 CFR 164.400-4
 - **Notification to media:** If 500 or more residents of a state/jurisdiction are affected, within 60 days.
 - **De-identified data:** Breach of properly de-identified data is not a reportable breach (the data is not PHI).
 
-**loke relevance:** If loke's de-identification pipeline fails and PHI reaches a cloud provider, this constitutes an impermissible disclosure and likely a breach. loke's fail-closed design (block transmission on pipeline error) is critical for HIPAA compliance.
+**loke relevance:** If loke's de-identification pipeline fails and PHI reaches a cloud provider, this
+constitutes an impermissible disclosure and likely a breach. Failing closed is therefore the correct design
+— and **it is not what the code does today.** When the detection sidecar is unavailable,
+`packages/browser/pages/api/pipeline.tk` falls back to five `str.contains` checks that only *count*
+occurrences, leaves the outbound text unmodified, and transmits anyway. A filter that fails open is worse
+than one that fails closed, because the caller is told a filter ran. Returning 503 and never dispatching
+when no detection layer is healthy is story **NC1.9**. Until it lands, do not rely on this preset in a
+setting where an impermissible disclosure is the consequence.
 
 ### 4.10 loke Configuration Mapping
 
@@ -556,7 +679,7 @@ privacy:
       - medication_name
       - lab_result
       - clinical_note_content
-    safe_harbor_mode: strict       # All 18 identifiers enforced, no exceptions
+    safe_harbor_mode: strict       # Detection attempted for all 18 identifiers (not guaranteed)
   anonymisation:
     strength: safe_harbor           # HIPAA Safe Harbor de-identification
     reversible: true                # Mapping table treated as ePHI
@@ -662,7 +785,13 @@ CCPA/CPRA use two relevant concepts:
 
 **loke CCPA/CPRA preset behaviour:**
 
-- **Outbound data:** De-identification via placeholder replacement. loke's local mapping table technically enables re-identification, but since loke is operated by (or on behalf of) the consumer's own employer/organisation — not "the business" selling data — the de-identification requirements are met for the outbound transmission to the LLM provider.
+- **Outbound data:** De-identification via placeholder replacement. loke's local mapping table enables
+  re-identification, so the four 1798.140(m) conditions — technical safeguards, business processes against
+  re-identification and inadvertent release, and no attempt to re-identify — are conditions the *deploying
+  organisation* must meet, not conditions loke meets on its behalf. loke can supply the technical safeguard
+  and the record of what was transmitted; the business processes and the undertaking not to re-identify are
+  the deployment's. Whether the outbound transmission qualifies as de-identified is that deployment's
+  assessment.
 - **Sensitive personal information:** The preset treats all CPRA sensitive PI categories with enhanced protection (irreversible redaction for outbound data).
 - **"Do Not Sell or Share" compliance:** If a consumer has exercised their right to opt out, loke must block all transmission of their personal information to cloud LLM providers (or ensure complete de-identification).
 
@@ -1401,7 +1530,12 @@ Some conflicts require human judgment:
 
 ## 12. loke Configuration Schema Reference
 
-This section documents every configuration field introduced by the regulatory presets. These fields are implemented in loke's hierarchical configuration system (story F1.5) and enforced by the policy engine (epic A3).
+This section documents every configuration field introduced by the regulatory presets. The fields are
+*specified* against loke's hierarchical configuration system (story F1.5) and the policy engine (epic A3).
+Specification is not implementation: the four fields named in the note at the top of this document —
+`placeholder_format`, `hash_chain`, `pipeline_failure_action` and `outbound_validation` — are read by no code
+today. Treat this section as the schema to build against, and check the named story before relying on a field
+to change behaviour.
 
 ### 12.1 Top-Level Structure
 
@@ -1436,7 +1570,7 @@ interface PrivacyConfig {
   anonymisation: {
     strength: 'full' | 'safe_harbor' | 'de_identification' | 'anonymisation' | 'placeholder_only';
     reversible: boolean;
-    placeholder_format: string;      // e.g., "$t{n}" or "$n"
+    placeholder_format: string;      // e.g. "[TYPE_N]". Not read by any code today — see note in Purpose
     special_category_mode?: 'irreversible_redact';
     clinical_data_mode?: 'generic_category';  // HIPAA only
     mapping_table_classification?: 'ephi';     // HIPAA only
@@ -1542,6 +1676,39 @@ interface BreachConfig {
 
 ---
 
+## 13. APRA Prudential Standards CPS 234 and CPS 230
+
+APRA's prudential standards are not privacy law. They bind APRA-regulated entities (ADIs, general, life and private health insurers, RSE licensees) and they reach loke because an external model provider that receives a request is a third party managing an information asset (CPS 234) and, where a critical operation relies on it, a material service provider (CPS 230). Both presets are **starting points that make no compliance determination**, and both are **loadable, not enforced**: nothing on loke's request path calls `core.policy.loader.evaluate`.
+
+### 13.1 Sources and dates
+
+| Standard | Instrument | In force | Read |
+|---|---|---|---|
+| CPS 234 Information Security | Determination No. 1 of 2018, F2018L01745 | 1 July 2019 (para 5); for third-party-managed assets, the earlier of contract renewal or 1 July 2020 (para 6) | 2026-10-01, APRA's July 2019 PDF; APRA's standards page still lists it as current |
+| CPS 230 Operational Risk Management | Determination No. 2 of 2023, F2023L01242, varied by F2024L01107 | 1 July 2025 until revoked; pre-existing contracts and some non-SFI continuity paragraphs from 1 July 2026 | 2026-10-01, Federal Register of Legislation |
+| CPS 230 Operational Risk Management | Determination No. 1 of 2026, F2026L00475, made 23 April 2026, revoking and remaking the 2023 instrument | 1 July 2026 (para 6) | 2026-10-01, Federal Register of Legislation |
+
+**Paragraph numbers for CPS 230 are the 2026 instrument's.** The 2023 text numbered the same requirements one higher from 2026 para 7 to para 56, and one lower for 2026 para 59 to para 61. 2026 para 57 and para 58 are new: they relieve standardised terms with providers in the categories the Attachment lists, and model providers are not among them. The cited paragraphs were compared between the two texts for numbering only. A full textual comparison was not made.
+
+### 13.2 What each preset can evaluate, and what is documentation only
+
+Each rule opens with its class and cites its paragraph. `EVALUABLE` means a field of the preset that loke's policy code reads. `DOCUMENTATION ONLY` rules are `log` and cannot warn or block. `UNIMPLEMENTED` rules name a story.
+
+| Standard | Evaluable from the preset's fields | Documentation only (the entity's) | Unimplemented in loke |
+|---|---|---|---|
+| CPS 234 | Provider deny until assessed (para 16, para 22); sensitivity classification (para 20); restricted assets local only and never forwarded, approval above confidential, special categories and credentials blocked (para 21, para 23) | Board and roles (13, 14), capability (15, 17), policy framework (18, 19), the third-party assessment itself (16, 22, 28), response plans (24–26), testing program and independence (27–31), internal audit (32–34), **notify APRA within 72 hours of a material incident (35) and within 10 business days of a material control weakness (36)** | Criticality axis (para 20, RG1.1); request-path enforcement (para 21, RG1.1); biometric has no detector and password and health are model-layer only (para 21, RG1.7a); encryption at rest (para 21, X8) |
+| CPS 230 | Provider deny until due diligence (para 14, para 48, para 52); local substitute permitted (para 47, para 55); spend limit blocks (para 15); external scope off until offshoring is answered (para 60) | Framework (11–17), Board (19–22), technology risk and CPS 234 (23, 24), new technology and scenarios (25, 26), controls (28–30), incidents (31), **notify APRA within 72 hours (32), within 24 hours of a disruption outside tolerance (41), within 20 business days of a material arrangement and before material offshoring (60)**, critical operations and tolerances (33–35, 37), BCP and its testing (39, 42–45), materiality (48, 49), policy, fourth parties, due diligence and agreements (46, 47, 52–54, 57, 58), exit (55), monitoring (59), internal audit (45, 61) | Request-path enforcement (para 28, RG1.2); tolerance monitoring (para 37, para 40, RG1.2); service-provider register (para 48, para 50, RG1.2); concentration measure (para 52, RG1.2); degrade to local on provider failure (para 33, para 40, para 55, RG1.8; local inference also unvalidated on target hardware, LC1); encryption at rest (para 24, X8) |
+
+The full paragraph-to-rule tables are in `packages/core/src/policy/presets/apra-cps-234.tkc.md` and `apra-cps-230.tkc.md`. The worked YAML examples are `policy-examples/apra-cps-234.yaml` and `apra-cps-230.yaml`.
+
+### 13.3 What these presets must not be read as
+
+- Not a statement that an entity using loke meets CPS 234 or CPS 230. Every notification, the third-party assessment, the register, the BCP, tolerance setting and internal audit remain the entity's.
+- Not a statement that the no-custody path takes a provider outside CPS 234 para 16. A schema profile and an intent are information assets (para 12). What the path does is narrow what the provider holds.
+- Not a continuity claim. loke does not retry a failed provider call on local inference (RG1.8), and local inference has not been run on target hardware (LC1).
+
+---
+
 ## Appendix A: Entity Type Registry
 
 The following table lists every PII entity type referenced across all presets, which presets require it, and which detection layer handles it.
@@ -1589,7 +1756,7 @@ The following table lists every PII entity type referenced across all presets, w
 
 \* HIPAA: 3-digit ZIP codes redacted if population < 20,000
 † CCPA: "precise geolocation" = within 1,850 feet / 564 metres
-‡ Australia: post-2024 amendment "inferred personal information"
+‡ Australia: an opinion about a reasonably identifiable individual is personal information under s 6(1). Not a 2024 amendment; a broader "relates to" definition is proposed, not enacted (section 3.1)
 
 ---
 
@@ -1618,5 +1785,6 @@ Regulations change. loke's preset definitions must be updated when:
 | Aug 2026 | EU AI Act | High-risk AI system requirements (Annex III) |
 | Aug 2027 | EU AI Act | High-risk AI in harmonised legislation products (Annex I) |
 | TBD 2026 | Australian Children's Online Privacy Code | Expected enforcement |
+| 1 Jul 2026 | APRA CPS 230 | Remade by F2026L00475; paragraph numbers changed (section 13.1). Done in the preset 2026-10-01 |
 | TBD 2026 | CPPA final audit regulations | Expected publication |
 | Ongoing | US state privacy laws | Connecticut, Virginia, Colorado (privacy), Utah, Iowa, Indiana, Tennessee, Montana, Oregon, Texas, Delaware, New Hampshire, New Jersey, Nebraska, Minnesota, Maryland, Kentucky, Rhode Island, Vermont — all effective by end of 2026 |

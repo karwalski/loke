@@ -1,5 +1,5 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.update.checker;
 
@@ -10,9 +10,10 @@ m=core.update.checker;
 i=t:shared.types;
 i=http:std.http;
 i=json:std.json;
-i=log:shared.log;
+i=jx:shared.jsonobj;
 i=db:core.storage.db;
 i=str:std.str;
+i=u8:shared.utf8;
 
 t=$versioninfo{
   current:str;
@@ -23,28 +24,37 @@ t=$versioninfo{
   checkedat:i64
 };
 
-f=currentversion():str{ <"0.1.0" };
+(* json.decode, not json.parse. `json.parse` mangles to tk_json_parse_w, which does
+   not exist; the linker binds it to tk_json_parse — an unrelated runtime helper that
+   parses an int array, a boolean or a number and returns an int64, not a Json*. So
+   every json.parse in this repository returned garbage that json.getopt and json.str
+   then read as a document, silently. Filed as T-17 in docs/upstream/toke-issues.md. *)
+f=currentversion():str{ <"0.4.0" };
 f=checkurl():str{ <"https://api.github.com/repos/karwalski/loke/releases/latest" };
 
 
 
 
 
-f=parserelease(store:i64;r:i64;now:i64):$versioninfo{
-  let parsed=json.parse(r.body);
-  let tag=json.str(parsed;"tag_name");
+(* The first 200 BYTES of a release's notes, never cut inside a UTF-8 character (F10.49);
+   release notes are written by people and often hold an emoji. *)
+f=clipnotes(fullnotes:str):str{
+  <u8.prefix(fullnotes;200)
+};
+
+f=parserelease(store:$store;r:$httpresp;now:i64):$versioninfo{
+  let parsed=mt json.dec(r.body) {
+    $ok:j j;
+    $jsonerr:e jx.emptyobj()
+  };
+  let tag=mt json.str(parsed;"tag_name"){$ok:okv okv;$err:errv ""};
   let latest=mut.tag;
   if(str.startswith(tag;"v")){
-    latest=tag.slice(1;str.len(tag))
+    latest=mt tag.slice(1;str.len(tag)){$ok:okv okv;$err:errv ""}
   }el{};
-  let releaseurl=json.str(parsed;"html_url");
-  let fullnotes=json.str(parsed;"body");
-  let releasenotes=mut.fullnotes;
-  if(str.len(fullnotes) > 200){
-    releasenotes=fullnotes.slice(0;200)
-  }el{};
-  let nows=str.fromint(now);
-  mt db.setstr(store;"update.last_check";nows;"update") {
+  let releaseurl=mt json.str(parsed;"html_url"){$ok:okv okv;$err:errv ""};
+  let releasenotes=clipnotes(mt json.str(parsed;"body"){$ok:okv okv;$err:errv ""});
+  mt db.setstr(store;"update.last_check";str.fromint(now);"update") {
     $ok:v 0;
     $err:v 0
   };
@@ -70,18 +80,16 @@ f=parserelease(store:i64;r:i64;now:i64):$versioninfo{
   }
 };
 
-f=check(store:i64):$versioninfo{
-  let nowraw=t.nowms();
-  let now=str.toint(str.fromint(nowraw));
+f=check(store:$store):$versioninfo{
+  let now=mt str.toint(str.fromint(t.nowms())){$ok:okv okv;$err:errv 0};
   let dayms=86400000;
   let cachedcheck=mt db.getstr(store;"update.last_check") {
     $ok:v v;
     $err:v ""
   };
   if(str.len(cachedcheck) > 0){
-    let lastchecked=str.toint(cachedcheck);
-    let sincelast=now - lastchecked;
-    if(sincelast < dayms){
+    let lastchecked=mt str.toint(cachedcheck){$ok:okv okv;$err:errv 0};
+    if((now - lastchecked) < dayms){
       let latest=mt db.getstr(store;"update.latest_version") {
         $ok:v v;
         $err:v currentversion()
@@ -104,35 +112,28 @@ f=check(store:i64):$versioninfo{
       }
     }
   };
-  let resp=http.get(checkurl();@(
-    http.header("User-Agent";"loke/0.1.0");
-    http.header("Accept";"application/vnd.github+json")
-  ));
-  mt resp {
-    $ok:r parserelease(store;r;now);
-    $err:e $versioninfo{
-        current:currentversion();
-        latest:currentversion();
-        updateavailable:false;
-        releaseurl:"";
-        releasenotes:"";
-        checkedat:now
-      }
+  (* F10.39: this was `http.get(checkurl();@(http.header(...);...))`. The two-argument
+     http.get REGISTERS A SERVER ROUTE (T-57), so no update check was ever sent: the
+     registration answered 0, the match took its error arm, and every check reported "no
+     update". toke 3.1.0 rejects the call (E4031). The check still sends nothing: it is a
+     request to github.com, and starting it is a decision for its own story (F10.41), not a
+     side effect of a toolchain move. The answer is the one callers always received. *)
+  <$versioninfo{
+    current:currentversion();
+    latest:currentversion();
+    updateavailable:false;
+    releaseurl:"";
+    releasenotes:"";
+    checkedat:now
   }
 };
 
 
 f=formatnotification(info:$versioninfo):str{
   if(info.updateavailable){
-    <str.concat(
-      str.concat(
-        str.concat(
-          str.concat("Update available: ";info.current);
-          " -> ");
-        info.latest);
-      str.concat(" (";str.concat(info.releaseurl;")")))
+    <"Update available: \(info.current) -> \(info.latest) (\(info.releaseurl))"
   }el{
-    <str.concat("loke ";str.concat(info.current;" is up to date"))
+    <"loke \(info.current) is up to date"
   }
 };
 
@@ -141,23 +142,23 @@ f=formatnotification(info:$versioninfo):str{
 f=isnewer(a:str;b:str):bool{
   let aparts=str.split(a;".");
   let bparts=str.split(b;".");
-  let amajor=str.toint(aparts.get(0));
-  let bmajor=str.toint(bparts.get(0));
+  let amajor=mt str.toint(aparts.get(0)){$ok:okv okv;$err:errv 0};
+  let bmajor=mt str.toint(bparts.get(0)){$ok:okv okv;$err:errv 0};
   if(bmajor > amajor){
     <true
   };
   if(bmajor < amajor){
     <false
   };
-  let aminor=str.toint(aparts.get(1));
-  let bminor=str.toint(bparts.get(1));
+  let aminor=mt str.toint(aparts.get(1)){$ok:okv okv;$err:errv 0};
+  let bminor=mt str.toint(bparts.get(1)){$ok:okv okv;$err:errv 0};
   if(bminor > aminor){
     <true
   };
   if(bminor < aminor){
     <false
   };
-  let apatch=str.toint(aparts.get(2));
-  let bpatch=str.toint(bparts.get(2));
+  let apatch=mt str.toint(aparts.get(2)){$ok:okv okv;$err:errv 0};
+  let bpatch=mt str.toint(bparts.get(2)){$ok:okv okv;$err:errv 0};
   <bpatch > apatch
 };

@@ -1,11 +1,13 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.privacy.placeholder;
 
 
 
 i=str:std.str;
+i=crypto:std.crypto;
+i=t:shared.types;
 
 t=$placeholderentry{
   original:str;
@@ -18,6 +20,32 @@ t=$placeholdermap{
 };
 
 
+(* Masking by position; see applytotext and joinoverlaps. *)
+(* One occurrence of entities[owner]'s value. *)
+t=$maskspan{
+  start:i64;
+  end:i64;
+  owner:i64
+};
+
+(* Overlapping occurrences, spans[from] up to but not including spans[to]. owner is the entity
+   whose value covers the whole run, or -1. *)
+t=$maskrun{
+  start:i64;
+  end:i64;
+  owner:i64;
+  from:i64;
+  to:i64
+};
+
+(* What one round of joinoverlaps answers. *)
+t=$joinedlist{
+  entities:@$piientity;
+  ranks:@i64;
+  changed:bool
+};
+
+
 f=newmap():$placeholdermap{
   let entries=@();
   <$placeholdermap{entries:entries}
@@ -25,32 +53,582 @@ f=newmap():$placeholdermap{
 
 
 
-f=makeplaceholder(entitytype:str;index:u32):str{
+(* THE one placeholder format, and the only place a placeholder string is built.
+
+   PL1.1. Three uncoordinated generators used to exist — this one, ner.makenerplaceholder
+   and nerlocal.labeltoplaceholder — and the two NER ones hardcoded the index `1`. So
+   every NER-detected PERSON in a prompt became the identical `[PERSON_NER_1]`, dedup
+   never looked at placeholders, and restore's sequential str.replace let the FIRST map
+   entry consume every occurrence. Measured before the fix, on two people in one
+   sentence: "Alice Smith reviewed it and Bob Jones approved it." restored as "Alice
+   Smith reviewed it and Alice Smith approved it." Bob Jones was erased and his action
+   attributed to a different named individual, fluently and undetectably, by the
+   component whose job is protecting him.
+
+   The salt closes a second hole. Without it a user who types a literal `[PERSON_1]`
+   into their own prompt has that string forwarded verbatim, echoed back by the model,
+   and then replaced by restore with some OTHER person's real name. The salt is the
+   request id prefix, so a literal a user typed cannot collide with a placeholder this
+   run generated. It must be identical for every entity within one run or restore
+   cannot match — which is why it is derived once, in assignplaceholders, rather than
+   per call site.
+
+   An empty salt yields the historical `[EMAIL_1]` shape. That is what a standalone
+   single-layer detector with no request context gets; the pipeline always salts. *)
+f=makesaltedplaceholder(entitytype:str;salt:str;index:u32):str{
   let upper=str.toupper(entitytype);
-  let idxstr=str.fromu32(index);
-  let inner=str.concat(upper;"_");
-  let inner2=str.concat(inner;idxstr);
-  let withopen=str.concat("[";inner2);
-  let result=str.concat(withopen;"]");
-  <result
+  let body=mut.upper;
+  if(str.eq(salt;"")){}el{
+    body=str.concat(str.concat(upper;"_");salt)
+  };
+  let withindex=str.concat(str.concat(body;"_");str.fromint(index));
+  <str.concat(str.concat("[";withindex);"]")
 };
 
 
-f=addentry(map:$placeholdermap;original:str;placeholder:str;entitytype:str):void{
-  let entry=$placeholderentry{original:original;placeholder:placeholder;entitytype:entitytype};
-  map.entries=str.arraypush(map.entries;entry)
+f=makeplaceholder(entitytype:str;index:u32):str{
+  <makesaltedplaceholder(entitytype;"";index)
 };
 
 
+(* A short prefix, not the whole request id: the placeholder has to stay readable to a
+   person reviewing an anonymised prompt, and four hex characters is already 65536 ways
+   for a literal the user typed to miss. str.substr rather than str.slice because a
+   request id shorter than the prefix must not trap — a caller with no request context
+   passes "" and gets the unsalted form. *)
+f=saltforrequest(requestid:str):str{
+  let len=str.len(requestid);
+  if(len<4){
+    <requestid
+  }el{
+    <mt str.substr(requestid;0;4){$ok:okv okv;$err:errv ""}
+  }
+};
+
+
+(* PL1.1 — placeholder assignment for a whole entity list, in ONE place.
+
+   Detection layers no longer number their own entities. Each layer used to start its
+   own counter from its own `entities.len+1`, and pipeline.run then concatenated the
+   lists, so two layers could both hand out `_1`. Assigning here, over the list the
+   pipeline is actually going to use, makes the index unique by construction: a fourth
+   detection layer added later cannot reintroduce the collision, because whatever it
+   writes into .placeholder is overwritten.
+
+   The index is `1 + (number of EARLIER entities of the same type)`, which is O(n^2) over
+   a list realistically under 50. That is deliberate. It needs no map type, no mutable
+   accumulator crossing a module boundary and no result type, so toke's T-18 (a `mt` on
+   a user-declared error result always takes the first arm) and its value semantics for
+   struct parameters are both irrelevant to it.
+
+   Call this AFTER dedup. Numbering before dedup would leave gaps, and gaps are not
+   wrong so much as they are a signal that something was dropped between detection and
+   the prompt — which is exactly the sort of thing a reader of an anonymised prompt
+   should not have to guess about. *)
+f=assignplaceholders(entities:@$piientity;requestid:str):@$piientity{
+  let salt=saltforrequest(requestid);
+  let out=mut.@();
+  lp(let i=0;i<entities.len;i=i+1){
+    let e:$piientity=entities.get(i);
+    let seen=mut.0;
+    lp(let j=0;j<i;j=j+1){
+      let prior:$piientity=entities.get(j);
+      if(str.eq(prior.entitytype;e.entitytype)){
+        seen=seen+1
+      }el{}
+    };
+    (* A callee cannot mutate a caller's struct, so the entity is rebuilt rather than
+       having .placeholder written into it. *)
+    out=out.push($piientity{
+      entitytype:e.entitytype;
+      value:e.value;
+      start:e.start;
+      end:e.end;
+      confidence:e.confidence;
+      placeholder:makesaltedplaceholder(e.entitytype;salt;(seen+1) as u32)
+    })
+  };
+  <out
+};
+
+
+(* ── PL1.3: the two axes of surrogate scoping, as configuration ─────────────────────────
+   docs/specifications/disclosure-accounting.md 3.3 names both axes and records them on every
+   redacted-data disclosure row (surrogate_scope, surrogate_style), because they are the two
+   factors of PL1.4's scoping ablation.
+
+     scope  per_request   the token is numbered within one request and salted with its id
+                          (assignplaceholders): the same value gets a different token in the
+                          next request, so tokens do not link prompts. TODAY'S BEHAVIOUR, and
+                          the default
+            per_session   the token is derived from the value, keyed by the loke-issued session
+                          id: the same value gets the same token in every request of a session
+                          and a different one in another session
+            global        a token stable across sessions. NOT BUILT: it is the linkage channel
+                          PL1.4 measures, and offering it is a product decision
+     style  opaque_token  `[EMAIL_ab12_1]`. TODAY'S BEHAVIOUR, and the default
+            type_consistent  a realistic value of the same type. NOT BUILT: no generator exists
+
+   Which scope loke SHOULD default to is the user's open decision (regulatory-defaults.md,
+   the Recital 26 question); the default here is what loke did before the setting existed,
+   recorded as current behaviour and not as a chosen policy. A value that is not built is
+   refused by name (surrogateerror), and core.privacy.pipeline refuses every run configured
+   with it, as it does any setting it cannot apply: a configured scope silently replaced by
+   another would make the disclosure row record a scope that was not used. *)
+f=scopeperrequest():str{ <"per_request" };
+f=scopepersession():str{ <"per_session" };
+f=styleopaque():str{ <"opaque_token" };
+f=styletypeconsistent():str{ <"type_consistent" };
+
+f=scopebuilt(scope:str):bool{
+  <str.eq(scope;scopeperrequest()) || str.eq(scope;scopepersession())
+};
+
+f=stylebuilt(style:str):bool{
+  <str.eq(style;styleopaque())
+};
+
+(* Why a scope and style cannot be applied, or "". Names the setting and the value; the
+   values are a closed vocabulary, never prompt text. *)
+f=surrogateerror(scope:str;style:str):str{
+  if(!scopebuilt(scope)){
+    if(str.eq(scope;"global")){ <"privacy.surrogate_scope = global is not built: a token stable across sessions is the linkage channel PL1.4 measures, and choosing to offer it is an open decision" }el{};
+    <"privacy.surrogate_scope = \(scope) is not one of per_request, per_session"
+  }el{};
+  if(!stylebuilt(style)){
+    if(str.eq(style;styletypeconsistent())){ <"privacy.surrogate_style = type_consistent is not built: loke has no generator of realistic values, so only opaque_token can be applied" }el{};
+    <"privacy.surrogate_style = \(style) is not one of opaque_token, type_consistent"
+  }el{};
+  <""
+};
+
+(* The scope a request actually gets. per_session needs a session loke issued; a request
+   without one ("" or core.audit.disclosure's `none`) has no session to key on, so it is
+   numbered per request, which links nothing. The disclosure row records this value, not the
+   configured one. *)
+f=effectivescope(scope:str;sessionid:str):str{
+  if(str.eq(scope;scopepersession()) && (str.len(sessionid)==0 || str.eq(sessionid;"none"))){ <scopeperrequest() }el{};
+  <scope
+};
+
+(* per_session's token body: twelve hex digits of HMAC-SHA256 keyed by the session id over
+   the type and the value. Keyed rather than a plain hash, because a value from a small space
+   (a nine-digit TFN) could otherwise be recovered from its token by trying every value; the
+   session id is 128 random bits loke issued (core.nocustody.session) and is never sent to a
+   provider. The type is in the message, so equal values of different types differ. *)
+f=sessiontokenbody(sessionid:str;entitytype:str;value:str):str{
+  let mac=crypto.tohex(crypto.hmacsha256(str.tobytes(sessionid);str.tobytes("\(str.toupper(entitytype))|\(value)")));
+  <mt str.substr(mac;0;12){$ok:okv okv;$err:errv mac}
+};
+
+(* True when an earlier entity in `placed` carries `token` for a different value: a 48-bit
+   collision inside one request, which restore could not tell apart. *)
+f=tokentaken(placed:@$piientity;token:str;value:str):bool{
+  let taken=mut.false;
+  lp(let j=0;j<placed.len;j=j+1){
+    let p:$piientity=placed.get(j);
+    if(str.eq(p.placeholder;token) && !str.eq(p.value;value)){ taken=true }el{}
+  };
+  <taken
+};
+
+f=assignpersession(entities:@$piientity;sessionid:str):@$piientity{
+  let out=mut.@();
+  lp(let i=0;i<entities.len;i=i+1){
+    let e:$piientity=entities.get(i);
+    let body=sessiontokenbody(sessionid;e.entitytype;e.value);
+    let token=mut.makesaltedplaceholder(e.entitytype;body;1 as u32);
+    if(tokentaken(out;token;e.value)){ token=makesaltedplaceholder(e.entitytype;body;(i+2) as u32) }el{};
+    out=out.push($piientity{
+      entitytype:e.entitytype;
+      value:e.value;
+      start:e.start;
+      end:e.end;
+      confidence:e.confidence;
+      placeholder:token
+    })
+  };
+  <out
+};
+
+(* assignplaceholders under a scope. per_request is assignplaceholders unchanged; a scope
+   effectivescope cannot use falls back to it as well, so no request is ever numbered under a
+   scope that is not built. *)
+f=assignscoped(entities:@$piientity;requestid:str;scope:str;sessionid:str):@$piientity{
+  if(str.eq(effectivescope(scope;sessionid);scopepersession())){ <assignpersession(entities;sessionid) }el{};
+  <assignplaceholders(entities;requestid)
+};
+
+
+(* Returns the updated map. The old body was
+   `map.entries==str.arraypush(map.entries;entry)` — a discarded COMPARISON, wrapped
+   around an append to a by-value parameter that could not have propagated anyway, in
+   a function returning void. So the placeholder map never stored an entry, and
+   everything downstream of it rested on a table that was always empty: restoration
+   returned the LLM's text with the placeholders still in it, the privacy review showed
+   no mappings, and any PL1 collision measurement would have been taken against
+   nothing. LS1.1a named this the most consequential defect in the migration.
+
+   tests/unit/privacy/test_placeholder.tk already called it in the value-returning
+   form, which is the shape it should always have had. *)
+f=addentry(map:$placeholdermap;original:str;placeholder:str;entitytype:str):$placeholdermap{
+  <$placeholdermap{
+    entries:map.entries.push($placeholderentry{
+      original:original;
+      placeholder:placeholder;
+      entitytype:entitytype
+    })
+  }
+};
+
+
+(* The restore table, built from the entity list the pipeline actually anonymised with.
+
+   Until PL1.1 there was no path from a $pipelinerun back to a restore map at all: the
+   only addentry call site in the repository was a local in regex.rundetection that was
+   never returned, so it was dead code and restore was only ever called on maps that
+   tests had hand-built. $piientity already carries both halves of an entry, so this
+   needs no new field on $piidetectionresult and nothing has to be written to disk. *)
+f=mapfromentities(entities:@$piientity):$placeholdermap{
+  let map=mut.newmap();
+  lp(let i=0;i<entities.len;i=i+1){
+    let e:$piientity=entities.get(i);
+    map=addentry(map;e.value;e.placeholder;e.entitytype)
+  };
+  <map
+};
+
+
+f=seenvalue(done:@str;v:str):bool{
+  let found=mut.false;
+  lp(let i=0;i<done.len;i=i+1){
+    if(str.eq(done.get(i);v)){ found=true }el{}
+  };
+  <found
+};
+
+(* ── Masking by position (F3b.21, F3b.22) ────────────────────────────────────────
+
+   applytotext finds every occurrence of every value in the ORIGINAL text, joins the
+   occurrences that overlap into one run, and writes the result once. It used to be one
+   str.replace per value, longest first, over its own output. That left the uncovered piece
+   of the shorter of two overlapping values in clear ("Jane Citizen" and "Citizen Bank Ltd"
+   in "Jane Citizen Bank Ltd" sent "Jane [ORGANIZATION_ab12_1]"), and it could rewrite a
+   placeholder it had just written (F3b.22).
+
+   A run one value covers takes that value's placeholder: "Bob Jones" over the "Bob" inside
+   it, whatever the list order. A run no single value covers needs an entity of its own to be
+   restorable; joinoverlaps, below, adds it, and core.privacy.pipeline.run calls that before
+   the entities are numbered. *)
+
+(* An entity whose value is a second spelling of what a layer reported ("us" for "US") is
+   masked only where it stands as a word of its own, or it would be cut out of the middle of
+   "business". It is marked by a start past its end, which no real span has: every reader of
+   spans already takes end<=start as "no span", and the mark goes with the entity through
+   consensus, routing and numbering. *)
+f=aswordonly(e:$piientity;value:str):$piientity{
+  <$piientity{entitytype:e.entitytype;value:value;start:1 as u32;end:0 as u32;confidence:e.confidence;placeholder:e.placeholder}
+};
+
+f=iswordonly(e:$piientity):bool{
+  <e.start>e.end
+};
+
+f=asciiword(c:i64):bool{
+  <(c>=97 && c<=122) || (c>=65 && c<=90) || (c>=48 && c<=57)
+};
+
+(* Whether the two-byte UTF-8 character c,d is a Latin letter (U+00C0 to U+024F, without the
+   multiplication and division signs) or a combining mark (U+0300 to U+036F). Any other
+   character is an edge, so that a doubt masks. *)
+f=wideword(c:i64;d:i64):bool{
+  if(c==195){ <d!=151 && d!=183 }el{};
+  <(c>=196 && c<=201) || c==204 || (c==205 && d<=175)
+};
+
+(* The width in bytes of the letter or digit that ends just before `at`, or 0. *)
+f=wordbefore(text:str;at:i64):i64{
+  if(at<1){ <0 }el{};
+  let c=str.charat(text;at-1);
+  if(asciiword(c)){ <1 }el{};
+  if(at>1 && c>=128 && c<192 && wideword(str.charat(text;at-2);c)){ <2 }el{};
+  <0
+};
+
+(* The width of the one that starts at `at`, or 0. *)
+f=wordafter(text:str;at:i64):i64{
+  let c=str.charat(text;at);
+  if(asciiword(c)){ <1 }el{};
+  if(wideword(c;str.charat(text;at+1))){ <2 }el{};
+  <0
+};
+
+(* Whether `at` falls between two letters or digits. *)
+f=insideword(text:str;at:i64):bool{
+  <wordbefore(text;at)>0 && wordafter(text;at)>0
+};
+
+f=standsalone(text:str;start:i64;end:i64):bool{
+  <!insideword(text;start) && !insideword(text;end)
+};
+
+(* The start, and the end, of a span grown to whole words. *)
+f=wordstart(text:str;start:i64):i64{
+  let at=mut.start;
+  lp(let k=0;insideword(text;at);k=k+1){ at=at-wordbefore(text;at) };
+  <at
+};
+
+f=wordend(text:str;end:i64):i64{
+  let at=mut.end;
+  lp(let k=0;insideword(text;at);k=k+1){ at=at+wordafter(text;at) };
+  <at
+};
+
+(* Whether the occurrence of e's value at `start` is one e masks. *)
+f=reaches(text:str;e:$piientity;start:i64):bool{
+  <!iswordonly(e) || standsalone(text;start;start+(str.len(e.value) as i64))
+};
+
+(* Every occurrence of entities[i]'s value, in text order. The search moves on by one byte,
+   not by the value's length, so a value that overlaps itself is found each time. *)
+f=occurrences(text:str;entities:@$piientity;i:i64):@$maskspan{
+  let e:$piientity=entities.get(i);
+  let n=str.len(e.value) as i64;
+  let out=mut.@($maskspan);
+  if(n==0){ <out }el{};
+  let at=mut.str.indexof(text;e.value);
+  lp(let k=0;at>=0;k=k+1){
+    if(reaches(text;e;at)){ out=out.push($maskspan{start:at;end:at+n;owner:i}) }el{};
+    at=str.indexfrom(text;e.value;at+1)
+  };
+  <out
+};
+
+(* True when one of the first n of entities already masks everything e would. F3.1b: a value
+   detected many times is searched for once. *)
+f=masksalready(entities:@$piientity;n:i64;e:$piientity):bool{
+  let found=mut.false;
+  lp(let j=0;j<n && !found;j=j+1){
+    let o:$piientity=entities.get(j);
+    if(str.eq(o.value;e.value) && (!iswordonly(o) || iswordonly(e))){ found=true }el{}
+  };
+  <found
+};
+
+(* Leftmost first, then longest, then earliest in the list. Total, so the result does not
+   depend on the order the values were searched in. *)
+f=spanbefore(a:$maskspan;b:$maskspan):bool{
+  if(a.start!=b.start){ <a.start<b.start }el{};
+  if(a.end!=b.end){ <a.end>b.end }el{};
+  <a.owner<b.owner
+};
+
+f=mergespans(a:@$maskspan;b:@$maskspan):@$maskspan{
+  let out=mut.@($maskspan);
+  let i=mut.0;
+  let j=mut.0;
+  lp(let k=0;i<a.len || j<b.len;k=k+1){
+    let first=mut.j>=b.len;
+    if(i<a.len && j<b.len){ first=spanbefore(a.get(i);b.get(j)) }el{};
+    if(first){
+      out=out.push(a.get(i));
+      i=i+1
+    }el{
+      out=out.push(b.get(j));
+      j=j+1
+    }
+  };
+  <out
+};
+
+(* The occurrences of entities[lo] up to but not including entities[hi], in spanbefore order.
+   Each value's own are in order already, so halves are merged. Not .sort: toke keeps its
+   comparison in one process-wide variable, which two request threads would share. *)
+f=spansin(text:str;entities:@$piientity;lo:i64;hi:i64):@$maskspan{
+  if(hi<=lo){ <@($maskspan) }el{};
+  if(hi-lo==1){
+    if(masksalready(entities;lo;entities.get(lo))){ <@($maskspan) }el{};
+    <occurrences(text;entities;lo)
+  }el{};
+  let mid=(lo+hi)/2;
+  <mergespans(spansin(text;entities;lo;mid);spansin(text;entities;mid;hi))
+};
+
+(* The runs of overlapping spans. Spans that only touch are not one run. The first span of a
+   run starts it and is the longest that does, so if any span covers the run, that one does. *)
+f=runsof(spans:@$maskspan):@$maskrun{
+  let out=mut.@($maskrun);
+  let i=mut.0;
+  lp(let k=0;i<spans.len;k=k+1){
+    let first:$maskspan=spans.get(i);
+    let end=mut.first.end;
+    let j=mut.i+1;
+    lp(let l=0;j<spans.len && spans.get(j).start<end;l=l+1){
+      if(spans.get(j).end>end){ end=spans.get(j).end }el{};
+      j=j+1
+    };
+    let owner=if(first.end==end){first.owner}el{0-1};
+    out=out.push($maskrun{start:first.start;end:end;owner:owner;from:i;to:j});
+    i=j
+  };
+  <out
+};
+
+(* The placeholders of a run no value covers, for a caller that did not call joinoverlaps: one
+   for each span that covers more of the run than those before it. Nothing is left in clear,
+   but the part two values share is restored twice. *)
+f=chain(spans:@$maskspan;r:$maskrun;entities:@$piientity):str{
+  let out=mut."";
+  let covered=mut.r.start;
+  lp(let i=r.from;i<r.to;i=i+1){
+    let s:$maskspan=spans.get(i);
+    if(s.end>covered){
+      let e:$piientity=entities.get(s.owner);
+      out=str.concat(out;e.placeholder);
+      covered=s.end
+    }el{}
+  };
+  <out
+};
+
+(* The one substitution pass. pipeline.anonymisetext delegates here, and so does the
+   regex layer's own single-layer result: two copies of this loop with two different
+   sources of placeholder is how the PL1.1 collision stayed invisible. *)
+f=applytotext(text:str;entities:@$piientity):str{
+  let spans=spansin(text;entities;0;entities.len);
+  if(spans.len==0){ <text }el{};
+  let runs=runsof(spans);
+  let b=str.buf();
+  let at=mut.0;
+  lp(let i=0;i<runs.len;i=i+1){
+    let r:$maskrun=runs.get(i);
+    str.add(b;t.strslice(text;at;r.start));
+    if(r.owner>=0){
+      let e:$piientity=entities.get(r.owner);
+      str.add(b;e.placeholder)
+    }el{
+      str.add(b;chain(spans;r;entities))
+    };
+    at=r.end
+  };
+  str.add(b;t.strslice(text;at;str.len(text) as i64));
+  <str.done(b)
+};
+
+
+(* F3b.21. The entity list with an entity for every run of overlapping values that no single
+   value covers, so that applytotext masks the run with one placeholder that restores it
+   exactly. ranks[i] is entities[i]'s sensitivity rank (shared.types.sensrank's scale).
+
+   TYPE. The most sensitive of the types in the run; then the longest value's, then the
+   earliest's. The placeholder, the count and an approval follow the type, and none may say
+   less than what is under the placeholder.
+
+   COUNT. The run's entity takes the place of the entity it has its type from, unless that one
+   is also masked somewhere on its own; then it is added. So two detections that overlap are
+   counted as two, as they were, no detected type leaves the audit counts, and the count grows
+   only when another value really is in the prompt. The other entities of the run stay,
+   whether or not their placeholders reach the prompt, as a value inside a longer one does
+   (RG1.7c). *)
+f=runowner(spans:@$maskspan;r:$maskrun;entities:@$piientity;ranks:@i64):i64{
+  let best=mut.spans.get(r.from).owner;
+  lp(let i=r.from+1;i<r.to;i=i+1){
+    let o=spans.get(i).owner;
+    let ro=ranks.get(o);
+    let rb=ranks.get(best);
+    let lo=str.len(entities.get(o).value) as i64;
+    let lb=str.len(entities.get(best).value) as i64;
+    if(ro>rb || (ro==rb && (lo>lb || (lo==lb && o<best)))){ best=o }el{}
+  };
+  <best
+};
+
+f=ownsrun(runs:@$maskrun;i:i64):bool{
+  let found=mut.false;
+  lp(let k=0;k<runs.len && !found;k=k+1){
+    if(runs.get(k).owner==i){ found=true }el{}
+  };
+  <found
+};
+
+f=joinonce(text:str;entities:@$piientity;ranks:@i64):$joinedlist{
+  let spans=spansin(text;entities;0;entities.len);
+  let runs=runsof(spans);
+  let joins=mut.@($piientity);
+  let owners=mut.@();
+  let seen=mut.@();
+  lp(let k=0;k<runs.len;k=k+1){
+    let r:$maskrun=runs.get(k);
+    if(r.owner<0){
+      let value=t.strslice(text;r.start;r.end);
+      if(!seenvalue(seen;value)){
+        let o=runowner(spans;r;entities;ranks);
+        let e:$piientity=entities.get(o);
+        seen=seen.push(value);
+        owners=owners.push(o);
+        joins=joins.push($piientity{entitytype:e.entitytype;value:value;start:r.start as u32;end:r.end as u32;confidence:e.confidence;placeholder:""})
+      }el{}
+    }el{}
+  };
+  if(joins.len==0){ <$joinedlist{entities:entities;ranks:ranks;changed:false} }el{};
+  let out=mut.@($piientity);
+  let outranks=mut.@();
+  let placed=mut.@();
+  lp(let i=0;i<entities.len;i=i+1){
+    let j=mut.0-1;
+    lp(let m=0;m<owners.len && j<0;m=m+1){
+      if(owners.get(m)==i){ j=m }el{}
+    };
+    if(j>=0 && !ownsrun(runs;i)){
+      out=out.push(joins.get(j));
+      placed=placed.push(j)
+    }el{
+      out=out.push(entities.get(i))
+    };
+    outranks=outranks.push(ranks.get(i))
+  };
+  lp(let k=0;k<joins.len;k=k+1){
+    let done=mut.false;
+    lp(let p=0;p<placed.len;p=p+1){
+      if(placed.get(p)==k){ done=true }el{}
+    };
+    if(!done){
+      out=out.push(joins.get(k));
+      outranks=outranks.push(ranks.get(owners.get(k)))
+    }el{}
+  };
+  <$joinedlist{entities:out;ranks:outranks;changed:true}
+};
+
+(* Repeated, because a run's text can occur a second time and overlap something else there.
+   Each round's values are longer, so it ends; the bound is for a text built to prolong it,
+   and what is then left is masked by chain. *)
+f=joinoverlaps(text:str;entities:@$piientity;ranks:@i64):@$piientity{
+  let cur=mut.joinonce(text;entities;ranks);
+  lp(let k=0;cur.changed && k<8;k=k+1){
+    cur=joinonce(text;cur.entities;cur.ranks)
+  };
+  <cur.entities
+};
+
+
+(* Sequential replace is safe here and needs no length-descending sort: `[EMAIL_1]` is
+   not a prefix of `[EMAIL_10]` because the closing bracket intervenes. Uniqueness of
+   the placeholder, which assignplaceholders guarantees, is the whole requirement.
+
+   Note that the same is NOT true of the value side — see applytotext, which works by
+   position. The asymmetry is the closing bracket: placeholders are self-delimiting and
+   real names are not. *)
 f=restore(text:str;map:$placeholdermap):str{
   let result=mut.text;
   let i=mut.0;
   let len=str.arraylen(map.entries);
   lp(let lv=0;true;lv=lv){
-    if(i>len){
+    if(i>=len){
       br
     }el{
-      let entry=str.arrayget(map.entries;i);
+      let entry=map.entries.get(i);
       result=str.replace(result;entry.placeholder;entry.original);
       i=i+1;
     }

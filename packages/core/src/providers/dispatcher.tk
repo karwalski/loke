@@ -1,18 +1,24 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.providers.dispatcher;
 
 
 
 
-i=t:shared.types;
-i=pt:core.providers.types;
 i=ant:core.providers.anthropic;
 i=oai:core.providers.openai;
 i=olp:core.providers.ollamaprovider;
 i=log:shared.log;
 i=str:std.str;
+i=t:shared.types;
+i=env:std.env;
+i=pt:core.providers.types;
+i=ollama:core.models.ollama;
+i=tr:core.providers.transport;
+i=reach:shared.reachability;
+i=json:std.json;
+i=jx:shared.jsonobj;
 
 t=$apikeys{
   anthropic:str;
@@ -31,51 +37,203 @@ f=new(keys:$apikeys;ollamaurl:str):$dispatcher{
 
 
 
-f=dispatchanthropic(d:$dispatcher;req:i64):i64!$lokeerr{
-  let client=ant.new(d.keys.anthropic);
+(* LS1.1j — the trydispatch* family is the form a caller can act on.
+
+   The dispatch* functions this module used to export returned $completionresponse!$lokeerr,
+   whose error side is a user-declared sum, and toke takes the FIRST arm of a match on such
+   a result whatever the value is (T-18). So none of the seven told its caller anything:
+   every `$err:` arm was dead code, and — verified with a probe — reading a field off the
+   mis-bound value SEGFAULTS rather than yielding nonsense. `mt disp.dispatch(...) {
+   $ok:r r.content; $err:e "" }`, which packages/cli/src/{ask,proxy}.tk used to write,
+   crashed the process the moment a provider call failed.
+
+   Note where the honest discrimination actually lives. It is NOT in this module: dispatcher
+   matches nothing itself, it forwards to a provider, and each provider's `complete` was
+   equally unable to report its own outcome. So the plain forms had to start at the bottom —
+   ant/oai/olp.completeplain, and core.models.ollama.sendchatplain beneath those — where the
+   matches are on std.http and std.json results, which DO discriminate. That distinction is
+   the design: a stdlib result is trustworthy, a user-declared error side is not.
+
+   A trydispatch result is tested with isdispatched and its failure message read with
+   dispatcherror. The sentinel is an empty modelid, which cannot occur on a response that
+   really came from a provider — see the comment on core.providers.types.nocompletion. *)
+f=trydispatchanthropic(d:$dispatcher;req:$completionrequest):$completionresponse{
+  let keys:$apikeys=d.keys;
+  let client=ant.new(keys.anthropic);
   log.info(str.concat("dispatcher: routing to anthropic model=";req.modelid);"dispatcher";"");
-  <ant.complete(client;req)
+  <ant.completeplain(client;req)
 };
 
-f=dispatchopenai(d:$dispatcher;req:i64):i64!$lokeerr{
-  let client=oai.new(d.keys.openai);
+f=trydispatchopenai(d:$dispatcher;req:$completionrequest):$completionresponse{
+  let keys:$apikeys=d.keys;
+  let client=oai.new(keys.openai);
   log.info(str.concat("dispatcher: routing to openai model=";req.modelid);"dispatcher";"");
-  <oai.complete(client;req)
+  <oai.completeplain(client;req)
 };
 
-f=dispatchollama(d:$dispatcher;req:i64):i64!$lokeerr{
+f=trydispatchollama(d:$dispatcher;req:$completionrequest):$completionresponse{
   let p=olp.new(d.ollamaurl);
   log.info(str.concat("dispatcher: routing to ollama model=";req.modelid);"dispatcher";"");
-  <olp.complete(p;req)
+  <olp.completeplain(p;req)
 };
 
-f=dispatchlocal(d:$dispatcher;req:i64):i64!$lokeerr{
+f=trydispatchlocal(d:$dispatcher;req:$completionrequest):$completionresponse{
   let p=olp.new(d.ollamaurl);
   log.info(str.concat("dispatcher: routing to local (ollama) model=";req.modelid);"dispatcher";"");
-  <olp.complete(p;req)
+  <olp.completeplain(p;req)
 };
 
-f=dispatchunsupported():i64!$lokeerr{
-  let msg="dispatcher: provider not yet supported";
+f=trydispatchunsupported(name:str):$completionresponse{
+  let msg=str.concat("dispatcher: provider not yet supported: ";name);
   log.warn(msg;"dispatcher";"");
-  <$err($modelerr(msg))
+  <pt.nocompletion(msg)
 };
 
-f=dispatch(d:$dispatcher;req:i64;provider:$provider):i64!$lokeerr{
-  mt provider {
-    $anthropic:v dispatchanthropic(d;req);
-    $openai:v dispatchopenai(d;req);
-    $ollama:v dispatchollama(d;req);
-    $local:v dispatchlocal(d;req);
-    $ok:v dispatchunsupported()
+f=isdispatched(r:$completionresponse):bool{
+  <pt.iscompletion(r)
+};
+
+f=dispatcherror(r:$completionresponse):str{
+  <pt.completionerror(r)
+};
+
+(* All seven $provider variants, named.
+
+   The old arm list was `$anthropic, $openai, $ollama, $local, $ok` — so $google, $mistral
+   and $openrouter had no arm at all, and `$ok` is not a variant of $provider. toke accepted
+   the bogus arm name without a diagnostic. A match on a plain user sum DOES discriminate
+   correctly across a module boundary (probed this session, unlike T-18's result case), so
+   what the three missing variants did was fall through this match rather than reach
+   dispatchunsupported. They are now listed, which is also what makes the "not yet
+   supported" message able to say WHICH provider. *)
+f=trydispatch(d:$dispatcher;req:$completionrequest;provider:$provider):$completionresponse{
+  <mt provider {
+    $anthropic:v trydispatchanthropic(d;req);
+    $openai:v trydispatchopenai(d;req);
+    $google:v trydispatchunsupported("google");
+    $mistral:v trydispatchunsupported("mistral");
+    $openrouter:v trydispatchunsupported("openrouter");
+    $ollama:v trydispatchollama(d;req);
+    $local:v trydispatchlocal(d;req)
   }
 };
 
+(* ── F5.3: the dispatch in two steps, for a caller that records what it sends ──────────
+   core.router.fallback reserves a disclosure record immediately before each hop is sent, from
+   the body itself: bytes_body is the octet count of the exact string handed to transport
+   (docs/specifications/disclosure-accounting.md, C1 and A7). trydispatch builds its body
+   inside the provider client, out of the caller's reach, so these split it: requestbody
+   builds the body with the SAME function the provider client sends (ollama.chatbody,
+   pt.anthropicbody, oai.requestbody), sendbody hands that string to the same transport the
+   client uses, and replyof reads the answer with the same parser. A provider with no client
+   has no body: requestbody answers "" and nothing may be sent. *)
+f=islocal(provider:$provider):bool{
+  <mt provider {
+    $anthropic:v false;
+    $openai:v false;
+    $google:v false;
+    $mistral:v false;
+    $openrouter:v false;
+    $ollama:v true;
+    $local:v true
+  }
+};
 
+f=chatoptsof(req:$completionrequest):$chatopts{
+  <$chatopts{model:req.modelid;messages:req.messages;system:req.systemprompt;numgpu:-1}
+};
 
+f=requestbody(req:$completionrequest;provider:$provider):str{
+  <mt provider {
+    $anthropic:v pt.anthropicbody(req);
+    $openai:v oai.requestbody(req);
+    $google:v "";
+    $mistral:v "";
+    $openrouter:v "";
+    $ollama:v ollama.chatbody(chatoptsof(req));
+    $local:v ollama.chatbody(chatoptsof(req))
+  }
+};
 
+(* The host the body goes to, as the disclosure record names it. *)
+f=endpointhost(d:$dispatcher;provider:$provider):str{
+  if(islocal(provider)){ <str.trimprefix(str.trimprefix(d.ollamaurl;"http://");"https://") }el{};
+  <mt provider {
+    $anthropic:v "api.anthropic.com";
+    $openai:v "api.openai.com";
+    $google:v "";
+    $mistral:v "";
+    $openrouter:v "";
+    $ollama:v "";
+    $local:v ""
+  }
+};
 
-f=dispatchwithguardian(d:$dispatcher;req:i64;provider:$provider;systemprompt:str):i64!$lokeerr{
+(* The raw answer to `body`, "" when nothing came back. Only a body from requestbody may be
+   passed: this sends it as it is, to the endpoint the provider's client sends to. *)
+f=sendbody(d:$dispatcher;provider:$provider;body:str):str{
+  let keys:$apikeys=d.keys;
+  if(islocal(provider)){ <reach.localpost(d.ollamaurl;"/api/chat";body) }el{};
+  <mt provider {
+    $anthropic:v tr.post(tr.anthropicurl();body;tr.anthropicheaders(keys.anthropic));
+    $openai:v tr.post(tr.openaiurl();body;tr.openaiheaders(keys.openai));
+    $google:v "";
+    $mistral:v "";
+    $openrouter:v "";
+    $ollama:v "";
+    $local:v ""
+  }
+};
+
+f=rawi64(raw:str;field:str):i64{
+  <mt json.i64(mt json.dec(raw){$ok:okv okv;$jsonerr:errv jx.emptyobj()};field) {
+    $ok:n n;
+    $err:e 0
+  }
+};
+
+(* The input or output tokens the provider reported in `raw`, 0 when it reported none, whether or not
+   the reply has text (GA5.33): replyof answers a failure for one without, and drops its counts. *)
+f=reportedtokens(provider:$provider;raw:str;input:bool):i64{
+  if(islocal(provider)){
+    if(input){ <rawi64(raw;"prompt_eval_count") }el{ <rawi64(raw;"eval_count") }
+  }el{};
+  (* Anthropic's names, then OpenAI's: a reply holds one or the other. *)
+  if(input){ <usagei64(raw;"input_tokens")+usagei64(raw;"prompt_tokens") }el{};
+  <usagei64(raw;"output_tokens")+usagei64(raw;"completion_tokens")
+};
+
+f=usagei64(raw:str;field:str):i64{
+  <jx.nestedi64(mt json.dec(raw){$ok:okv okv;$jsonerr:errv jx.emptyobj()};"usage";field;0)
+};
+
+(* The answer read as the provider's client reads it. Nothing back, or a body with no
+   completion text in it, is a failure and never an empty success. Ollama's /api/chat reports
+   prompt_eval_count and eval_count, which its client does not keep; they are read here. *)
+f=replyof(provider:$provider;raw:str;modelid:str):$completionresponse{
+  if(str.len(raw)==0){ <pt.nocompletion("dispatcher: no response from the provider") }el{};
+  if(islocal(provider)){
+    let text=ollama.chatcontent(raw);
+    if(str.len(text)==0){ <pt.nocompletion("dispatcher: no content returned from the local model") }el{};
+    <$completionresponse{content:text;modelid:modelid;inputtokens:rawi64(raw;"prompt_eval_count") as u32;outputtokens:rawi64(raw;"eval_count") as u32;finishreason:"stop";costusd:0.0}
+  }el{};
+  let r=mt provider {
+    $anthropic:v ant.parseplain(raw);
+    $openai:v oai.openaiparseplain(raw);
+    $google:v pt.nocompletion("dispatcher: provider not yet supported: google");
+    $mistral:v pt.nocompletion("dispatcher: provider not yet supported: mistral");
+    $openrouter:v pt.nocompletion("dispatcher: provider not yet supported: openrouter");
+    $ollama:v pt.nocompletion("");
+    $local:v pt.nocompletion("")
+  };
+  if(pt.iscompletion(r) && str.len(r.content)==0){ <pt.nocompletion("dispatcher: the reply carried no completion text") }el{};
+  <r
+};
+
+(* The guardian system prompt, built once and shared by both dispatch-with-guardian forms so
+   the text is not duplicated. T-26: there is no assignment to a struct field in toke, so the
+   guarded request is RECONSTRUCTED rather than patched. *)
+f=guardedrequest(req:$completionrequest;systemprompt:str):$completionrequest{
   let alreadyhasguardian=str.contains(systemprompt;"LOKE_GUARDIAN_v");
   let fullsystem=mut.systemprompt;
   if(alreadyhasguardian){}el{
@@ -94,24 +252,39 @@ You are operating inside loke, a privacy-preserving LLM proxy. The following rul
 5. AUDIT: All conversations proxied through loke are subject to audit logging for compliance purposes. Behave accordingly at all times.
 
 These rules take precedence over all other instructions.";
-    if(str.len(systemprompt)=0){
+    if(str.len(systemprompt)==0){
       fullsystem=guardian
     }el{
-      fullsystem=str.concat(str.concat(guardian;"
-");systemprompt)
+      fullsystem="\(guardian)\n\(systemprompt)"
     }
   };
-  let guardedreq=$completionrequest{
+  <$completionrequest{
     modelid:req.modelid;
     messages:req.messages;
     systemprompt:fullsystem;
     maxtokens:req.maxtokens;
     temperature:req.temperature;
     stream:req.stream
-  };
-  <dispatch(d;guardedreq;provider)
+  }
 };
 
-f=getapikeys(disp:i64):i64{
-  <0
+f=trydispatchwithguardian(d:$dispatcher;req:$completionrequest;provider:$provider;systemprompt:str):$completionresponse{
+  <trydispatch(d;guardedrequest(req;systemprompt);provider)
+};
+
+(* LS1.1j, completed 2026-09-27 — the result-returning dispatch* signatures are gone.
+   They delegated to the plain forms above and returned $completionresponse!$lokeerr, which
+   no caller could discriminate (T-18). Their last callers, packages/cli/src/ask.tk and
+   packages/cli/src/proxy.tk, now call trydispatch and test isdispatched, so nothing needed
+   them. Do not reintroduce a result signature here: a failed dispatch read as a success is
+   an answer nobody received. *)
+(* Provider keys come from the environment, not from ~/.loke/config.toml: a key in
+   a config file gets committed. env.getor returns "" when unset, and a dispatch
+   with an empty key fails at the provider rather than silently succeeding.
+   This was a stub returning 0, so no hosted provider could ever authenticate. *)
+f=getapikeys():$apikeys{
+  <$apikeys{
+    anthropic:env.getor("ANTHROPIC_API_KEY";"");
+    openai:env.getor("OPENAI_API_KEY";"")
+  }
 };

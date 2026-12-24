@@ -1,0 +1,98 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=test.integration.askpolicy;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=std:std;
+i=process:std.process;
+i=cfg:shared.config;
+i=reach:shared.reachability;
+i=sdb:core.storage.db;
+i=ask:cli.ask;
+
+(* F5.3c — `loke ask` decides the organisation policy as the browser does
+   (core.governance.policy.evaluate, through core.audit.hoprecord.decide), and a request the
+   browser would HOLD for approval (HIGH risk over RESTRICTED data, GA5.26) is REFUSED, with
+   the reason, because the CLI takes no approval (decided 2026-12-22).
+
+   Driven through cli.ask.run itself, the function `loke ask` runs, with a config whose
+   providers.ollama_url is scripts/lib/http_recorder.py in `harness` mode (as
+   scripts/smoke_privacy_harness.sh does for the built binary) and whose data_dir is a fresh
+   directory under the throwaway HOME. Judged on what the stand-in received (a model request
+   carries the guardian's marker; the NER layer's does not) and on loke.db: the audit row and
+   decision trace of the refusal, no disclosure row, and the policy decision on the trace of a
+   request that is sent, which said not_evaluated before this story.
+
+   Measured before the change, with the same test: the tax file number prompt exited 0 and its
+   request reached the model. *)
+
+f=readfile(p:str):str{
+  <mt file.read(p) { $ok:v v; $err:e "" }
+};
+
+f=pause():i64{
+  let hd=mt process.spawn(@("sleep";"0.1")) { $ok:h h; $err:e 0 };
+  if(hd==0){}el{ process.wait(hd); };
+  <0
+};
+
+f=waitport(portfile:str):str{
+  let p=mut."";
+  lp(let k=0;k<100 && str.len(p)==0;k=k+1){
+    p=readfile(portfile);
+    if(str.len(p)==0){ pause() }el{}
+  };
+  <p
+};
+
+f=modelrequests(log:str):i64{
+  let without=str.replace(log;"LOKE_GUARDIAN_v";"");
+  <(str.len(log)-str.len(without))/str.len("LOKE_GUARDIAN_v")
+};
+
+f=count(sql:str;params:@str):i64{
+  <sdb.scalari64(sql;params;"n";0-1)
+};
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+  let hex:str=str.randhex(8);
+  let base="/tmp/loke_askpolicy_\(hex)";
+  let logp="\(base).log";
+  let rec=mt process.spawn(@("env";"RECORDER_MODELS=qwen2.5:7b,llama3:latest,gemma3:4b";"python3";"scripts/lib/http_recorder.py";logp;"\(base).port";"harness")) { $ok:h h; $err:e 0 };
+  let port=waitport("\(base).port");
+  if(t.assert(rec!=0 && str.len(port)>0;"the Ollama stand-in came up")){pass=pass+1}el{fail=fail+1};
+
+  let dir=str.concat(std.homedir();"/.loke/test-ask-policy");
+  file.mkdir(str.concat(std.homedir();"/.loke"));
+  file.mkdir(dir);
+  file.delete(str.concat(dir;"/loke.db"));
+  file.delete(str.concat(dir;"/loke.db-wal"));
+  file.delete(str.concat(dir;"/loke.db-shm"));
+  let config=cfg.fromtext("[project]\ndata_dir = \"\(dir)\"\n\n[providers]\nollama_url = \"http://127.0.0.1:\(port)\"\n\n[privacy]\npresidio_url = \"\(reach.deadurl())\"\n");
+  if(t.assert(config.datadir==dir;"the config names the fresh data directory")){pass=pass+1}el{fail=fail+1};
+
+  (* ── RESTRICTED: a tax file number, which the browser holds for approval ─────── *)
+  let tfn=ask.run($askopts{prompt:"Our tax file number is 123 456 782. Please summarise the attached letter.";model:"";dryrun:false;stream:false;systemprompt:"";tolerance:"instant"};config);
+  if(t.assert(tfn==1;"loke ask refuses a request the policy requires approval for")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(modelrequests(readfile(logp))==0;"and NOTHING reached the model")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(count("SELECT COUNT() AS n FROM disclosure_log";@())==0;"no disclosure row: nothing was sent")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(count("SELECT COUNT() AS n FROM audit_log WHERE event_type=? AND use_case=? AND sensitivity=?";@("policy_require_approval";"cli-ask";"restricted"))==1;"the refusal is audited as policy_require_approval, use case cli-ask, as the browser audits a hold")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(count("SELECT COUNT() AS n FROM decision_trace WHERE outcome=? AND policy_decision=? AND approval_outcome=? AND risk_classification=?";@("policy_require_approval";"require_approval";"refused_no_approval_on_cli";"high"))==1;"its decision trace records require_approval, high risk, refused on the CLI")){pass=pass+1}el{fail=fail+1};
+
+  (* ── PUBLIC: sent, and the trace carries the decision ───────────────────────── *)
+  let clean=ask.run($askopts{prompt:"Summarise the weather report for today.";model:"";dryrun:false;stream:false;systemprompt:"";tolerance:"instant"};config);
+  if(t.assert(clean==0;"a request the policy allows is answered")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(modelrequests(readfile(logp))==1;"and reached the model once")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(count("SELECT COUNT() AS n FROM decision_trace WHERE outcome=? AND policy_decision=? AND approval_outcome=?";@("llm_request";"allow";"not_required"))==1;"its hop's trace records the policy decision, allow, approval not required")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(count("SELECT COUNT() AS n FROM decision_trace WHERE policy_decision=?";@("not_evaluated"))==0;"no trace `loke ask` wrote says not_evaluated")){pass=pass+1}el{fail=fail+1};
+
+  if(rec!=0){ process.kill(rec); process.wait(rec); }el{};
+  file.delete(logp);
+  file.delete("\(base).port");
+  <fail
+};

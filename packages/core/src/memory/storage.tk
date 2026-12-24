@@ -1,16 +1,16 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.memory.storage;
 
 
 
-i=t:shared.types;
-i=memtypes:core.memory.types;
 i=db:std.db;
 i=str:std.str;
 i=log:shared.log;
-i=json:std.json;
+i=t:shared.types;
+i=memtypes:core.memory.types;
+i=search:core.memory.search;
 
 
 f=storedrawerok(drawerid:str):i64!$lokeerr{
@@ -23,120 +23,181 @@ f=storeclosetok(closetid:str):i64!$lokeerr{
   <$ok(1)
 };
 
-f=storedrawer(palace:i64;drawer:i64):i64!$lokeerr{
+(* MK6.6. storedrawer's `i64!$lokeerr` cannot tell its caller anything: a match on a result
+   with a user-declared error type always takes the first arm (T-18), so memory.diary_write
+   answered `{"ok":true}` when the palace's database had not even opened. writedrawer is the
+   same write as a bool, which a caller can branch on; storedrawer keeps its signature for the
+   callers that do not branch. *)
+f=storedrawer(palace:i64;drawer:$drawer):i64!$lokeerr{
+  if(writedrawer(drawer)){
+    <storedrawerok(drawer.id)
+  }el{
+    <drawerfail("failed to store drawer: ";drawer.id)
+  }
+};
+
+f=writedrawer(drawer:$drawer):bool{
   let tokenss=str.fromint(drawer.tokens);
-  let sensitivitys=mt drawer.sensitivity {
+  (* The subject is bound with a declared type before the match. toke emits duplicate
+     basic-block labels for a 3+-arm `mt` on a struct field and clang then rejects the
+     whole module; the annotation is what makes it link. See docs/upstream/toke-issues.md T-2. *)
+  let sensitivityv:$sensitivitylevel=drawer.sensitivity;
+  let sensitivitys=mt sensitivityv {
     $public:v       "PUBLIC";
     $internal:v     "INTERNAL";
     $confidential:v "CONFIDENTIAL";
     $restricted:v   "RESTRICTED"
   };
-  mt db.execparams(
-    palace.conn;
-    "INSERT INTO memory_drawers (id,wing,hall,room,role,content,session_id,model_id,tokens,sensitivity,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,'now()')";
-    @(
-      drawer.id;
-      drawer.location.wing;
-      drawer.location.hall;
-      drawer.location.room;
-      drawer.role;
-      drawer.content;
-      drawer.sessionid;
-      drawer.modelid;
-      tokenss;
-      sensitivitys
-    )
-  ) {
-    $ok:v storedrawerok(drawer.id);
-    $err:e $err($storageerr(str.concat("failed to store drawer: ";drawer.id)))
+  (* M1.7a — the drawer and its `memory_scores` row are written in ONE transaction, so a
+     drawer can never exist without a score. Until 2026-09-24 nothing on the write path
+     inserted into memory_scores at all: core.memory.privacy.forgetpii (`WHERE pii_flagged=1`)
+     could never match and the decay sweep had nothing to sweep.
+
+     pii_flagged is set HERE, from the sensitivity the caller already classified, and not by a
+     later pass: a later pass is a window in which a PII-bearing memory is not flagged and
+     "forget my personal data" misses it. CONFIDENTIAL and RESTRICTED are flagged; INTERNAL is
+     organisational rather than personal and is not.
+
+     created_at is bound as epoch SECONDS, not left to the column default. decay.sweeprows reads
+     it with rowi64, and a datetime TEXT reads as its leading digits — 2026, i.e. 1970 plus
+     half an hour — so every row would be maximally aged the moment it was written. *)
+  let pii=mut."0";
+  if(str.eq(sensitivitys;"CONFIDENTIAL") || str.eq(sensitivitys;"RESTRICTED")){ pii="1" }el{};
+  if(execok("BEGIN";@())){
+    <storedrawertx(drawer;tokenss;sensitivitys;pii)
+  }el{
+    log.warn("memory drawer write: BEGIN failed";"storage";"system");
+    <false
   }
 };
 
+(* `datetime('now')`, not `'now()'` — GA5.1. Every drawer and every closet in the memory
+   palace recorded its creation time as five literal characters, which is why
+   core.memory.decay had nothing to age: decay selects by created_at, and every row's was
+   the same non-date string. *)
+f=storedrawertx(drawer:$drawer;tokenss:str;sensitivitys:str;pii:str):bool{
+  let drawerok=execok("INSERT INTO memory_drawers (id,wing,hall,room,role,content,session_id,model_id,tokens,sensitivity,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,datetime('now'))";@(drawer.id;drawer.location.wing;drawer.location.hall;drawer.location.room;drawer.role;drawer.content;drawer.sessionid;drawer.modelid;tokenss;sensitivitys));
+  let scoreok=mut.false;
+  if(drawerok){
+    scoreok=execok("INSERT INTO memory_scores (id,score,tags,pii_flagged,created_at) VALUES (?,1.0,'',?,?)";@(drawer.id;pii;nowsecs()))
+  }el{};
+  (* MK6.6: and its search keywords, in the same transaction. Nothing indexed a drawer before,
+     so no stored memory could be found. *)
+  let indexok=mut.false;
+  if(drawerok & scoreok){
+    indexok=search.indexkeywords(drawer.id;drawer.content)
+  }el{};
+  if(drawerok & scoreok & indexok){
+    if(execok("COMMIT";@())){
+      <true
+    }el{
+      execok("ROLLBACK";@());
+      log.warn("memory drawer write: COMMIT failed";"storage";"system");
+      <false
+    }
+  }el{
+    execok("ROLLBACK";@());
+    log.warn("memory drawer write: INSERT failed";"storage";"system");
+    <false
+  }
+};
 
-f=parsedrawerrows(rows:i64;id:str):i64!$lokeerr{
-  if(rows.len = 0){
+f=execok(sql:str;params:@str):bool{
+  <mt db.exec(sql;params) {
+    $ok:v true;
+    $err:e false
+  }
+};
+
+(* Epoch seconds as a declared `str`. `str.fromint`, not `str.fromi64`: a
+   `let s:str=str.fromi64(...)` binding written as an array element is compiled as a spread
+   and dropped, so the INSERT bound NULL into a NOT NULL column and failed (LS1.1s, T-46). *)
+f=nowsecs():str{
+  <str.fromint(t.nowi64())
+};
+
+f=drawerfail(what:str;id:str):i64!$lokeerr{
+  <$err($storageerr(str.concat(what;id)))
+};
+
+
+f=parsedrawerrows(rows:@$dbrow;id:str):$drawer!$lokeerr{
+  if(rows.len == 0){
     <$err($storageerr(str.concat("drawer not found: ";id)))
   }el{
     let row=rows.get(0);
-    let sensitivitystr=json.str(row;"sensitivity");
-    let sensitivity=mut.$public;
+    let sensitivitystr=db.rowstr(row;"sensitivity");
+    let sensitivity=mut.$sensitivitylevel{$public:0};
     if(str.eq(sensitivitystr;"RESTRICTED")){
-      sensitivity=$restricted
-    }el{
-      if(str.eq(sensitivitystr;"CONFIDENTIAL")){
-        sensitivity=$confidential
-      }el{
-        if(str.eq(sensitivitystr;"INTERNAL")){
-          sensitivity=$internal
-        }el{}
-      }
-    };
+      sensitivity=$sensitivitylevel{$restricted:0}
+    }el if(str.eq(sensitivitystr;"CONFIDENTIAL")){
+      sensitivity=$sensitivitylevel{$confidential:0}
+    }el if(str.eq(sensitivitystr;"INTERNAL")){
+      sensitivity=$sensitivitylevel{$internal:0}
+    }el{};
     <$ok($drawer{
-      id:json.str(row;"id");
-      location:$drawerlocation{
-        wing:json.str(row;"wing");
-        hall:json.str(row;"hall");
-        room:json.str(row;"room")
+      id:db.rowstr(row;"id");
+      location:$palacelocation{
+        wing:db.rowstr(row;"wing");
+        hall:db.rowstr(row;"hall");
+        room:db.rowstr(row;"room")
       };
-      role:json.str(row;"role");
-      content:json.str(row;"content");
-      sessionid:json.str(row;"session_id");
-      modelid:json.str(row;"model_id");
-      tokens:json.i64(row;"tokens");
+      role:db.rowstr(row;"role");
+      content:db.rowstr(row;"content");
+      sessionid:db.rowstr(row;"session_id");
+      modelid:db.rowstr(row;"model_id");
+      tokens:db.rowi64(row;"tokens");
       sensitivity:sensitivity;
-      createdat:json.str(row;"created_at")
+      createdat:db.rowstr(row;"created_at")
     })
   }
 };
 
-f=getdrawer(palace:i64;id:str):i64!$lokeerr{
-  mt db.queryparams(palace.conn;"SELECT id,wing,hall,room,role,content,session_id,model_id,tokens,sensitivity,created_at FROM memory_drawers WHERE id=?";@($id)) {
+f=getdrawer(palace:i64;id:str):$drawer!$lokeerr{
+  <mt db.many("SELECT id,wing,hall,room,role,content,session_id,model_id,tokens,sensitivity,created_at FROM memory_drawers WHERE id=?";@(id)) {
     $ok:rows parsedrawerrows(rows;id);
     $err:e $err($storageerr(str.concat("db error fetching drawer: ";id)))
   }
 };
 
 
-f=parselistdrawerrows(rows:i64):@($drawer)!$lokeerr{
+(* M1.7d — each drawer is PUSHED and the push is assigned (T-24). Until 2026-09-24 the
+   literal below was a bare expression in the loop body, so every listing was the empty
+   array this starts as, whatever the table held. *)
+f=parselistdrawerrows(rows:@$dbrow):@($drawer)!$lokeerr{
   let drawers=mut.@();
   lp(let ii1=0;ii1<rows.len;ii1=ii1+1){
     let row=rows.get(ii1);
-    let sensitivitystr=json.str(row;"sensitivity");
-    let sensitivity=mut.$public;
+    let sensitivitystr=db.rowstr(row;"sensitivity");
+    let sensitivity=mut.$sensitivitylevel{$public:0};
     if(str.eq(sensitivitystr;"RESTRICTED")){
-      sensitivity=$restricted
-    }el{
-      if(str.eq(sensitivitystr;"CONFIDENTIAL")){
-        sensitivity=$confidential
-      }el{
-        if(str.eq(sensitivitystr;"INTERNAL")){
-          sensitivity=$internal
-        }el{}
-      }
-    };
-    $drawer{
-      id:json.str(row;"id");
-      location:$drawerlocation{
-        wing:json.str(row;"wing");
-        hall:json.str(row;"hall");
-        room:json.str(row;"room")
+      sensitivity=$sensitivitylevel{$restricted:0}
+    }el if(str.eq(sensitivitystr;"CONFIDENTIAL")){
+      sensitivity=$sensitivitylevel{$confidential:0}
+    }el if(str.eq(sensitivitystr;"INTERNAL")){
+      sensitivity=$sensitivitylevel{$internal:0}
+    }el{};
+    drawers=drawers.push($drawer{
+      id:db.rowstr(row;"id");
+      location:$palacelocation{
+        wing:db.rowstr(row;"wing");
+        hall:db.rowstr(row;"hall");
+        room:db.rowstr(row;"room")
       };
-      role:json.str(row;"role");
-      content:json.str(row;"content");
-      sessionid:json.str(row;"session_id");
-      modelid:json.str(row;"model_id");
-      tokens:json.i64(row;"tokens");
+      role:db.rowstr(row;"role");
+      content:db.rowstr(row;"content");
+      sessionid:db.rowstr(row;"session_id");
+      modelid:db.rowstr(row;"model_id");
+      tokens:db.rowi64(row;"tokens");
       sensitivity:sensitivity;
-      createdat:json.str(row;"created_at")
-    }
+      createdat:db.rowstr(row;"created_at")
+    })
   };
   <$ok(drawers)
 };
 
-f=listdrawers(palace:i64;location:i64;limit:u32):@($drawer)!$lokeerr{
-  let limits=str.fromint(limit);
-  let sql=str.concat("SELECT id,wing,hall,room,role,content,session_id,model_id,tokens,sensitivity,created_at FROM memory_drawers WHERE wing=? AND hall=? AND room=? ORDER BY created_at DESC LIMIT ";limits);
-  mt db.queryparams(palace.conn;sql;@(location.wing;location.hall;location.room)) {
+f=listdrawers(palace:i64;location:$palacelocation;limit:u32):@($drawer)!$lokeerr{
+  <mt db.many(str.concat("SELECT id,wing,hall,room,role,content,session_id,model_id,tokens,sensitivity,created_at FROM memory_drawers WHERE wing=? AND hall=? AND room=? ORDER BY created_at DESC LIMIT ";str.fromint(limit));@(location.wing;location.hall;location.room)) {
     $ok:rows parselistdrawerrows(rows);
     $err:e $err($storageerr("failed to list drawers"))
   }
@@ -149,80 +210,52 @@ f=listdrawers(palace:i64;location:i64;limit:u32):@($drawer)!$lokeerr{
 
 
 
-f=classifylocation(content:str;role:str):i64{
+f=classifylocation(content:str;role:str):$palacelocation{
   let lower=str.tolower(content);
   if(str.contains(lower;"code")){
     <$palacelocation{wing:"technical";hall:"Code";room:"general"}
+  }el if(str.contains(lower;"function")){
+    <$palacelocation{wing:"technical";hall:"Code";room:"general"}
+  }el if(str.contains(lower;"bug")){
+    <$palacelocation{wing:"technical";hall:"Code";room:"general"}
+  }el if(str.contains(lower;"error")){
+    <$palacelocation{wing:"technical";hall:"Code";room:"general"}
+  }el if(str.contains(lower;"class")){
+    <$palacelocation{wing:"technical";hall:"Code";room:"general"}
+  }el if(str.contains(lower;"test")){
+    <$palacelocation{wing:"technical";hall:"Code";room:"general"}
+  }el if(str.contains(lower;"meeting")){
+    <$palacelocation{wing:"work";hall:"Meetings";room:"general"}
+  }el if(str.contains(lower;"standup")){
+    <$palacelocation{wing:"work";hall:"Meetings";room:"general"}
+  }el if(str.contains(lower;"review")){
+    <$palacelocation{wing:"work";hall:"Meetings";room:"general"}
+  }el if(str.contains(lower;"project")){
+    <$palacelocation{wing:"work";hall:"Projects";room:"general"}
+  }el if(str.contains(lower;"task")){
+    <$palacelocation{wing:"work";hall:"Projects";room:"general"}
+  }el if(str.contains(lower;"sprint")){
+    <$palacelocation{wing:"work";hall:"Projects";room:"general"}
+  }el if(str.contains(lower;"milestone")){
+    <$palacelocation{wing:"work";hall:"Projects";room:"general"}
+  }el if(str.contains(lower;"research")){
+    <$palacelocation{wing:"technical";hall:"Research";room:"general"}
+  }el if(str.contains(lower;"paper")){
+    <$palacelocation{wing:"technical";hall:"Research";room:"general"}
+  }el if(str.contains(lower;"study")){
+    <$palacelocation{wing:"technical";hall:"Research";room:"general"}
   }el{
-    if(str.contains(lower;"function")){
-      <$palacelocation{wing:"technical";hall:"Code";room:"general"}
-    }el{
-      if(str.contains(lower;"bug")){
-        <$palacelocation{wing:"technical";hall:"Code";room:"general"}
-      }el{
-        if(str.contains(lower;"error")){
-          <$palacelocation{wing:"technical";hall:"Code";room:"general"}
-        }el{
-          if(str.contains(lower;"class")){
-            <$palacelocation{wing:"technical";hall:"Code";room:"general"}
-          }el{
-            if(str.contains(lower;"test")){
-              <$palacelocation{wing:"technical";hall:"Code";room:"general"}
-            }el{
-              if(str.contains(lower;"meeting")){
-                <$palacelocation{wing:"work";hall:"Meetings";room:"general"}
-              }el{
-                if(str.contains(lower;"standup")){
-                  <$palacelocation{wing:"work";hall:"Meetings";room:"general"}
-                }el{
-                  if(str.contains(lower;"review")){
-                    <$palacelocation{wing:"work";hall:"Meetings";room:"general"}
-                  }el{
-                    if(str.contains(lower;"project")){
-                      <$palacelocation{wing:"work";hall:"Projects";room:"general"}
-                    }el{
-                      if(str.contains(lower;"task")){
-                        <$palacelocation{wing:"work";hall:"Projects";room:"general"}
-                      }el{
-                        if(str.contains(lower;"sprint")){
-                          <$palacelocation{wing:"work";hall:"Projects";room:"general"}
-                        }el{
-                          if(str.contains(lower;"milestone")){
-                            <$palacelocation{wing:"work";hall:"Projects";room:"general"}
-                          }el{
-                            if(str.contains(lower;"research")){
-                              <$palacelocation{wing:"technical";hall:"Research";room:"general"}
-                            }el{
-                              if(str.contains(lower;"paper")){
-                                <$palacelocation{wing:"technical";hall:"Research";room:"general"}
-                              }el{
-                                if(str.contains(lower;"study")){
-                                  <$palacelocation{wing:"technical";hall:"Research";room:"general"}
-                                }el{
-                                  <$palacelocation{wing:"work";hall:"general";room:"general"}
-                                }
-                              }
-                            }
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
+    <$palacelocation{wing:"work";hall:"general";room:"general"}
   }
 };
 
 
-f=storeturn(palace:i64;role:str;content:str;sessionid:str;modelid:str;tokens:u32;sensitivity:$sensitivitylevel):i64!$lokeerr{
+(* The drawer storeturn writes, built but not written, so a caller that needs to know whether
+   the write succeeded can pass it to writedrawer (MK6.6). *)
+f=turndrawer(role:str;content:str;sessionid:str;modelid:str;tokens:u32;sensitivity:$sensitivitylevel):$drawer{
   let location=classifylocation(content;role);
   let id=str.randhex(16);
-  let drawer=$drawer{
+  <$drawer{
     id:id;
     location:location;
     role:role;
@@ -232,26 +265,39 @@ f=storeturn(palace:i64;role:str;content:str;sessionid:str;modelid:str;tokens:u32
     tokens:tokens;
     sensitivity:sensitivity;
     createdat:""
-  };
-  storedrawer(palace;drawer)
+  }
+};
+
+(* MK6.8. storeturn answered `$drawer!$lokeerr` from a match on storedrawer's `i64!$lokeerr`,
+   and a match on a user-declared error type takes its first arm whatever the value is (T-18):
+   it answered `$ok(drawer)` for a turn it had not written, and its own caller could not have
+   told either way. It now answers the drawer it wrote, or the same drawer with an empty id
+   when the write failed; `isstored` reads that. A drawer that was written always has the id it
+   was written under. *)
+f=storeturn(palace:i64;role:str;content:str;sessionid:str;modelid:str;tokens:u32;sensitivity:$sensitivitylevel):$drawer{
+  let drawer=turndrawer(role;content;sessionid;modelid;tokens;sensitivity);
+  if(writedrawer(drawer)){ <drawer }el{};
+  <$drawer{
+    id:"";
+    location:drawer.location;
+    role:role;
+    content:content;
+    sessionid:sessionid;
+    modelid:modelid;
+    tokens:tokens;
+    sensitivity:sensitivity;
+    createdat:""
+  }
+};
+
+f=isstored(d:$drawer):bool{
+  <str.len(d.id)>0
 };
 
 
 
 f=storecloset(palace:i64;closet:i64):i64!$lokeerr{
-  let idsjoined=str.concat(""; closet.drawerids.join(","));
-  mt db.execparams(
-    palace.conn;
-    "INSERT INTO memory_closets (id,wing,hall,room,aaak_summary,drawer_ids,created_at) VALUES (?,?,?,?,?,?,'now()')";
-    @(
-      closet.id;
-      closet.location.wing;
-      closet.location.hall;
-      closet.location.room;
-      closet.aaaksummary;
-      idsjoined
-    )
-  ) {
+  <mt db.exec("INSERT INTO memory_closets (id,wing,hall,room,aaak_summary,drawer_ids,created_at) VALUES (?,?,?,?,?,?,datetime('now'))";@(closet.id;closet.location.wing;closet.location.hall;closet.location.room;closet.aaaksummary;str.concat(""; closet.drawerids.join(",")))) {
     $ok:v storeclosetok(closet.id);
     $err:e $err($storageerr(str.concat("failed to store closet: ";closet.id)))
   }

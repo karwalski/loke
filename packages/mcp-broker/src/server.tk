@@ -1,87 +1,191 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=mcpbroker.server;
 i=t:shared.types;
-i=net:std.net;
-i=proto:mcp.protocol;
+i=http:std.http;
+i=proto:core.mcp.protocol;
 i=json:std.json;
+i=jx:shared.jsonobj;
 i=log:shared.log;
 i=reg:mcpbroker.registry;
 i=agg:mcpbroker.aggregator;
 i=proxy:mcpbroker.proxy;
+i=pipe:core.privacy.pipeline;
 i=str:std.str;
+i=sdb:core.storage.db;
+i=time:std.time;
+i=cfg:shared.config;
+i=org:shared.origin;
+i=hup:shared.hangup;
+i=set:core.storage.settings;
 
-t=$brokerconfig{ port:i32; datadir:str };
+(* The broker's JSON-RPC front end (F10.23d).
 
-f=defaultport():i32{ <11436 };
+   Rewritten against what the toolchain provides. The legacy body called
+   `doc.getstr(...)`, `params.getraw(...)`, `sock.accept()`, `conn.readbody()` and
+   `conn.writeresponse(...)` — method-call forms on i64 handles that resolve to nothing
+   and would have become undefined symbols at link — matched `net.listen` as an
+   $ok/$err result when std.net returns a bare i64, and called proto.errorresponse
+   with (code, message, detail) when it takes (id, code, message).
 
-f=handlerequest(reqbody:str;registry:i64):str{
-  let parsed=json.parse(reqbody);
-  let doc=mt parsed {
-    $ok:doc doc;
-    $err:e proto.errorresponse(-32700;"Parse error";e)
-  };
-  let methodres=doc.getstr("method");
-  let method=mt methodres {
-    $ok:method method;
-    $err:e proto.errorresponse(-32600;"Invalid request";e)
-  };
-  if(str.eq(method;"initialize")){
-    <proto.initresponse("moke-mcp-broker";"1.0.0")
-  }el{};
-  if(str.eq(method;"tools/list")){
-    let tools=agg.aggregateall(registry);
-    <agg.toolslistresponse(tools)
-  }el{};
-  if(str.eq(method;"tools/call")){
-    let paramsres=doc.getobj("params");
-    let params=mt paramsres {
-      $ok:params params;
-      $err:e proto.errorresponse(-32602;"Invalid params";e)
-    };
-    let nameres=params.getstr("name");
-    let argsres=params.getraw("arguments");
-    let toolname=mt nameres {
-      $ok:toolname toolname;
-      $err:e proto.errorresponse(-32602;"Missing tool name";e)
-    };
-    let argsjson=mt argsres {
-      $ok:a a;
-      $err:v "{}"
-    };
-    let result=proxy.proxycall(toolname;argsjson;registry);
-    <result.responsebody
-  }el{};
-  <proto.errorresponse(-32601;"Method not found";"")
+   The one that would have bitten hardest at runtime: `reg.register(registry;srv)`
+   with the result discarded. register returns a NEW registry; the old line left the
+   registry empty, so tools/list would have aggregated nothing and every tools/call
+   would have reported "Tool not found" — with no diagnostic anywhere.
+
+   json.decode, not json.parse: json.parse mangles to tk_json_parse_w, which does not
+   exist, and the linker binds it to an unrelated runtime helper that returns an int64
+   rather than a Json (T-17). *)
+
+f=defaultport():i32{ <(11436 as i32) };
+
+(* MK6.15. The arguments were `json.enc(json.getval(params;"arguments"))`. At toke 3.1.0
+   json.getval answers the value's raw JSON text, and json.enc quoted that text: measured
+   against scripts/lib/http_recorder.py, every tools/call reached the upstream as
+   `"arguments":"{\"path\":...}"`, a JSON string where MCP requires an object, so no
+   upstream tool could read its arguments. They are forwarded as the raw JSON text of the
+   value, read with the typed accessors; a call without arguments sends an empty object, as
+   MCP allows them to be omitted. A request that is not JSON answers "", which the proxy
+   refuses rather than forwarding anything in its place. *)
+f=argumentsof(reqbody:str):str{
+  <mt json.dec(reqbody) { $ok:d argsin(jx.rawvalue(d;"params")); $jsonerr:e "" }
 };
 
-f=start(cfg:$brokerconfig):bool{
-  log.info(str.concat("mcp-broker listening on port ";str.fromint(cfg.port));"server";"start");
-  log.info(str.concat("data dir: ";cfg.datadir);"server";"start");
-  let listener=net.listen(cfg.port);
-  let listenerok=mt listener {
-    $ok:sock true;
-    $err:e false
+f=argsin(params:str):str{
+  <mt json.dec(params) { $ok:p argsorempty(p); $jsonerr:e "" }
+};
+
+f=argsorempty(p:$jsonval):str{
+  let a=jx.rawvalue(p;"arguments");
+  if(str.len(a)==0){ <"{}" }el{};
+  <a
+};
+
+f=handlerequest(reqbody:str;registry:$brokerregistry;pipecfg:$pipelineconfig):str{
+  <handlerequestwith(reqbody;registry;pipecfg;0)
+};
+
+(* store: the opened store (1) the organisation policy's audit rows go to, or 0 (F3b.8 (4)). *)
+f=handlerequestwith(reqbody:str;registry:$brokerregistry;pipecfg:$pipelineconfig;store:i64):str{
+  let doc=json.decode(reqbody);
+  let method=json.getstr(doc;"method");
+  if(str.len(method)>0){}el{
+    <proto.errorresponse(0;(0-32600) as i32;"Invalid request: no method")
   };
-  if(listenerok=false){
+  if(str.eq(method;"initialize")){
+    <proto.okresponse(1;proto.initresponse("loke-mcp-broker";"1.0.0"))
+  }el{};
+  if(str.eq(method;"tools/list")){
+    <agg.toolslistresponse(agg.aggregateall(registry))
+  }el{};
+  if(str.eq(method;"tools/call")){
+    let toolname=json.getstr(json.getobj(doc;"params");"name");
+    if(str.len(toolname)>0){}el{
+      <proto.errorresponse(1;(0-32602) as i32;"Missing tool name")
+    };
+    <proxy.proxycallwith(toolname;argumentsof(reqbody);registry;pipecfg;store).responsebody
+  }el{};
+  <proto.errorresponse(1;(0-32601) as i32;str.concat("Method not found: ";method))
+};
+
+(* MK6.23. The listener is std.http's server, on loopback, with a "*" POST route, as cli.proxy's is.
+   It was an accept loop over std.net, whose read has no timeout, so one client that stalled, or
+   sent a body holding a NUL octet (std.net's text ends there), held every other. std.http waits
+   for a request's headers for ten seconds and never longer than that for its next octets, answers
+   408, 413 and 400 itself before the handler runs, and serves workers() connections at once.
+
+   A handler is given only the request, so each one reads config.toml and opens the store, and what
+   the probes found is kept in the settings table, where every worker reads it. *)
+f=workers():u64{
+  <(4 as u64)
+};
+
+(* A Content-Length header makes std.http send the body with its length rather than chunked. *)
+f=resof(status:i64;body:str):$res{
+  <$res{
+    status:status as u16;
+    headers:@(@("Content-Type";"application/json");@("Content-Length";str.fromint(str.len(body) as i64)));
+    body:body
+  }
+};
+
+(* Whether the body is shorter than the Content-Length it came with: std.http's text of a body ends
+   at a NUL octet. *)
+f=cutshort(length:str;body:str):bool{
+  <(str.len(body) as i64)<(mt str.toint(str.trim(length)){$ok:n n;$err:e 0})
+};
+
+f=statuskey(name:str;what:str):str{
+  <"mcp.broker.\(name).\(what)"
+};
+
+(* The default servers with the status last stored for each: unhealthy and never checked when there
+   is none, or no store. *)
+f=knownregistry(store:i64):$brokerregistry{
+  let registry=mut.reg.newregistry();
+  let defaults=reg.defaultservers();
+  lp(let i=0;i<defaults.len;i=i+1){
+    let d:$serverentry=defaults.get(i);
+    registry=reg.register(registry;d);
+    if(store!=0){
+      registry=reg.setstatus(registry;d.name;set.getboolor(store;statuskey(d.name;"healthy");false);set.getintor(store;statuskey(d.name;"checked");0))
+    }el{}
+  };
+  <registry
+};
+
+f=storestatus(store:i64;before:$brokerregistry;after:$brokerregistry):i64{
+  if(store==0){ <0 }el{};
+  lp(let i=0;i<after.servers.len;i=i+1){
+    let s:$serverentry=after.servers.get(i);
+    let old:$serverentry=reg.getserver(before;s.name);
+    if(old.lastchecked!=s.lastchecked){
+      set.setbool(store;statuskey(s.name;"healthy");s.healthy;"mcp-broker");
+      set.setint(store;statuskey(s.name;"checked");s.lastchecked;"mcp-broker")
+    }el{}
+  };
+  <1
+};
+
+(* MK6.22. The registry a request is answered from. A tools/list probes the servers whose status is
+   old (reg.probedue), so one that started after the broker is listed, and stores what it found.
+   Workers that list at the same moment may each probe, so at most workers() probes of a server
+   are in flight. A tools/call needs no probe: it is routed by prefix whatever the status, and
+   fails at once when nothing listens. *)
+f=refreshed(reqbody:str;store:i64;now:i64):$brokerregistry{
+  let known=knownregistry(store);
+  if(!str.contains(reqbody;"tools/list")){ <known }el{};
+  let probed=reg.probedue(known;now);
+  storestatus(store;known;probed);
+  <probed
+};
+
+(* MK6.24. A request from another site's page (a foreign Origin) or for another host's name (DNS
+   rebinding) is refused first, before its body is read as a call, with shared.origin's 403. *)
+f=handle(req:i64):$res{
+  if(org.requestrefused(req)){ <resof(403;org.refusalbody()) }el{};
+  let body=http.reqbody(req);
+  if(str.len(body)==0 || cutshort(http.reqheader(req;"Content-Length");body)){
+    <resof(400;proto.errorresponse(0;(0-32600) as i32;"Invalid request: incomplete"))
+  }el{};
+  let config=cfg.loaded();
+  let pipecfg=pipe.newconfig(config.presidiourl;config.ollamaurl);
+  (* F3b.8 (4). The store the organisation policy's audit rows are written to; 0 when it cannot
+     be opened, and then a refused call is still refused, with no row. *)
+  let store=mt sdb.openstore(config.datadir) { $ok:st 1; $err:e 0 };
+  <resof(200;handlerequestwith(body;refreshed(body;store;time.nowms());pipecfg;store))
+};
+
+f=start(port:i32):bool{
+  log.info("mcp-broker listening on port \(port as i64)";"server";"start");
+  if(!hup.stoponhangup()){
+    log.warn("mcp-broker: closing its terminal will not stop it";"server";"start")
+  }el{};
+  (http.post("*";&handle));
+  if(http.serveworkerson("127.0.0.1";port as u64;workers())!=0){
+    log.error("mcp-broker: failed to bind port \(port as i64)";"server";"start");
     <false
   }el{};
-  let sock=mt listener {
-    $ok:sock sock;
-    $err:e void
-  };
-  let registry=reg.newregistry();
-  let defaults=reg.defaultservers();
-  lp(let ii72=0;ii72<defaults.len;ii72=ii72+1){
-    let srv=defaults.get(ii72);
-    reg.register(registry;srv)
-  };
-  lp(let lv=0;true;lv=lv){
-    let conn=sock.accept();
-    let body=conn.readbody();
-    let resp=handlerequest(body;registry);
-    conn.writeresponse(200;"application/json";resp)
-  };
   <true
 };

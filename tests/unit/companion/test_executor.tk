@@ -1,0 +1,184 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=test.companion.executor;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=env:std.env;
+i=process:std.process;
+i=ex:core.companion.executor;
+i=ch:core.companion.channel;
+i=pl:core.privacy.pipeline;
+i=reach:shared.reachability;
+i=ct:core.companion.types;
+i=sh:shared.types;
+i=tls:std.tls;
+
+(* F10.60: a companion's reply is ok only when it carries `text` as a string and no `error`.
+   parseremoteresponse answered ok:true with text "" for a reply that reported an error,
+   carried no text, or did not parse, so a failed remote generation read as an empty answer. *)
+
+(* F8.3: the executor sends only a privacy pipeline run's anonymised text, and only for a run
+   the pipeline would forward. A request carried `prompt:str`, sent as given. These are judged
+   at a stand-in companion on loopback (scripts/lib/tls_companion_peer.py), which speaks the
+   channel's mutual TLS with one self-signed identity pinned at both ends and logs every
+   message BEFORE it replies, so the log shows what arrived. *)
+
+f=scratch():str{
+  let hex:str=str.randhex(8);
+  let home=env.getor("HOME";".");
+  <"\(home)/companion_exec_\(hex)"
+};
+
+f=readfile(p:str):str{
+  <mt file.read(p) { $ok:v v; $err:e "" }
+};
+
+f=pause():i64{
+  let h=mt process.spawn(@("sleep";"0.1")) { $ok:h h; $err:e 0 };
+  if(h!=0){ process.wait(h); }el{};
+  <0
+};
+
+f=waitport(portfile:str):str{
+  let p=mut."";
+  lp(let k=0;k<100 && str.len(p)==0;k=k+1){
+    p=readfile(portfile);
+    if(str.len(p)==0){ pause() }el{}
+  };
+  <p
+};
+
+f=peer(base:str;mode:str;kp:$tlskeypair):i64{
+  let certp="\(base).cert";
+  let keyp="\(base).key";
+  let wc=mt file.write(certp;kp.certpem) { $ok:v v; $err:e false };
+  let wk=mt file.write(keyp;kp.keypem) { $ok:v v; $err:e false };
+  if(!wc || !wk){ <0 }el{};
+  <mt process.spawn(@("python3";"scripts/lib/tls_companion_peer.py";certp;keyp;"\(base)-\(mode).port";"\(base)-\(mode).log";mode)) { $ok:h h; $err:e 0 }
+};
+
+f=companionat(port:str;kp:$tlskeypair):$companion{
+  let n=mt str.toint(port) { $ok:v v; $err:e 0 };
+  <$companion{id:"c-exec";name:"stand-in";host:"127.0.0.1";port:n as i32;certpem:kp.certpem;paired:true;pairedat:0;lastseen:0}
+};
+
+f=localonly():$pipelineconfig{
+  <pl.newconfig(reach.deadurl();reach.deadurl())
+};
+
+(* The same config with a layer error, which the pipeline refuses every run of (F3b.2). *)
+f=broken():$pipelineconfig{
+  let c=localonly();
+  <$pipelineconfig{layers:c.layers;dryrun:c.dryrun;consensus:c.consensus;consensusthreshold:c.consensusthreshold;layererror:"a layer that does not exist";routing:c.routing;org:c.org;surrogatescope:c.surrogatescope;surrogatestyle:c.surrogatestyle;sessionid:c.sessionid}
+};
+
+(* A run that says it is safe but whose anonymised text is its original: a $pipelinerun is a
+   plain record, and a caller can build one. *)
+f=unmasked(r:$pipelinerun):$pipelinerun{
+  let res=$piidetectionresult{original:r.result.original;anonymised:r.result.original;entities:r.result.entities;sensitivity:r.result.sensitivity};
+  <$pipelinerun{result:res;stages:r.stages;totalentities:r.totalentities;finalsystemprompt:r.finalsystemprompt;requestid:r.requestid;layerscompleted:r.layerscompleted;layersdegraded:r.layersdegraded;unplaced:r.unplaced;consensus:r.consensus;resolved:r.resolved;vetoedby:r.vetoedby;layererror:r.layererror;layermetrics:r.layermetrics;voters:r.voters;routingnotes:r.routingnotes;uncovered:r.uncovered;policyerror:r.policyerror;policynotes:r.policynotes;policyraisedfrom:r.policyraisedfrom;surrogatescope:r.surrogatescope;surrogatestyle:r.surrogatestyle}
+};
+
+f=req(scan:$pipelinerun):$remoterequest{
+  <$remoterequest{model:"m";scan:scan;maxtokens:16 as i32}
+};
+
+f=stop(h:i64):i64{
+  if(h!=0){ process.kill(h); process.wait(h); }el{};
+  <0
+};
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+
+  let good=ex.parseremoteresponse("{\"text\":\"hello\",\"tokens_used\":12,\"latency_ms\":340}");
+  if(t.assert(good.ok;"a reply with text is ok")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(good.text;"hello";"and carries its text")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(good.tokensused==12 && good.latencyms==340;"and its counts")){pass=pass+1}el{fail=fail+1};
+
+  let empty=ex.parseremoteresponse("{\"text\":\"\"}");
+  if(t.assert(empty.ok && str.len(empty.text)==0;"an empty answer is still an answer")){pass=pass+1}el{fail=fail+1};
+
+  let errd=ex.parseremoteresponse("{\"error\":\"model not loaded\"}");
+  if(t.assert(!errd.ok;"a reply carrying an error is not ok")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(errd.err;"model not loaded");"and says why")){pass=pass+1}el{fail=fail+1};
+
+  let both=ex.parseremoteresponse("{\"text\":\"partial\",\"error\":\"cut off\"}");
+  if(t.assert(!both.ok;"an error wins over text that came with it")){pass=pass+1}el{fail=fail+1};
+
+  let notext=ex.parseremoteresponse("{\"tokens_used\":3}");
+  if(t.assert(!notext.ok;"a reply with no text is not ok")){pass=pass+1}el{fail=fail+1};
+
+  let numtext=ex.parseremoteresponse("{\"text\":42}");
+  if(t.assert(!numtext.ok;"nor one whose text is not a string")){pass=pass+1}el{fail=fail+1};
+
+  let junk=ex.parseremoteresponse("not json");
+  if(t.assert(!junk.ok;"nor one that does not parse")){pass=pass+1}el{fail=fail+1};
+
+  (* ── F8.3: what reaches a companion ─────────────────────────────────── *)
+  let raw="contact alice@example.com today";
+  let safe=pl.runforward(raw;"";localonly());
+  if(t.assert(pl.issafetoforward(safe) && safe.totalentities>0 as u32;"the regex layer scans and masks the email (precondition)")){pass=pass+1}el{fail=fail+1};
+  let refused=pl.runforward(raw;"";broken());
+  if(t.assert(!pl.issafetoforward(refused);"a run with a layer error is refused by the pipeline (precondition)")){pass=pass+1}el{fail=fail+1};
+
+  (* With no connection at all the order of the checks shows: a refused run says why it was
+     refused, a safe one gets as far as sending. *)
+  let downsafe=ex.executeconn(ch.down();req(safe));
+  if(t.asserteq(downsafe.err;"send failed";"a safe run on a dead link gets as far as the send")){pass=pass+1}el{fail=fail+1};
+  let downrefused=ex.executeconn(ch.down();req(refused));
+  if(t.assert(!downrefused.ok && str.startswith(downrefused.err;"privacy pipeline refused");"a refused run is refused before the send")){pass=pass+1}el{fail=fail+1};
+  let downleak=ex.executeconn(ch.down();req(unmasked(safe)));
+  if(t.assert(!downleak.ok && str.contains(downleak.err;"still in the anonymised text");"so is a run whose anonymised text still holds a detected value")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!str.contains(downleak.err;"alice");"and the refusal does not name the value")){pass=pass+1}el{fail=fail+1};
+
+  let base=scratch();
+  let kp=ch.genidentity("executor-test");
+  let ans=peer(base;"answer";kp);
+  let errp=peer(base;"error";kp);
+  let sil=peer(base;"silent";kp);
+  let aport=waitport("\(base)-answer.port");
+  let eport=waitport("\(base)-error.port");
+  let sport=waitport("\(base)-silent.port");
+  if(t.assert(str.len(aport)>0 && str.len(eport)>0 && str.len(sport)>0;"the three stand-in companions came up")){pass=pass+1}el{fail=fail+1};
+  let alog="\(base)-answer.log";
+  let at=companionat(aport;kp);
+
+  let got=ex.execute(at;kp;req(safe));
+  if(t.assert(got.ok;"a safe run is executed on the companion (err=\(got.err))")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(got.text;"companion-answer";"and its reply's text comes back")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(got.tokensused==5 && got.latencyms==7;"with its counts")){pass=pass+1}el{fail=fail+1};
+  let arrived=readfile(alog);
+  if(t.assert(str.contains(arrived;"\"type\":\"generate\"") && str.contains(arrived;"\"maxtokens\":16");"the generate message ARRIVED")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(arrived;safe.result.anonymised);"carrying the anonymised text")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!str.contains(arrived;"alice@example.com");"and never the raw value")){pass=pass+1}el{fail=fail+1};
+
+  let before=str.len(readfile(alog));
+  let r1=ex.execute(at;kp;req(refused));
+  if(t.assert(!r1.ok && str.startswith(r1.err;"privacy pipeline refused");"a refused run is not executed")){pass=pass+1}el{fail=fail+1};
+  let r2=ex.execute(at;kp;req(unmasked(safe)));
+  if(t.assert(!r2.ok && str.contains(r2.err;"still in the anonymised text");"nor is an unmasked one")){pass=pass+1}el{fail=fail+1};
+  let after=readfile(alog);
+  if(t.assert(str.len(after)==before;"and nothing more reached the companion: no connection, no message")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!str.contains(after;"alice@example.com");"the raw value never arrived")){pass=pass+1}el{fail=fail+1};
+
+  let e=ex.execute(companionat(eport;kp);kp;req(safe));
+  if(t.assert(!e.ok && str.contains(e.err;"model not loaded");"a companion's error reply is not ok and says why")){pass=pass+1}el{fail=fail+1};
+  let q=ex.execute(companionat(sport;kp);kp;req(safe));
+  if(t.assert(!q.ok && str.len(q.text)==0;"a companion that answers nothing is not ok")){pass=pass+1}el{fail=fail+1};
+
+  (* A companion pinned to a different certificate is not connected to, so nothing is sent. *)
+  let other=ch.genidentity("someone-else");
+  let wrong=$companion{id:"c-exec";name:"stand-in";host:"127.0.0.1";port:at.port;certpem:other.certpem;paired:true;pairedat:0;lastseen:0};
+  let w=ex.execute(wrong;kp;req(safe));
+  if(t.assert(!w.ok;"a companion whose certificate does not match its pin is not executed on")){pass=pass+1}el{fail=fail+1};
+
+  stop(ans);
+  stop(errp);
+  stop(sil);
+  <fail
+};

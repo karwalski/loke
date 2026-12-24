@@ -1,0 +1,158 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=test.integration.requestcost;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=std:std;
+i=process:std.process;
+i=sh:shared.types;
+i=pipe:core.privacy.pipeline;
+i=sp:core.privacy.systemprompt;
+i=sdb:core.storage.db;
+i=dl:core.audit.disclosure;
+i=rtr:core.router.router;
+i=h:page.api.pipeline;
+i=hr:core.audit.hoprecord;
+i=audit:core.storage.audit;
+i=reach:shared.reachability;
+i=ant:core.providers.anthropic;
+i=oai:core.providers.openai;
+
+(* LS1.1y — a request's cost, in its audit row and in its risk tier, from the one cost table
+   (core.providers.cost). Both used to be 0.0 on every request.
+
+   1. THE AUDIT ROW. A hosted request is driven through page.api.pipeline.walkchainat (post()
+      is not reachable from a test, T-16), the production walk, to scripts/lib/http_recorder.py
+      standing in for Anthropic on loopback. The stand-in REPORTS 1,000,000 input and 100,000
+      output tokens (RECORDER_ANTHROPIC_USAGE), so the cost is whole cents, the audit column's
+      precision. The llm_request row's cost_usd_cents must be calccostnano of those reported
+      tokens, rounded to the cent, and not zero. No real provider is contacted and the key is
+      not a key.
+
+   2. THE RISK TIER. decide and risktierof run before routing, so their estimate is the
+      prompt's tokens plus max_tokens at the dearest hosted $modelspec. A short prompt's
+      estimate must be non-zero and equal calccostnano at that model's rates. A prompt large
+      enough for the estimate to pass $1 must be escalated a tier by policy.classifyrisk,
+      which is the only way the estimate shows in the tier: at 0.0 it never could. *)
+
+f=readfile(p:str):str{
+  <mt file.read(p) { $ok:v v; $err:e "" }
+};
+
+f=pause():i64{
+  let hd=mt process.spawn(@("sleep";"0.1")) { $ok:h h; $err:e 0 };
+  if(hd != 0){ process.wait(hd); }el{};
+  <0
+};
+
+f=waitport(portfile:str):str{
+  let p=mut."";
+  lp(let k=0;k<100 && str.len(p)==0;k=k+1){
+    p=readfile(portfile);
+    if(str.len(p)==0){ pause() }el{}
+  };
+  <p
+};
+
+f=openfreshstore():i64{
+  let dir=str.concat(std.homedir();"/.loke/test-request-cost");
+  file.mkdir(dir);
+  file.delete(str.concat(dir;"/loke.db"));
+  file.delete(str.concat(dir;"/loke.db-wal"));
+  file.delete(str.concat(dir;"/loke.db-shm"));
+  <mt sdb.openstore(dir) {
+    $ok:s 1;
+    $err:e 0
+  }
+};
+
+f=localonly():$pipelineconfig{
+  <pipe.newconfig(reach.deadurl();reach.deadurl())
+};
+
+f=claude():$routingdecision{
+  <$routingdecision{
+    model:$modelspec{
+      id:"claude-probe";
+      provider:$provider{$anthropic:0};
+      contextwindow:200000 as u32;
+      costper1kinput:0.0;
+      costper1koutput:0.0;
+      tier:$modeltier{$interactive:0}
+    };
+    reason:"hand-built hop";
+    tier:$modeltier{$interactive:0};
+    estimatedcost:0.0;
+    estimatedlatencyms:0 as u32
+  }
+};
+
+f=sensof(run:$pipelinerun):$sensitivitylevel{
+  let res:$piidetectionresult=run.result;
+  <res.sensitivity
+};
+
+f=f64near(a:f64;b:f64):bool{
+  let d=a-b;
+  <d<0.000000001 && d>(0.0-0.000000001)
+};
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+
+  let store=openfreshstore();
+  if(t.assert(store>0;"the test store opens")){pass=pass+1}el{fail=fail+1};
+
+  let hex:str=str.randhex(8);
+  let base="/tmp/loke_cost_anthropic_\(hex)";
+  file.delete("\(base).log");
+  file.delete("\(base).port");
+  let rec=mt process.spawn(@("env";"RECORDER_ANTHROPIC_USAGE=1000000,100000";"python3";"scripts/lib/http_recorder.py";"\(base).log";"\(base).port";"answer")) { $ok:hd hd; $err:e 0 };
+  let port=waitport("\(base).port");
+  if(t.assert(str.len(port)>0;"the Anthropic stand-in came up")){pass=pass+1}el{fail=fail+1};
+  let aurl="http://127.0.0.1:\(port)/v1/messages";
+
+  (* ── 1. The audit row's cost is the provider-rate cost of the REPORTED tokens ──────── *)
+  let run=sp.runforward("Summarise the quarterly figures for the board.";"";localonly());
+  let rid:str=run.requestid;
+  let opencfg=rtr.namedconfig(reach.deadurl();"best-quality";false;true);
+  let chain=$fallbackchain{chainhops:@(claude());chainsens:sensof(run);chainnote:""};
+  let r=h.walkchainat(store;run;chain;opencfg;h.privacyfields(run);sh.nowms();$policydecision{$allow:""};"user_choice";"user";dl.nosession();"";20;reach.deadurl();aurl;"sk-ant-not-a-real-key-000000");
+  if(t.assert(str.startswith(r;"200") && str.contains(r;"\"answered_by\":\"anthropic:claude-probe\"");"the hosted hop was sent to the stand-in and answered")){pass=pass+1}el{fail=fail+1};
+  let tin=sdb.scalari64("SELECT tokens_in AS n FROM audit_log WHERE correlation_id=? AND event_type='llm_request'";@(rid);"n";0-1);
+  let tout=sdb.scalari64("SELECT tokens_out AS n FROM audit_log WHERE correlation_id=? AND event_type='llm_request'";@(rid);"n";0-1);
+  if(t.assert(tin==1000000 && tout==100000;"the llm_request row carries the tokens the provider reported")){pass=pass+1}el{fail=fail+1};
+  let cents=sdb.scalari64("SELECT cost_usd_cents AS n FROM audit_log WHERE correlation_id=? AND event_type='llm_request'";@(rid);"n";0-1);
+  let nano=ant.calccostnano("claude-probe";1000000 as u32;100000 as u32);
+  let expected=(nano+5000000)/10000000;
+  if(t.assert(expected>0;"calccostnano prices those tokens at more than a cent")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(cents==expected;"LS1.1y: THE AUDIT ROW'S COST IS calccostnano OF THE REPORTED TOKENS, to the cent (\(cents) stored, \(expected) expected), not 0")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(audit.verifychain(store).ok;"and the hash chain verifies over the costed row")){pass=pass+1}el{fail=fail+1};
+
+  (* ── 2. The risk tier sees a non-zero pre-routing estimate ─────────────────────────── *)
+  let ptin=h.preroutingtokensin(run);
+  if(t.assert(ptin>0;"the pre-routing estimate counts the prompt's tokens")){pass=pass+1}el{fail=fail+1};
+  let est=h.preroutingestimate(run);
+  let want=(oai.calccostnano("gpt-4o";ptin as u32;h.maxoutputtokens() as u32) as f64)/1000000000.0;
+  if(t.assert(est>0.0;"LS1.1y: the risk tier's estimate for a request that may go to a hosted model is NOT zero")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(f64near(est;want);"and it is calccostnano at the dearest hosted model's rates (gpt-4o), for the prompt plus max_tokens")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(hr.risklabel(h.risktierof(run));"low";"a short public prompt stays low: its estimate is far under the $1 escalation")){pass=pass+1}el{fail=fail+1};
+
+  (* 1.6 MB of plain text: about 400,000 tokens by esttokens, so over $1 at gpt-4o's input
+     rate. The text has no identifier in it, so its sensitivity does not raise the tier and
+     only the cost can. *)
+  let big=sp.runforward(str.repeat("The quarterly figures are attached for review. ";34000 as u64);"";localonly());
+  if(t.assert(h.preroutingestimate(big)>1.0;"a very long prompt's pre-routing estimate passes $1")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(hr.risklabel(h.risktierof(big));"medium";"LS1.1y: AND THE RISK TIER IS ESCALATED BY ITS COST, low to medium, which a 0.0 estimate never allowed")){pass=pass+1}el{fail=fail+1};
+
+  if(rec != 0){ process.kill(rec); process.wait(rec); }el{};
+  file.delete("\(base).log");
+  file.delete("\(base).log.headers");
+  file.delete("\(base).log.bodies");
+  file.delete("\(base).port");
+  <fail
+};

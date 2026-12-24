@@ -1,0 +1,180 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=test.privacy.positionalmasking;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=process:std.process;
+i=json:std.json;
+i=ner:core.privacy.ner;
+i=pf:core.privacy.sidecarclient;
+i=pl:core.privacy.pipeline;
+i=ph:core.privacy.placeholder;
+i=ev:core.privacy.evaluation;
+i=sp:core.privacy.systemprompt;
+i=jx:shared.jsonobj;
+i=reach:shared.reachability;
+i=sh:shared.types;
+
+(* F3b.21, F3b.22 and the review of F3b.20: masking is by POSITION in the original text.
+
+   Substitution used to be one str.replace per value, longest first. Measured 2026-12-24:
+     - two values that partly overlapped left the piece only the shorter covered in clear
+     - a value that is a word inside a placeholder rewrote the placeholder
+     - a second spelling of a name ("us" for "US", "mark" for "Mark") was replaced inside
+       other words ("business", "benchmark")
+   The pipeline half runs against scripts/lib/http_recorder.py, whose NER reply is always
+   "Jane Citizen", over a text in which an e-mail address overlaps that name. *)
+
+f=ent(kind:str;value:str):$piientity{
+  <$piientity{entitytype:kind;value:value;start:0;end:0;confidence:0.8;placeholder:""}
+};
+
+f=numbered(ents:@$piientity):@$piientity{
+  <ph.assignplaceholders(pl.dedupentities(ents);"ab12")
+};
+
+(* What the NER layer's report of these entities is masked as. *)
+f=nermasked(ents:@$piientity;text:str):str{
+  <ph.applytotext(text;numbered(ner.place(ents;text).hits))
+};
+
+(* What the sidecar's report of one span is masked as. *)
+f=pfentities(text:str;value:str;start:str;end:str):@$piientity{
+  let body="{\"entities\":[{\"type\":\"private_person\",\"value\":\(jx.escape(value)),\"start\":\(start),\"end\":\(end),\"confidence\":0.9}]}";
+  let obj=mt json.dec(body) { $ok:v v; $jsonerr:e jx.emptyobj() };
+  let es:$pfentities=pf.entitiesof($pfscan{ok:true;requested:"";applied:"";asrequested:true;suppressed:0;count:1;body:body};obj;text;false);
+  <numbered(es.hits)
+};
+
+f=pfmasked(text:str;value:str;start:str;end:str):str{
+  <ph.applytotext(text;pfentities(text;value;start;end))
+};
+
+f=readfile(p:str):str{
+  <mt file.read(p) { $ok:v v; $err:e "" }
+};
+
+f=waitport(portfile:str):str{
+  let p=mut."";
+  lp(let k=0;k<100 && str.len(p)==0;k=k+1){
+    p=readfile(portfile);
+    if(str.len(p)==0){
+      let hd=mt process.spawn(@("sleep";"0.1")) { $ok:h h; $err:e 0 };
+      if(hd==0){}el{ process.wait(hd); }
+    }el{}
+  };
+  <p
+};
+
+f=typecount(ents:@$piientity;kind:str):i64{
+  let n=mut.0;
+  lp(let i=0;i<ents.len;i=i+1){
+    let e:$piientity=ents.get(i);
+    if(str.eq(e.entitytype;kind)){ n=n+1 }el{}
+  };
+  <n
+};
+
+(* The entities joinoverlaps answers for these, as "TYPE=value" lines. *)
+f=joined(text:str;ents:@$piientity;ranks:@i64):str{
+  let out=mut.@();
+  let js=ph.joinoverlaps(text;ents;ranks);
+  lp(let i=0;i<js.len;i=i+1){
+    let e:$piientity=js.get(i);
+    out=out.push(str.join("=";@(e.entitytype;e.value)))
+  };
+  <str.join("; ";out)
+};
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+
+  (* ── F3b.21: applytotext alone never leaves a covered character ─────────────── *)
+  let bank=numbered(@(ent("PERSON";"Jane Citizen");ent("ORGANIZATION";"Citizen Bank Ltd")));
+  let b1=ph.applytotext("Jane Citizen Bank Ltd called";bank);
+  if(t.asserteq(b1;"[PERSON_ab12_1][ORGANIZATION_ab12_1] called";"F3b.21: two values that partly overlap leave no piece of either")){pass=pass+1}el{fail=fail+1};
+  let b2=ph.applytotext("Citizen Bank Ltd met Jane Citizen.";bank);
+  if(t.asserteq(b2;"[ORGANIZATION_ab12_1] met [PERSON_ab12_1].";"where they do not overlap each has its own placeholder, as before")){pass=pass+1}el{fail=fail+1};
+  let self=ph.applytotext("Duran Duran Duran sang";numbered(@(ent("PERSON";"Duran Duran"))));
+  if(t.assert(!str.contains(self;"Duran");"F3b.21: a value that overlaps itself leaves no piece (got: \(self))")){pass=pass+1}el{fail=fail+1};
+
+  (* ── F3b.22: a placeholder that was inserted is not text to mask ────────────── *)
+  let ptext="Jane Citizen is a PERSON in ab12";
+  let pents=numbered(@(ent("PERSON";"Jane Citizen");ent("ORGANIZATION";"PERSON");ent("LOCATION";"ab12")));
+  let pout=ph.applytotext(ptext;pents);
+  if(t.asserteq(pout;"[PERSON_ab12_1] is a [ORGANIZATION_ab12_1] in [LOCATION_ab12_1]";"F3b.22: a value found inside a placeholder does not rewrite it")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(ph.restore(pout;ph.mapfromentities(pents));ptext;"F3b.22: and the text restores exactly")){pass=pass+1}el{fail=fail+1};
+
+  (* ── F3b.21: the merged span's type and count ───────────────────────────────── *)
+  let two=@(ent("PERSON";"Jane Citizen");ent("ORGANIZATION";"Citizen Bank Ltd"));
+  let over="Jane Citizen Bank Ltd called";
+  if(t.asserteq(joined(over;two;@(2;1));"PERSON=Jane Citizen Bank Ltd; ORGANIZATION=Citizen Bank Ltd";"F3b.21: the merged span has the most sensitive type, and takes that entity's place")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(joined(over;two;@(1;1));"PERSON=Jane Citizen; ORGANIZATION=Jane Citizen Bank Ltd";"F3b.21: of two equally sensitive, the longer value's")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(joined("Jane Citizen Bank Ltd met Jane Citizen";two;@(2;1));"PERSON=Jane Citizen; ORGANIZATION=Citizen Bank Ltd; PERSON=Jane Citizen Bank Ltd";"F3b.21: an entity that also stands on its own stays, and the merged span is added")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(joined("Jane Citizen met Citizen Bank Ltd";two;@(2;1));"PERSON=Jane Citizen; ORGANIZATION=Citizen Bank Ltd";"with no overlap the list is unchanged")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(joined("Bob Jones and Bob";@(ent("PERSON";"Bob");ent("PERSON";"Bob Jones"));@(2;2));"PERSON=Bob; PERSON=Bob Jones";"nor by a value inside another")){pass=pass+1}el{fail=fail+1};
+
+  (* ── A second spelling is masked as a word, not inside words ────────────────── *)
+  if(t.asserteq(nermasked(@(ent("LOCATION";"US"));"The US office: tell us about business and customers");"The [LOCATION_ab12_1] office: tell [LOCATION_ab12_2] about business and customers";"'us' for a reported 'US' does not alter 'business' or 'customers'")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(nermasked(@(ent("PERSON";"Mark"));"Mark asked for the market benchmark; mark's and MARK, remarks");"[PERSON_ab12_1] asked for the market benchmark; [PERSON_ab12_2]'s and [PERSON_ab12_3], remarks";"'mark' for a reported 'Mark' does not alter 'market', 'benchmark' or 'remarks'")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(nermasked(@(ent("PERSON";"Mark"));"Mark, Marks and Markham");"[PERSON_ab12_1], [PERSON_ab12_1]s and [PERSON_ab12_1]ham";"a value found verbatim keeps its reach inside words")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(nermasked(@(ent("PERSON";"Mark");ent("PERSON";"mark"));"Mark and mark's benchmark");"[PERSON_ab12_1] and [PERSON_ab12_2]'s bench[PERSON_ab12_2]";"and so does a spelling the model reported itself, whichever came first")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(nermasked(@(ent("LOCATION";"US"));"US, us\xc3\xa9, \xc3\xa9us and \xc5\x82us, us");"[LOCATION_ab12_1], us\xc3\xa9, \xc3\xa9us and \xc5\x82us, [LOCATION_ab12_2]";"an accented letter is a letter at a word's edge")){pass=pass+1}el{fail=fail+1};
+
+  let us=ph.aswordonly(ent("LOCATION";"US");"us");
+  if(t.assert(!ph.masksalready(@(us);1;ent("LOCATION";"us")) && ph.masksalready(@(ent("LOCATION";"us"));1;us);"a value masked only as a word does not stand for one masked everywhere")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(ev.valuespans("us in business, us";@(us)).len==2;"an evaluation counts the spans that are masked")){pass=pass+1}el{fail=fail+1};
+
+  (* ── The fold: other spaces and zero-width characters ───────────────────────── *)
+  let thin=nermasked(@(ent("PERSON";"Jane Citizen"));"Jane Citizen, Jane\xe2\x80\x89Citizen, Jane\xe3\x80\x80Citizen, Jane\xe2\x80\xafCitizen");
+  if(t.assert(!str.contains(thin;"Jane") && !str.contains(thin;"Citizen");"a thin, ideographic or narrow no-break space is a space (got: \(thin))")){pass=pass+1}el{fail=fail+1};
+  let zw=nermasked(@(ent("PERSON";"Jane Citizen"));"Jane Citizen, Ja\xe2\x80\x8bne Citi\xef\xbb\xbfzen, Ja\xc2\xadne Citizen");
+  if(t.assert(!str.contains(zw;"ne") && !str.contains(zw;"zen");"a zero-width character or soft hyphen inside a name does not hide it (got: \(zw))")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(nermasked(@(ent("PERSON";"Jane"));"Jane\xe2\x80\x8b and Jane");"[PERSON_ab12_1]\xe2\x80\x8b and [PERSON_ab12_1]";"one after a name is not another spelling of it")){pass=pass+1}el{fail=fail+1};
+
+  (* ── The sidecar's own offsets ──────────────────────────────────────────────── *)
+  let thinpf=pfmasked("Jane Citizen met Jane\xe2\x80\x89Citizen";"Jane Citizen";"17";"29");
+  if(t.assert(!str.contains(thinpf;"Jane") && !str.contains(thinpf;"Citizen");"the text at the sidecar's offsets is masked, with a thin space in it (got: \(thinpf))")){pass=pass+1}el{fail=fail+1};
+  let dash=pfmasked("Jane Citizen met Jane-Citizen";"Jane Citizen";"17";"29");
+  if(t.asserteq(dash;"[PERSON_ab12_1] met [PERSON_ab12_2]";"and where the fold does not cover the difference")){pass=pass+1}el{fail=fail+1};
+  let part=pfmasked("Tina met Jan in banana land";"Tina";"9";"11");
+  if(t.asserteq(part;"[PERSON_ab12_1] met [PERSON_ab12_2] in banana land";"offsets inside a word mask that word, and no other word that holds the same letters")){pass=pass+1}el{fail=fail+1};
+
+  (* ── The pipeline: an e-mail address that overlaps the NER model's name ─────── *)
+  let hex:str=str.randhex(8);
+  let base="/tmp/loke_posmask_\(hex)";
+  let rec=mt process.spawn(@("python3";"scripts/lib/http_recorder.py";"\(base).log";"\(base).port")) { $ok:h h; $err:e 0 };
+  let port=waitport("\(base).port");
+  if(t.assert(rec!=0 && str.len(port)>0;"the recorder came up")){pass=pass+1}el{fail=fail+1};
+  let cfgner=pl.newconfig(reach.deadurl();"http://127.0.0.1:\(port)");
+
+  let mail="Jane Citizen@bank.example called";
+  let run=pl.runforward(mail;"";cfgner);
+  let sent=run.result.anonymised;
+  if(t.assert(pl.issafetoforward(run);"F3b.21: the overlapping run is forwarded")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!str.contains(sent;"Jane") && !str.contains(sent;"Citizen");"F3b.21: WITH NO PIECE OF THE NAME IN IT (got: \(sent))")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.endswith(sent;"] called") && str.lastindex(sent;"[")==0;"F3b.21: the merged span is one placeholder")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(ph.restore(sent;ph.mapfromentities(run.result.entities));mail;"F3b.21: the run's map restores the text exactly")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(run.totalentities==2 as u32 && typecount(run.result.entities;"PERSON")==1;"F3b.21: two detections are counted as two, the person still named")){pass=pass+1}el{fail=fail+1};
+
+  let both="Jane Citizen@bank.example wrote; Jane Citizen and Citizen@bank.example agreed";
+  let run2=pl.runforward(both;"";cfgner);
+  let sent2=run2.result.anonymised;
+  if(t.assert(!str.contains(sent2;"Jane") && !str.contains(sent2;"Citizen") && !str.contains(sent2;"bank");"F3b.21: each also masked where it stands alone (got: \(sent2))")){pass=pass+1}el{fail=fail+1};
+  if(t.asserteq(ph.restore(sent2;ph.mapfromentities(run2.result.entities));both;"F3b.21: and all three restore")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(run2.totalentities==3 as u32;"F3b.21: three values reach the prompt, so three are counted")){pass=pass+1}el{fail=fail+1};
+
+  (* The system prompt and the text are scanned as one and masked apart (F3.9b). *)
+  let run3:$pipelinerun=sp.run("Citizen@bank.example agreed";"You serve Jane Citizen@bank.example only";cfgner);
+  if(t.assert(pl.issafetoforward(run3) && !str.contains(run3.finalsystemprompt;"Jane Citizen") && !str.contains(run3.finalsystemprompt;"serve Jane") && !str.contains(run3.result.anonymised;"bank");"F3b.21: a system prompt's overlap is masked too")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.contains(ph.restore(run3.finalsystemprompt;ph.mapfromentities(run3.result.entities));"You serve Jane Citizen@bank.example only");"F3b.21: and restores")){pass=pass+1}el{fail=fail+1};
+
+  if(rec!=0){ process.kill(rec); process.wait(rec); }el{};
+  file.delete("\(base).log");
+  file.delete("\(base).port");
+  <fail
+};

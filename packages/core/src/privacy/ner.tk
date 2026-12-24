@@ -1,17 +1,43 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.privacy.ner;
 
-i=t:shared.types;
-i=http:std.http;
+i=reach:shared.reachability;
 i=json:std.json;
+i=jx:shared.jsonobj;
 i=str:std.str;
-i=log:shared.log;
+i=t:shared.types;
+i=ph:core.privacy.placeholder;
 
 t=$nerclient{
   ollamaurl:str;
   modelid:str
+};
+
+(* VM1.6e. What the pipeline reads: ok is true only when the model answered with a JSON
+   array in message.content, and nerhits is then what it found.
+
+   A plain struct, not a result, for the reason presidio.scan gives (T-18): the pipeline's
+   `mt` on detectentities' result takes its first arm whatever the value is. Measured
+   2026-09-27: once the route-table defect had made isavailable answer true, a pipeline run
+   with NER on read the unreached request's $err as a list of entities and grew to 1.9 GB
+   before the OS killed it. *)
+t=$nerscan{
+  ok:bool;
+  nerhits:@$piientity
+};
+
+(* MK6.17. A text folded for the loose search, and what place answers; see place below. *)
+t=$nerfolded{
+  codes:@i64;
+  starts:@i64;
+  size:i64
+};
+
+t=$nerplaced{
+  hits:@$piientity;
+  unplaced:i64
 };
 
 f=new(ollamaurl:str;modelid:str):$nerclient{
@@ -19,126 +45,391 @@ f=new(ollamaurl:str;modelid:str):$nerclient{
 };
 
 f=isavailable(client:$nerclient):bool{
-  let url=str.concat(client.ollamaurl;"/api/tags");
-  let result=http.gettimeout(url;2000);
-  mt result {
-    $httperr:e false;
-    $ok:body true
-  }
+  (* The port is probed before the HTTP call, and the HTTP result is NOT trusted to
+     report unreachability.
+
+     http.get against a closed port returns $ok carrying a nil response, so the $err
+     arm never runs: this function returned TRUE for a sidecar that was not running,
+     the pipeline then called the layer, and the nil dereference took the process
+     down. That is the fail-open NC1.9 exists to close, one level below where NC1.9
+     was looking. See docs/upstream/toke-issues.md T-15.
+
+     reach.localserviceup binds the port to find out, which is honest for a local
+     sidecar and is all these two are.
+
+     VM1.6e. The GET that followed was `http.get(http.client(url);"/api/tags")`, which
+     toke compiles as server ROUTE REGISTRATION (T-57) and which sent nothing. Measured
+     2026-09-27: this answered false for an Ollama that was answering, so the NER layer
+     was skipped on every request, and TRUE with no request made once 256 calls in one
+     process had filled the route table. shared.reachability.localget is a real GET. *)
+  <reach.isloopbackurl(client.ollamaurl) && reach.localanswers(client.ollamaurl;"/api/tags")
 };
+
 
 f=nersensitivity(entitytype:str):str{
   if(str.eq(entitytype;"MEDICAL")){
     <"confidential"
+  }el if(str.eq(entitytype;"FINANCIAL")){
+    <"confidential"
+  }el if(str.eq(entitytype;"PERSON")){
+    <"confidential"
+  }el if(str.eq(entitytype;"LOCATION")){
+    <"internal"
+  }el if(str.eq(entitytype;"ORGANIZATION")){
+    <"internal"
+  }el if(str.eq(entitytype;"DATE")){
+    <"internal"
   }el{
-    if(str.eq(entitytype;"FINANCIAL")){
-      <"confidential"
-    }el{
-      if(str.eq(entitytype;"PERSON")){
-        <"confidential"
-      }el{
-        if(str.eq(entitytype;"LOCATION")){
-          <"internal"
-        }el{
-          if(str.eq(entitytype;"ORGANIZATION")){
-            <"internal"
-          }el{
-            if(str.eq(entitytype;"DATE")){
-              <"internal"
-            }el{
-              <"internal"
-            }
-          }
-        }
-      }
-    }
+    <"internal"
   }
 };
 
 f=nerconfidence(entitytype:str):f64{
   if(str.eq(entitytype;"MEDICAL")){
     <0.78
+  }el if(str.eq(entitytype;"FINANCIAL")){
+    <0.78
+  }el if(str.eq(entitytype;"PERSON")){
+    <0.78
+  }el if(str.eq(entitytype;"LOCATION")){
+    <0.65
+  }el if(str.eq(entitytype;"ORGANIZATION")){
+    <0.65
+  }el if(str.eq(entitytype;"DATE")){
+    <0.50
   }el{
-    if(str.eq(entitytype;"FINANCIAL")){
-      <0.78
-    }el{
-      if(str.eq(entitytype;"PERSON")){
-        <0.78
-      }el{
-        if(str.eq(entitytype;"LOCATION")){
-          <0.65
-        }el{
-          if(str.eq(entitytype;"ORGANIZATION")){
-            <0.65
-          }el{
-            if(str.eq(entitytype;"DATE")){
-              <0.50
-            }el{
-              <0.50
-            }
-          }
-        }
-      }
-    }
+    <0.50
   }
 };
 
-f=makenerplaceholder(entitytype:str):str{
-  let open=str.concat("[";entitytype);
-  let mid=str.concat(open;"_NER_1]");
-  <mid
-};
+(* Detection only — .placeholder is left empty on purpose.
 
-f=buildentities(arr:i64):@$piientity{
+   PL1.1: makenerplaceholder used to build it here, and it hardcoded the index:
+   `str.concat(open;"_NER_1]")`. Every PERSON this layer found therefore became the
+   identical `[PERSON_NER_1]`, dedup deduped by value and by overlapping span but never
+   by placeholder, and restore's sequential str.replace let the first map entry consume
+   every occurrence — so with two people in one prompt, person B's detail came back
+   attached to person A's name. placeholder.assignplaceholders numbers the deduped list
+   in one place instead. *)
+(* PL1.12. The model's reply is a top-level JSON array. This used to call
+   `json.getarr(arr;"")`, which looks up the key "" in an OBJECT and returns a null array
+   for anything else -- the PL1.11 defect -- and the loop's null-safe length turned that
+   into zero entities for every reply. jx.arrayof yields each element as a typed $jsonval
+   (LS1.1w; it was json.parsearray, one of std.json's untyped ABI helpers). *)
+f=buildentities(content:str):@$piientity{
   let entities=mut.@($piientity);
-  let items=json.getarr(arr;"");
-  lp(let i=0;i<str.arraylen(items);i=i+1){ let item=str.arrayget(items;i);
-    let entitytype=json.str(item;"type");
-    let value=json.str(item;"value");
-    let placeholder=makenerplaceholder(entitytype);
-    let confidence=nerconfidence(entitytype);
-    let entity=$piientity{
-      entitytype:entitytype;
-      value:value;
-      start:0;
-      end:0;
-      confidence:confidence;
-      placeholder:placeholder
-    };
-    entities=@(entities;entity)
+  let items=jx.arrayof(content);
+  lp(let i=0;i<items.len;i=i+1){
+    entities=addentity(entities;items.get(i))
   };
   <entities
 };
 
+(* F10.57. An item with no string value names nothing in the text to mask, so it is not an
+   entity. It used to be kept with value "", which the pipeline then counted as a detection
+   and handed to str.replace as the text to find. *)
+f=addentity(entities:@$piientity;item:$jsonval):@$piientity{
+  let entitytype=mt json.str(item;"type"){$ok:okv okv;$err:errv ""};
+  let value=mt json.str(item;"value"){$ok:okv okv;$err:errv ""};
+  if(str.len(value)==0){ <entities }el{};
+  <entities.push($piientity{
+    entitytype:entitytype;
+    value:value;
+    start:0;
+    end:0;
+    confidence:nerconfidence(entitytype);
+    placeholder:""
+  })
+};
+
 f=parsecontent(content:str):@$piientity!$lokeerr{
   let arrparsed=json.dec(content);
-  mt arrparsed {
-    $jsonerr:e2 $err($privacyerr("ner detect_entities: model response is not valid JSON array"));
-    $ok:arr $ok(buildentities(arr))
+  <mt arrparsed {
+    $ok:arr $ok(buildentities(content));
+    $jsonerr:e2 $err($privacyerr("ner detect_entities: model response is not valid JSON array"))
   }
 };
 
-f=parseobj(obj:i64):@$piientity!$lokeerr{
-  let content=json.str(obj;"message.content");
+(* PL1.12. Ollama's `message` is an object. `json.str(obj;"message.content")` asked
+   std.json for a dotted path it does not support, so `content` was empty for every
+   response. The object is fetched with json.getval and read in a second step. *)
+f=parseobj(obj:$jsonval):@$piientity!$lokeerr{
+  let content=mt json.dec(json.getval(obj;"message")) {
+    $ok:m mt json.str(m;"content"){$ok:okv okv;$err:errv ""};
+    $jsonerr:e ""
+  };
   <parsecontent(content)
 };
 
 f=parseresponse(raw:str):@$piientity!$lokeerr{
   let parsed=json.dec(raw);
-  mt parsed {
-    $jsonerr:e $err($privacyerr("ner detect_entities: failed to parse Ollama response JSON"));
-    $ok:obj parseobj(obj)
+  <mt parsed {
+    $ok:obj parseobj(obj);
+    $jsonerr:e $err($privacyerr("ner detect_entities: failed to parse Ollama response JSON"))
   }
 };
 
+(* PL1.12. The prompt was spliced into the JSON body unescaped, so any quote, backslash
+   or newline in it produced a malformed request. shared.jsonobj.escape quotes it and
+   escapes backslash, quote, newline, CR and tab -- std.json's json.enc escapes only the
+   first two, which leaves a raw newline inside a JSON string. The system
+   message also names the fields buildentities reads, which it did not. *)
+f=requestbody(modelid:str;text:str):str{
+  let systemmsg="You are a named entity recognition system. Extract named entities from the text and return ONLY a JSON array of objects with fields type and value, for example [{\"type\":\"PERSON\",\"value\":\"Jane Citizen\"}]. Types: PERSON, ORGANIZATION, LOCATION, DATE, MEDICAL, FINANCIAL. No explanation.";
+  let usermsg=jx.escape(str.concat("Extract entities from: ";text));
+  let head=str.concat("{\"model\":";str.concat(jx.escape(modelid);",\"stream\":false,\"messages\":[{\"role\":\"system\",\"content\":"));
+  let mid=str.concat(head;str.concat(jx.escape(systemmsg);"},{\"role\":\"user\",\"content\":"));
+  <str.concat(mid;str.concat(usermsg;"}]}"))
+};
+
+f=scanfailed():$nerscan{
+  <$nerscan{ok:false;nerhits:@()}
+};
+
+(* The request used to be `http.postheaders(http.client(url);"/api/chat";...)`, measured to
+   send nothing (T-48). localpost uses http.posturl, which arrives. message.content is read
+   with shared.jsonobj, as core.models.ollama.sendchatplain does, because json.str refuses
+   an object (T-32) and drops escapes (T-47). A reply that is not a JSON array is not a
+   scan: the model was asked for one, and json.dec cannot be trusted to refuse text that is
+   not JSON (T-51). *)
+f=scan(client:$nerclient;text:str):$nerscan{
+  (* This request carries the prompt IN CLEAR: detection has to see what it detects. Before
+     VM1.6e it never left the process, so where it would go was never a question. It goes
+     only to a loopback host; a configured Ollama anywhere else is not a detection layer. *)
+  if(!reach.isloopbackurl(client.ollamaurl)){ <scanfailed() }el{};
+  let raw=reach.localpost(client.ollamaurl;"/api/chat";requestbody(client.modelid;text));
+  if(str.len(raw)==0){ <scanfailed() }el{};
+  let obj=mt json.dec(raw) {
+    $ok:o o;
+    $jsonerr:e jx.emptyobj()
+  };
+  let content=str.trim(jx.strvalue(jx.nested(obj;"message");"content";""));
+  if(!str.startswith(content;"[")){ <scanfailed() }el{};
+  <$nerscan{ok:true;nerhits:buildentities(content)}
+};
+
+(* Kept for callers that match the result. New callers, and the pipeline, use scan. *)
 f=detectentities(client:$nerclient;text:str):@$piientity!$lokeerr{
-  let url=str.concat(client.ollamaurl;"/api/chat");
-  let systemmsg="You are a named entity recognition system. Extract named entities from the text and return ONLY a JSON array. No explanation.";
-  let usermsg=str.concat("Extract entities from: ";text);
-  let body=str.concat("{\"model\":\"";str.concat(client.modelid;str.concat("\",\"messages\":[{\"role\":\"system\",\"content\":\"";str.concat(systemmsg;str.concat("\"},{\"role\":\"user\",\"content\":\"";str.concat(usermsg;"\"}],\"stream\":false}"))))));
-  let result=http.post(url;body;"application/json");
-  mt result {
-    $httperr:e $err($networkerr("ner detect_entities: failed to reach Ollama /api/chat"));
-    $ok:raw parseresponse(raw)
-  }
+  let r=scan(client;text);
+  if(r.ok){ <$ok(r.nerhits) }el{};
+  <$err($networkerr("ner detect_entities: no usable answer from Ollama /api/chat"))
+};
+
+
+(* ── MK6.17: placing what the model reported ──────────────────────────────────────
+
+   The model reports VALUES only (start and end 0), and core.privacy.placeholder.applytotext
+   replaces a value wherever it occurs verbatim. A value that is not in the text character for
+   character (whitespace collapsed or a line break where the text has a space, a curly quote
+   straightened, an accented name in the other Unicode normal form, another case) replaced
+   nothing and was counted nowhere, so the run went on as if the layer had found nothing there
+   while the entity was still in the clear. Measured 2026-12-22 with the recorder's NER reply
+   ("Jane Citizen") against "Jane  Citizen called" (two spaces): the run was forwarded with
+   "Jane  Citizen" in it (tests/unit/privacy/test_ner_placement.tk).
+
+   Decided 2026-12-22: a value not found verbatim is searched for again, loosely, and the text
+   it matches is masked; a value still not found is UNPLACED, and an unplaced span refuses the
+   run, as the Presidio and privacy-filter layers' do (F3b.3, MK6.16). The loose comparison
+   folds both sides the same way, byte by byte:
+     - any run of whitespace (space, tab, line ends, and the Unicode spaces: no-break, thin,
+       ideographic and the rest) is one space, and leading or trailing whitespace of the value
+       is dropped
+     - a zero-width character, a direction mark or a soft hyphen is dropped
+     - the curly quotes U+2018/U+2019 are ' and U+201C/U+201D are "
+     - ASCII letters are lower case, and the accented Latin-1 letters (U+00C0 to U+00FF) are
+       their base letter, lower case
+     - a combining mark (U+0300 to U+036F) is dropped, so a decomposed "é" (e and U+0301) folds
+       as the precomposed one does
+   A match is masked by the exact text it spans, so a placeholder restores what the user wrote.
+   That holds for a value found verbatim too (F3b.20): the text may hold it a second way, and
+   only the verbatim spelling would be masked.
+
+   A spelling that differs from the reported value is masked only where it stands as a word of
+   its own (core.privacy.placeholder.standsalone): "mark" for "Mark" is a second mention, the
+   "mark" of "benchmark" is not. The cost is that "US" also masks the "us" of "tell us", and
+   that "JANE" for "Jane" is not masked in "JANES". The verbatim value keeps its reach,
+   inside words too. A value found in no form as a word is masked wherever it matches, rather
+   than being lost. *)
+
+f=iswhitespace(c:i64):bool{
+  <c==32 || (c>=9 && c<=13)
+};
+
+(* The width in bytes of the Unicode space that starts with the bytes c, c1, c2, or 0: U+0085,
+   U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000. *)
+f=widespace(c:i64;c1:i64;c2:i64):i64{
+  if(c==194 && (c1==133 || c1==160)){ <2 }el{};
+  if(c==226 && c1==128 && ((c2>=128 && c2<=138) || c2==168 || c2==169 || c2==175)){ <3 }el{};
+  if(c==226 && c1==129 && c2==159){ <3 }el{};
+  if((c==225 && c1==154 && c2==128) || (c==227 && c1==128 && c2==128)){ <3 }el{};
+  <0
+};
+
+(* The same for a character that shows nothing: U+00AD, U+200B to U+200F, U+202A to U+202E,
+   U+2060 and U+FEFF. *)
+f=zerowidth(c:i64;c1:i64;c2:i64):i64{
+  if(c==194 && c1==173){ <2 }el{};
+  if(c==226 && c1==128 && ((c2>=139 && c2<=143) || (c2>=170 && c2<=174))){ <3 }el{};
+  if((c==226 && c1==129 && c2==160) || (c==239 && c1==187 && c2==191)){ <3 }el{};
+  <0
+};
+
+(* The base letter of a Latin-1 Supplement letter, from its second UTF-8 byte (the first is
+   0xC3), lower case; 0 for the few with no single base letter (multiplication and division
+   signs, thorn, eszett), which are then kept as they are. *)
+f=latinbase(b:i64):i64{
+  let lo=if(b>=160){b-32}el{b};
+  if(lo>=128 && lo<=133){ <97 }el{};
+  if(lo==134){ <97 }el{};
+  if(lo==135){ <99 }el{};
+  if(lo>=136 && lo<=139){ <101 }el{};
+  if(lo>=140 && lo<=143){ <105 }el{};
+  if(lo==144){ <100 }el{};
+  if(lo==145){ <110 }el{};
+  if(lo>=146 && lo<=150){ <111 }el{};
+  if(lo==152){ <111 }el{};
+  if(lo>=153 && lo<=156){ <117 }el{};
+  if(lo==157 || b==191){ <121 }el{};
+  <0
+};
+
+(* The folded form of s: one code per folded character and the byte offset in s where it
+   starts. A character's text runs to the next one's start (or the end of s), so a dropped
+   combining mark and the rest of a collapsed run of whitespace belong to the one before. *)
+f=fold(s:str):$nerfolded{
+  let n=str.len(s) as i64;
+  let codes=mut.@();
+  let starts=mut.@();
+  let b=mut.0;
+  lp(let k=0;b<n;k=k+1){
+    let c=str.charat(s;b);
+    let c1=if(b+1<n){str.charat(s;b+1)}el{0};
+    let c2=if(b+2<n){str.charat(s;b+2)}el{0};
+    let code=mut.c;
+    let width=mut.1;
+    let space=widespace(c;c1;c2);
+    if(space>0){ width=space }el{};
+    let hidden=zerowidth(c;c1;c2);
+    if(hidden>0){ width=hidden }el{};
+    if(c>=65 && c<=90){ code=c+32 }el{};
+    if(c==195 && c1>=128 && c1<=191){
+      width=2;
+      let base=latinbase(c1);
+      code=if(base>0){base}el{195*256+c1}
+    }el{};
+    if(c==226 && c1==128 && (c2==152 || c2==153)){ code=39; width=3 }el{};
+    if(c==226 && c1==128 && (c2==156 || c2==157)){ code=34; width=3 }el{};
+    let combining=(c==204 && c1>=128) || (c==205 && c1>=128 && c1<=175);
+    if(combining){ width=2 }el{};
+    if(iswhitespace(c) || space>0){ code=32 }el{};
+    if(!combining && hidden==0 && !(code==32 && codes.len>0 && codes.get(codes.len-1)==32)){
+      codes=codes.push(code);
+      starts=starts.push(b)
+    }el{};
+    b=b+width
+  };
+  <$nerfolded{codes:codes;starts:starts;size:n}
+};
+
+(* Where folded character i's text ends in text, the folded string's source. Zero-width
+   characters after it are not part of it: "Jane" and a mark is not another spelling. *)
+f=endof(text:str;f:$nerfolded;i:i64):i64{
+  let end=mut.f.size;
+  if(i+1<f.starts.len){ end=f.starts.get(i+1) }el{};
+  let more=mut.true;
+  lp(let k=0;more;k=k+1){
+    let w=mut.0;
+    if(end>=2 && zerowidth(str.charat(text;end-2);str.charat(text;end-1);0)==2){ w=2 }el{};
+    if(end>=3 && zerowidth(str.charat(text;end-3);str.charat(text;end-2);str.charat(text;end-1))==3){ w=3 }el{};
+    end=end-w;
+    more=w>0
+  };
+  <end
+};
+
+(* The folded value with a leading and trailing space removed. *)
+f=trimmed(codes:@i64):@i64{
+  let from=mut.0;
+  let to=mut.codes.len;
+  if(to>0 && codes.get(0)==32){ from=1 }el{};
+  if(to>from && codes.get(to-1)==32){ to=to-1 }el{};
+  <codes.slice(from;to)
+};
+
+f=matchesat(hay:@i64;at:i64;needle:@i64):bool{
+  if(at+needle.len>hay.len){ <false }el{};
+  let ok=mut.true;
+  lp(let j=0;j<needle.len && ok;j=j+1){
+    if(hay.get(at+j)!=needle.get(j)){ ok=false }el{}
+  };
+  <ok
+};
+
+(* acc with one entity added for every distinct span of text whose folded form is e's value,
+   each with the text it spans as its value. hay is the folded text. With more, e's own value,
+   which is masked verbatim, is not added again, and a value of one word is added only where
+   it stands alone, and masked only there: "us" is in "business". A value of several words is
+   added inside longer text too, because text run together must not leave a full name. *)
+f=loosehits(text:str;hay:$nerfolded;e:$piientity;more:bool;acc:@$piientity):@$piientity{
+  let needle=trimmed(fold(e.value).codes);
+  let out=mut.acc;
+  let spans=mut.@();
+  if(needle.len==0){ <out }el{};
+  if(more){ spans=spans.push(e.value) }el{};
+  let aswords=more && !hascode(needle;32);
+  let i=mut.0;
+  lp(let k=0;i+needle.len<=hay.codes.len;k=k+1){
+    if(matchesat(hay.codes;i;needle)){
+      let from=hay.starts.get(i);
+      let to=endof(text;hay;i+needle.len-1);
+      let span=t.strslice(text;from;to);
+      if(str.len(span)>0 && (!aswords || ph.standsalone(text;from;to)) && !contains(spans;span)){
+        spans=spans.push(span);
+        out=out.push(if(aswords){ph.aswordonly(e;span)}el{withvalue(e;span)})
+      }el{};
+      i=i+needle.len
+    }el{
+      i=i+1
+    }
+  };
+  <out
+};
+
+f=hascode(codes:@i64;code:i64):bool{
+  let seen=mut.false;
+  lp(let i=0;i<codes.len;i=i+1){
+    if(codes.get(i)==code){ seen=true }el{}
+  };
+  <seen
+};
+
+f=contains(xs:@str;x:str):bool{
+  let seen=mut.false;
+  lp(let i=0;i<xs.len;i=i+1){
+    if(str.eq(xs.get(i);x)){ seen=true }el{}
+  };
+  <seen
+};
+
+f=withvalue(e:$piientity;value:str):$piientity{
+  <$piientity{entitytype:e.entitytype;value:value;start:0;end:0;confidence:e.confidence;placeholder:e.placeholder}
+};
+
+(* The model's entities placed in the text: each found verbatim is kept, and each is kept once
+   more per other distinct text it matches loosely, with that text as its value; each found
+   nowhere is counted unplaced. *)
+f=place(hits:@$piientity;text:str):$nerplaced{
+  let out=mut.@($piientity);
+  if(hits.len==0){ <$nerplaced{hits:out;unplaced:0} }el{};
+  let hay=fold(text);
+  let unplaced=mut.0;
+  lp(let i=0;i<hits.len;i=i+1){
+    let e:$piientity=hits.get(i);
+    let before=out.len;
+    if(str.contains(text;e.value)){ out=out.push(e) }el{};
+    out=loosehits(text;hay;e;true;out);
+    if(out.len==before){ out=loosehits(text;hay;e;false;out) }el{};
+    if(out.len==before){ unplaced=unplaced+1 }el{}
+  };
+  <$nerplaced{hits:out;unplaced:unplaced}
 };

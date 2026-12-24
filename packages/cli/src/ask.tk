@@ -1,5 +1,5 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=cli.ask;
 
@@ -7,10 +7,15 @@ i=t:shared.types;
 i=log:shared.log;
 i=out:cli.output;
 i=pipe:core.privacy.pipeline;
-i=disp:providers.dispatcher;
+i=sp:core.privacy.systemprompt;
+i=disp:core.providers.dispatcher;
 i=router:core.router.router;
-i=gw:core.governance.gateway;
+i=fb:core.router.fallback;
 i=cfg:shared.config;
+i=ph:core.privacy.placeholder;
+i=ptypes:core.providers.types;
+i=sdb:core.storage.db;
+i=hr:core.audit.hoprecord;
 i=str:std.str;
 
 t=$askopts{
@@ -36,7 +41,7 @@ f=defaultopts():$askopts{
 f=parseopts(args:@str):$askopts{
   let opts=mut.defaultopts();
   let i=mut.0;
-  let argc=str.len(args);
+  let argc=args.len;
   lp(let lv=0;true;lv=lv){
     if(!(i<argc)){ br }el{
       let arg=args.get(i);
@@ -52,7 +57,7 @@ f=parseopts(args:@str):$askopts{
             tolerance:opts.tolerance
           }
         }el{}
-      }el{ if(str.eq(arg;"--dry-run")){
+      }el if(str.eq(arg;"--dry-run")){
         opts=$askopts{
           prompt:opts.prompt;
           model:opts.model;
@@ -61,7 +66,7 @@ f=parseopts(args:@str):$askopts{
           systemprompt:opts.systemprompt;
           tolerance:opts.tolerance
         }
-      }el{ if(str.eq(arg;"--stream")){
+      }el if(str.eq(arg;"--stream")){
         opts=$askopts{
           prompt:opts.prompt;
           model:opts.model;
@@ -70,7 +75,7 @@ f=parseopts(args:@str):$askopts{
           systemprompt:opts.systemprompt;
           tolerance:opts.tolerance
         }
-      }el{ if(str.eq(arg;"--system")){
+      }el if(str.eq(arg;"--system")){
         i=i+1;
         if(i<argc){
           opts=$askopts{
@@ -82,7 +87,7 @@ f=parseopts(args:@str):$askopts{
             tolerance:opts.tolerance
           }
         }el{}
-      }el{ if(str.eq(arg;"--tolerance")){
+      }el if(str.eq(arg;"--tolerance")){
         i=i+1;
         if(i<argc){
           opts=$askopts{
@@ -94,27 +99,38 @@ f=parseopts(args:@str):$askopts{
             tolerance:args.get(i)
           }
         }el{}
-      }el{ if(str.startswith(arg;"--")){
+      }el if(str.startswith(arg;"--")){
         i=i+1
-      }el{
-        if(str.eq(opts.prompt;"")){
-          opts=$askopts{
-            prompt:arg;
-            model:opts.model;
-            dryrun:opts.dryrun;
-            stream:opts.stream;
-            systemprompt:opts.systemprompt;
-            tolerance:opts.tolerance
-          }
-        }el{}
-      }}}}}};
+      }el if(str.eq(opts.prompt;"")){
+        opts=$askopts{
+          prompt:arg;
+          model:opts.model;
+          dryrun:opts.dryrun;
+          stream:opts.stream;
+          systemprompt:opts.systemprompt;
+          tolerance:opts.tolerance
+        }
+      }el{};
       i=i+1
     };
   };
   <opts
 };
 
-f=run(opts:$askopts;cfg:i64):i32{
+(* Rewritten against the interfaces the core modules actually export (F10.23d).
+
+   The legacy body called pipe.defaultconfig, pipe.fallbackresult, router.route with a
+   $routerequest struct, router.defaultdecision, disp.dispatch with a $dispatchrequest
+   struct, and read piperesult.sensitivitylevel / .entitycount / .anonymisedtext and
+   dispatchresult.responsetext. None of those functions, structs or fields exists: the
+   real ones are pipe.newconfig(presidiourl;ollamaurl), pipe.run(text;systemprompt;cfg)
+   returning a plain $pipelinerun whose payload is in `.result`,
+   router.routerequest(router;prompt;sensitivity;entitycount;tolerance;cid), and
+   disp.trydispatch(dispatcher;$completionrequest;provider) — the plain forms, LS1.1j.
+
+   pipe.run returns a plain value, not a result, so there is nothing to match on — the
+   legacy `mt pipe.run(...)` had an $err arm for a union that does not exist. *)
+f=run(opts:$askopts;config:$lokeconfig):i64{
   if(str.eq(opts.prompt;"")){
     out.printerror("prompt required. Usage: loke ask \"your question\"");
     <1
@@ -125,96 +141,188 @@ f=run(opts:$askopts;cfg:i64):i32{
 
   out.printpipelinestage("Privacy Filter";"scanning...";"PII detection and anonymisation");
 
-  let pipelinecfg=pipe.defaultconfig();
-  let piperesult=mt pipe.run(opts.prompt;pipelinecfg) {
-    $ok:v v;
-    $err:e pipe.fallbackresult(opts.prompt)
-  };
+  (* F3.9b. sp.run, not pipe.run: pipe.run scans only the prompt and builds the guardian over
+     the --system prompt AS WRITTEN, and finalsystemprompt is what is dispatched below, so an
+     identifier in --system reached the provider in clear. sp.run scans both together. *)
+  (* F3b.8 (6). The store is open before the run, so the policy's alerts are de-duplicated
+     against core.governance.alertledger (G1.6 below: 0 when it cannot be opened). *)
+  let store=mt sdb.openstore(config.datadir) { $ok:st 1; $err:e 0 };
+  let piperun=sp.run(opts.prompt;opts.systemprompt;pipe.withlokeconfig(pipe.newconfig(config.presidiourl;config.ollamaurl);config));
+  let detected=piperun.result;
 
-  let badge=out.sensitivitybadge(piperesult.sensitivitylevel);
   out.printline(
-    str.concat(
-      "  sensitivity: ";
-      str.concat(
-        badge;
-        str.concat(
-          "  entities found: ";
-          str.inttostr(piperesult.entitycount)
-        )
-      )
-    )
+    "  sensitivity: \(out.sensitivitybadge(sensitivityname(detected.sensitivity)))  entities found: \(str.fromint(piperun.totalentities as i64))"
   );
 
   if(opts.dryrun){
-    out.printline(str.concat("  anonymised prompt: ";piperesult.anonymisedtext));
+    out.printline(str.concat("  anonymised prompt: ";detected.anonymised));
     <0
   }el{};
 
+  (* The governance gate refuses to forward what the policy will not allow. Anything
+     that reaches a provider from here has been through the privacy filter above — the
+     contributor invariant in CLAUDE.md — and issafetoforward is the check that says
+     so. *)
+  (* F5.3. The store is opened here, before anything is routed: the run's per-layer metrics
+     are written first (F3b.10), so every audit row on its request id binds them, and every
+     hop that sends below has its disclosure record (core.audit.hoprecord, through
+     core.router.fallback). G1.6: a store that cannot be opened is 0, and every hop is then
+     refused, because neither the kill switch nor the record can be read or written.
+     `loke ask` is a user sending their own prose to a model, so the redact-and-forward
+     selection the record names (NC1.8) is user_choice, selected by the user. *)
+  let facts=hr.factsof(piperun;"cli-ask";"user_choice";"user");
+  hr.recordlayers(store;piperun);
+  (* F3b.8 (4). The policy's refusal or override, on the request id, as /api/pipeline. *)
+  hr.orgpolicyaudit(store;facts;piperun);
+
+  if(pipe.issafetoforward(piperun)){}el{
+    hr.privacyrefused(store;facts);
+    if(str.len(piperun.policyerror)>0){
+      out.printerror("blocked: \(piperun.policyerror)");
+      <1
+    }el{};
+    out.printerror("blocked: the prompt's sensitivity exceeds what this policy will forward");
+    <1
+  };
+
+  (* F5.3c. The organisation policy, decided as the browser decides it
+     (page.api.pipeline.decide, core.governance.policy.evaluate), between detection and routing.
+     A deny is refused. A decision requiring approval, which the browser HOLDS for the user to
+     approve on /approve (GA5.26), is REFUSED here with the reason: a terminal has no approval
+     page and this command takes no approval (decided 2026-12-22). Either is audited as the
+     browser audits it, policy_deny or policy_require_approval, with its decision trace, and
+     nothing is routed or sent. Every hop that does send below carries the decision in its
+     trace (hr.withpolicy), where it used to say not_evaluated. *)
+  let decision=hr.decide(piperun;"cli-ask");
+  let decided=hr.withpolicy(facts;decision);
+  if(hr.isdeny(decision)){
+    hr.policyrefused(store;decided;"policy_deny");
+    log.warn("loke ask refused by the organisation policy";"cli.ask";piperun.requestid);
+    out.printerror("blocked by policy: \(hr.policymessage(decision)). Nothing was sent.");
+    <1
+  }el{};
+  if(hr.isrequireapproval(decision)){
+    hr.policyrefused(store;decided;"policy_require_approval");
+    log.warn("loke ask refused a request that needs approval: the CLI takes no approval (F5.3c)";"cli.ask";piperun.requestid);
+    out.printerror("refused: \(hr.policymessage(decision)). loke ask cannot take an approval, so this request was not processed and nothing was sent. Send it from the browser, where it is held for your approval.");
+    <1
+  }el{};
+  let warning=hr.policymessage(decision);
+  if(str.len(warning)>0){ out.printline("  policy: \(warning)") }el{};
+
   out.printpipelinestage("Router";"selecting model...";"capability and sensitivity routing");
 
-  let decision=mt router.route($routerequest{
-    anonymisedprompt:piperesult.anonymisedtext;
-    sensitivitylevel:piperesult.sensitivitylevel;
-    preferredmodel:opts.model;
-    tolerance:opts.tolerance
-  }) {
-    $ok:v v;
-    $err:e router.defaultdecision(opts.model)
+  (* LS1.1j — routerequest and isrouted, not route. route's result could not report a
+     failure (T-18), and its $err arm substituted gw.defaultrouting(), an empty model id on
+     $local, which was then dispatched as though it were a decision. A request the router
+     refuses — RESTRICTED data with no local model, for one — now stops here.
+
+     The fourth argument is the PII entity count, which sens.scorefrompii reads; it was
+     being passed a token estimate. The sixth is the correlation id, which was being passed
+     the literal "chat".
+
+     F5.3: the router is built from config.toml's [routing] table (strategy, prefer_local,
+     fallback_to_cloud) rather than from fixed defaults, and the route is a fallback chain:
+     the first choice and up to two further candidates, each chosen by the same selector
+     rules and each checked again by core.router.fallback before it is sent. A RESTRICTED
+     prompt is never sent to a cloud model by any hop, and a local first choice falls back to
+     a cloud one only when fallback_to_cloud is on. issafetoforward above governs every hop,
+     because it is a property of the prompt and not of the destination. *)
+  let routercfg=router.configfor(config);
+  let chain=router.routechain(
+    router.new(routercfg);
+    detected.anonymised;
+    detected.sensitivity;
+    piperun.totalentities as u32;
+    tolerancefromstr(opts.tolerance);
+    cid;
+    3
+  );
+  if(chain.chainhops.len>0){}el{
+    out.printerror("not routed: \(chain.chainnote)");
+    <1
   };
+  let decision:$routingdecision=chain.chainhops.get(0);
+  let firstspec:$modelspec=decision.model;
+
+  let modelid=mut.firstspec.id;
+  if(str.len(opts.model)>0){ modelid=opts.model }el{};
 
   out.printpipelinestage(
     "LLM";
     "sending request...";
-    str.concat("model: ";decision.modelid)
+    str.concat("model: ";modelid)
   );
 
-  let dispatchresult=mt disp.dispatch($dispatchrequest{
-    modelid:decision.modelid;
-    prompt:piperesult.anonymisedtext;
-    systemprompt:opts.systemprompt;
+  let request=$completionrequest{
+    modelid:modelid;
+    messages:@(ptypes.usermsg(detected.anonymised));
+    systemprompt:piperun.finalsystemprompt;
+    maxtokens:(2048 as u32);
+    temperature:0.0;
     stream:opts.stream
-  }) {
-    $ok:v v;
-    $err:e out.printerror(str.concat("dispatch failed: ";e))
+  };
+  (* G1.6. The kill switch is asked before every hop is sent (core.router.fallback), from the
+     same loke.db the server and `loke kill-switch` use, opened above. An unreadable switch is
+     an engaged one. *)
+  let result=fb.dispatchchain(store;"cli-ask";disp.new(disp.getapikeys();config.ollamaurl);chain;routercfg;request;opts.model;decided);
+  if(fb.answered(result)){}el{
+    let why=mut.result.chainfailures;
+    if(str.len(why)==0){ why=disp.dispatcherror(result.chainanswer) }el{};
+    out.printerror("dispatch failed: \(why)");
+    <1
+  };
+  if(result.chaindegraded){ out.printline("  \(result.chainnotice)") }el{};
+  let tried=result.chainattempted;
+  if(tried.len>1){
+    out.printline("  fallback: answered by \(tried.get(tried.len-1)) after \(result.chainfailures)")
+  }el{};
+  let response:$completionresponse=result.chainanswer;
+  let responsetext=response.content;
+  if(str.len(responsetext)>0){}el{
+    out.printerror("dispatch failed: no content returned");
+    <1
   };
 
-  out.printline(dispatchresult.responsetext);
+  (* De-anonymisation: the placeholders the filter inserted are put back before the
+     answer is shown. Without this the user reads the redacted form of their own
+     input. *)
+  out.printline(ph.restore(responsetext;ph.mapfromentities(detected.entities)));
 
-  out.printpipelinestage("Audit";"logged";"interaction recorded to local store");
+  out.printpipelinestage("Audit";"logged";"disclosure and audit rows recorded per hop sent");
 
   log.info("loke ask complete";"cli.ask";cid);
   <0
 };
 
+f=sensitivityname(level:$sensitivitylevel):str{
+  let lv:$sensitivitylevel=level;
+  <mt lv {
+    $public:v "public";
+    $internal:v "internal";
+    $confidential:v "confidential";
+    $restricted:v "restricted"
+  }
+};
+
+f=tolerancefromstr(s:str):$latencytolerance{
+  if(str.eq(s;"patient")){
+    <$latencytolerance{$patient:0}
+  }el{};
+  if(str.eq(s;"background")){
+    <$latencytolerance{$background:0}
+  }el{};
+  <$latencytolerance{$instant:0}
+};
+
 f=usage():str{
-  <str.concat(
-    "Usage: loke ask \"<prompt>\" [options]
-";
-    str.concat(
-      "
-";
-      str.concat(
-        "Options:
-";
-        str.concat(
-          "  --model <id>       model to use (default: router decides)
-";
-          str.concat(
-            "  --dry-run          show anonymised prompt without sending to LLM
-";
-            str.concat(
-              "  --stream           stream response tokens as they arrive
-";
-              str.concat(
-                "  --system <prompt>  system prompt to prepend
-";
-                "  --tolerance <t>    latency tolerance: instant|background (default: instant)
+  <"Usage: loke ask \"<prompt>\" [options]
+
+Options:
+  --model <id>       model to use (default: router decides)
+  --dry-run          show anonymised prompt without sending to LLM
+  --stream           stream response tokens as they arrive
+  --system <prompt>  system prompt to prepend
+  --tolerance <t>    latency tolerance: instant|background (default: instant)
 "
-              )
-            )
-          )
-        )
-      )
-    )
-  )
 };

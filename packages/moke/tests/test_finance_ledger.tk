@@ -1,0 +1,234 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=packages.moke.tests.testfinanceledger;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=env:std.env;
+i=process:std.process;
+i=jx:shared.jsonobj;
+i=nd:core.nocustody.dispatch;
+i=ft:moke.finance.types;
+i=fc:moke.finance.category;
+i=mp:moke.finance.mapping;
+i=ci:moke.finance.csvimport;
+i=fs:moke.finance.structure;
+i=cg:moke.finance.categorise;
+i=tx:moke.finance.tax;
+i=lgr:moke.finance.ledger;
+
+(* MK21.10 - the disclosure ledger for a whole session, against the production
+   moke.finance.ledger and moke.finance.categorise.
+
+   The transactions are built through the real pipeline, as MK21.7's test builds them:
+   westpac-shaped.csv plus one appended row carrying a SENTINEL merchant (QZX7 BRAMBLEWICK
+   CHEMIST, in no fixture), through csvimport, mapping and structure.
+
+   A whole categorisation session runs against scripts/lib/http_recorder.py in its `financecat`
+   mode, standing in for the local Ollama on a loopback port the OS assigns: a clean ask, an
+   ask whose question would carry the sentinel (refused before sending), and an ask to a
+   destination off this machine (refused). The recorder writes down every request that ARRIVES,
+   before it answers. The ledger is then judged against that record, not against the code's
+   intentions: the requests it says were sent are exactly the requests that arrived, in order,
+   with the same method, path and body bytes; its field names are the received body's keys;
+   and its row and merchant counts are 0. Then the ledger's check itself is judged on bodies
+   that DO carry a merchant (built here, never sent), which it must count.
+
+   Synthetic data only. Nothing is printed: every assertion message is fixed text. *)
+
+f=sentinel():str{ <"QZX7 BRAMBLEWICK CHEMIST" };
+
+f=testdir():str{
+  let base=env.getor("BUILDDIR";"/tmp/loke-tests");
+  <"\(base)/finance-ledger"
+};
+
+f=readfile(p:str):str{
+  <mt file.read(p) { $ok:v v; $err:e "" }
+};
+
+f=pause():i64{
+  let h=mt process.spawn(@("sleep";"0.1")) { $ok:h h; $err:e 0 };
+  if(h!=0){ process.wait(h); }el{};
+  <0
+};
+
+f=waitport(portfile:str):str{
+  let p=mut."";
+  lp(let k=0;k<100 && str.len(p)==0;k=k+1){
+    p=readfile(portfile);
+    if(str.len(p)==0){ pause() }el{}
+  };
+  <p
+};
+
+f=occurrences(s:str;needle:str):i64{
+  <(str.split(str.tolower(s);str.tolower(needle)).len as i64)-1
+};
+
+f=transactions():@$transaction{
+  let text=readfile("tests/fixtures/bank-statements/westpac-shaped.csv");
+  let line="30/06/2026,VISA PURCHASE QZX7 BRAMBLEWICK CHEMIST CARD 4111,61.37,,4589.69\r\n";
+  let res=ci.readcsv("westpac-sentinel.csv";str.bytes("\(text)\(line)"));
+  let applied=mp.applymapping(res;mp.confirm(res.mapping;5));
+  <fs.structure(applied).transactions
+};
+
+(* What the recorder's log line for a request is: `METHOD path body`, a raw newline in the
+   body written as the two characters backslash n. *)
+f=logline(e:$ledgerentry):str{
+  let nl="\n";
+  let shown="\\n";
+  <"\(e.method) \(e.path) \(str.replace(e.body;nl;shown))"
+};
+
+(* Every request the ledger says was sent, as the recorder would have logged them. *)
+f=expectedlog(lg:$financeledger):str{
+  let out=mut."";
+  lp(let i=0;i<lg.entries.len;i=i+1){
+    let e:$ledgerentry=lg.entries.get(i);
+    if(e.sent){ out="\(out)\(logline(e))\n" }el{}
+  };
+  <out
+};
+
+f=samelist(a:@str;b:@str):bool{
+  if(a.len!=b.len){ <false };
+  let same=mut.true;
+  lp(let i=0;i<a.len;i=i+1){
+    if(!str.eq(a.get(i);b.get(i))){ same=false }el{}
+  };
+  <same
+};
+
+(* The body of the n-th line of the recorder log whose method and path are given, "" if none. *)
+f=receivedbody(log:str;prefix:str):str{
+  let lines=str.split(log;"\n");
+  let found=mut."";
+  lp(let i=0;i<lines.len;i=i+1){
+    let l=lines.get(i);
+    if(str.len(found)==0 && str.startswith(l;prefix)){ found=str.trimprefix(l;prefix) }el{}
+  };
+  <found
+};
+
+f=main():i64{
+  let pass=mut.0;
+  let fail=mut.0;
+
+  let txs=transactions();
+  if(t.assert(txs.len==131;"the statement and its sentinel row structure into 131 transactions")){pass=pass+1}el{fail=fail+1};
+
+  let dir=testdir();
+  file.mkdir(env.getor("BUILDDIR";"/tmp/loke-tests"));
+  file.mkdir(dir);
+  let logp="\(dir)/rec.log";
+  let portp="\(dir)/rec.port";
+  let headp="\(logp).headers";
+  file.delete(logp);
+  file.delete(headp);
+  file.delete("\(logp).bodies");
+  file.delete(portp);
+  let rec=mt process.spawn(@("python3";"scripts/lib/http_recorder.py";logp;portp;"financecat")) { $ok:h h; $err:e 0 };
+  let port=waitport(portp);
+  let url="http://127.0.0.1:\(port)";
+  if(t.assert(str.len(port)>0;"the recorder standing in for the local model came up")){pass=pass+1}el{fail=fail+1};
+
+  (* ── A whole session: one clean ask, one refused for a merchant, one refused off-device ── *)
+  let none:@$categoryassignment=@();
+  let session=cg.addrule(cg.newruleset();"uber";"prefix";"transport");
+  let asked=cg.askin(lgr.newledger();url;"";session;cg.assign(session;none;txs);txs);
+  if(t.assert(asked.ok;"the clean question is checked, sent and answered")){pass=pass+1}el{fail=fail+1};
+  let leaky=cg.addcategory(session;"qzx7 Bramblewick Chemist");
+  let refused=cg.askin(asked.ledger;url;"";leaky;cg.assign(leaky;none;txs);txs);
+  if(t.assert(!refused.ok && str.eq(refused.refusal;"sentinel_fail");"a question carrying the sentinel is refused before sending")){pass=pass+1}el{fail=fail+1};
+  let cloud=cg.askin(refused.ledger;"https://api.example.invalid";"";session;cg.assign(session;none;txs);txs);
+  if(t.assert(!cloud.ok && str.eq(cloud.refusal;"not_local");"a destination off this machine is refused")){pass=pass+1}el{fail=fail+1};
+  let lg=cloud.ledger;
+
+  let seen=readfile(logp);
+  if(t.assert(lg.entries.len==5 && (lgr.sentcount(lg))==3 && (lgr.refusedcount(lg))==2;"the ledger holds every request: listing, ask, listing, refused ask, refused ask")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(seen;expectedlog(lg));"the requests the ledger says were sent are exactly what the recorder received, in order, byte for byte")){pass=pass+1}el{fail=fail+1};
+
+  let ask:$ledgerentry=lg.entries.get(1);
+  let gotbody=receivedbody(seen;"POST /api/generate ");
+  if(t.assert(ask.sent && str.eq(ask.method;"POST") && str.eq(ask.path;"/api/generate") && str.eq(ask.via;"ledger");"the ask is the ledger's own POST to /api/generate")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(ask.body;asked.sent) && str.eq(ask.body;gotbody) && ask.bytes==(str.len(gotbody) as i64) && ask.bytes>0;"the ask's recorded bytes are the bytes sent and the bytes received")){pass=pass+1}el{fail=fail+1};
+  let cl="Content-Length: \(ask.bytes)";
+  if(t.assert(str.contains(readfile(headp);cl);"the recorder's Content-Length equals the ledger's byte count")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(ask.destination;"127.0.0.1:\(port)") && ask.loopback;"the destination is host:port on loopback")){pass=pass+1}el{fail=fail+1};
+  let gotfields=jx.keys(nd.decode(gotbody));
+  if(t.assert(samelist(ask.fields;gotfields) && samelist(ask.fields;@("model";"system";"prompt";"stream"));"the field names match the received body's: model, system, prompt, stream")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(samelist(ask.categories;fc.defaultcategories()) && ask.categoriesunchecked==0;"the category names carried are the session's ten")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(ask.rowsincluded==0 && ask.rowschecked==131;"ACCEPTANCE: zero transaction rows included, checked against all 131")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(ask.merchantsincluded==0 && ask.merchantschecked>20 && (ask.merchantschecked+ask.merchantsunchecked)==(lgr.merchantstrings(txs).len as i64);"ACCEPTANCE: zero merchant strings included, checked against the session's merchants")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(ask.check;"sentinel_pass") && str.eq(ask.custody;"no-custody") && str.eq(ask.outcome;"answered");"its check passed, its custody is no-custody, and it was answered")){pass=pass+1}el{fail=fail+1};
+
+  let listing:$ledgerentry=lg.entries.get(0);
+  if(t.assert(str.eq(listing.method;"GET") && str.eq(listing.path;"/api/tags") && listing.bytes==0 && str.eq(listing.via;"noted");"the model listing is noted as a bodiless GET made by another module")){pass=pass+1}el{fail=fail+1};
+  let blocked:$ledgerentry=lg.entries.get(3);
+  if(t.assert(!blocked.sent && str.eq(blocked.refusal;"sentinel_fail") && blocked.bytes==0 && blocked.body.len==0;"the refused ask is recorded, unsent, and its body is not kept")){pass=pass+1}el{fail=fail+1};
+  let off:$ledgerentry=lg.entries.get(4);
+  if(t.assert(!off.sent && !off.loopback && str.eq(off.destination;"api.example.invalid:443") && str.eq(off.refusal;"not_local");"the off-device ask is recorded with its destination, unsent")){pass=pass+1}el{fail=fail+1};
+
+  if(t.assert((lgr.rowsincluded(lg))==0 && (lgr.merchantsincluded(lg))==0 && (lgr.offloopback(lg))==0;"ACCEPTANCE: the session's totals are zero rows, zero merchants, nothing off this machine")){pass=pass+1}el{fail=fail+1};
+  if(t.assert((lgr.bytessent(lg))==ask.bytes;"the session's bytes are the ask's body (the listings have none)")){pass=pass+1}el{fail=fail+1};
+
+  let text=lgr.render(lg);
+  let r1="Transaction rows included: 0";
+  let r2="Merchant strings included: 0";
+  let r3="Requests sent: 3, all bodies together \(ask.bytes) bytes; refused before sending: 2; sent off this machine: 0";
+  if(t.assert(str.contains(text;r1) && str.contains(text;r2) && str.contains(text;r3);"the rendered ledger states the counts it computed")){pass=pass+1}el{fail=fail+1};
+  let r4="JSON field names: model, system, prompt, stream";
+  let r5="REFUSED before sending (sentinel_fail)";
+  if(t.assert(str.contains(text;r4) && str.contains(text;r5) && str.contains(text;"127.0.0.1:\(port)/api/generate");"it shows the fields, the destination and the refusals")){pass=pass+1}el{fail=fail+1};
+  let shown=str.replace(ask.body;"\n";"\n    | ");
+  if(t.assert(str.contains(text;shown);"it shows the exact body that was sent")){pass=pass+1}el{fail=fail+1};
+  if(t.assert((occurrences(text;"bramblewick"))==0;"the rendered ledger holds no part of the sentinel")){pass=pass+1}el{fail=fail+1};
+
+  (* ── The check is a check: bodies that carry a merchant are counted (never sent) ───── *)
+  let m=jx.strvalue(nd.decode(ask.body);"model";"");
+  let leaked=nd.ollamabody(m;nd.sentsystem("");"Categorise this merchant: QZX7 BRAMBLEWICK CHEMIST");
+  let le=lgr.entryfor(9;"test";"POST";"\(url)/api/generate";leaked;txs;fc.defaultcategories());
+  if(t.assert(le.merchantsincluded>=1 && le.rowsincluded==1;"a body carrying the sentinel merchant is counted: one merchant, one row")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(str.eq(le.check;"sentinel_fail") && str.eq(le.custody;"raw");"and its check fails and its custody is raw")){pass=pass+1}el{fail=fail+1};
+  let lgleak=lgr.withentry(lgr.newledger();le);
+  if(t.assert((occurrences(lgr.render(lgleak);"bramblewick"))==0 && !str.contains(lgr.render(lgleak);"Merchant strings included: 0");"its content is withheld from the view and the total is not zero")){pass=pass+1}el{fail=fail+1};
+  let amount=nd.ollamabody(m;nd.sentsystem("");"How should I treat a debit of 61.37?");
+  let ae=lgr.entryfor(10;"test";"POST";"\(url)/api/generate";amount;txs;fc.defaultcategories());
+  if(t.assert(ae.rowsincluded>=1;"a body carrying an amount of the session counts the rows it belongs to")){pass=pass+1}el{fail=fail+1};
+
+  let plain=tx.explainpayload("health");
+  let pe=lgr.entryfor(11;"test";"POST";"\(url)/api/generate";plain;txs;fc.defaultcategories());
+  if(t.assert(!pe.isjson && pe.fields.len==0 && samelist(pe.categories;@("health")) && pe.rowsincluded==0 && pe.merchantsincluded==0;"MK21.9's plain-text payload: no JSON fields, one category, no row, no merchant")){pass=pass+1}el{fail=fail+1};
+  let plainleak="\(plain) For example qzx7 bramblewick chemist.";
+  let ple=lgr.entryfor(12;"test";"POST";"\(url)/api/generate";plainleak;txs;fc.defaultcategories());
+  if(t.assert(ple.merchantsincluded>=1;"an unframed body carrying a merchant is counted too")){pass=pass+1}el{fail=fail+1};
+  let pathleak=lgr.entryfor(13;"test";"GET";"\(url)/api/tags?q=QZX7%20x&m=qzx7 bramblewick chemist";"";txs;fc.defaultcategories());
+  if(t.assert(pathleak.merchantsincluded>=1;"a merchant in the request path is counted")){pass=pass+1}el{fail=fail+1};
+
+  let again=lgr.recheck(lg;txs;fc.defaultcategories());
+  let ra:$ledgerentry=again.entries.get(1);
+  if(t.assert(ra.rowsincluded==0 && ra.merchantsincluded==0 && ra.bytes==ask.bytes && str.eq(ra.body;ask.body) && str.eq(ra.outcome;"answered");"rechecking keeps the bytes and computes the same counts")){pass=pass+1}el{fail=fail+1};
+
+  if(rec!=0){ process.kill(rec); process.wait(rec); }el{};
+  file.delete(logp);
+  file.delete(headp);
+  file.delete("\(logp).bodies");
+  file.delete(portp);
+  (* ── MK21.11a: a long number, however either side groups its digits ─────────────────── *)
+  let texts=@("TFR ACCT 731944620858";"TFR 062-000 123-456";"TFR 062-000 123456";"TFR 1234567 12/06/26";"TFR 7319 4462 0858 03";"ATO PAYMENT 2025-26";"RENT 2026-06";"SHOP 1234 56");
+  let names=@("7319 4462 0858";"062-000 123-456";"rent 123456";"1234567";"7319-4462-0858";"Tax 2025-26";"June 2026-06";"plan 123456");
+  let held=@(true;true;true;true;true;false;false;false);
+  let right=mut.0;
+  lp(let i=0;i<texts.len;i=i+1){
+    let one=$transaction{date:"2026-06-12";amountcents:0-1500;merchant:"TFR";description:texts.get(i);balancecents:0;hasbalance:false;currency:"";rowindex:i;source:ft.noloc();path:"csv";confidence:1.0;mergenote:"";mergedfrom:@()};
+    let asks=nd.ollamabody(m;nd.sentsystem("");"- \(names.get(i)): 3 transactions");
+    if((lgr.numbersin(asks;@(one))==1)==held.get(i)){ right=right+1 }el{}
+  };
+  if(t.assert(right==texts.len;"an account number is found however it is grouped, and a financial year or a year and month is not one (\(right))")){pass=pass+1}el{fail=fail+1};
+
+  <fail
+}

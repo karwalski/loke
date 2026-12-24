@@ -1,16 +1,19 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=cli.installer;
 
 i=str:std.str;
+i=t:shared.types;
 i=out:cli.output;
 i=log:shared.log;
-i=http:std.http;
 i=sys:std.sys;
-i=proc:std.process;
-i=file:std.file;
-i=env:std.env;
+i=io:std.io;
+i=detect:core.installer.detect;
+i=install:core.installer.install;
+i=start:core.installer.start;
+i=pull:core.installer.pull;
+i=verify:core.installer.verify;
 
 t=$installerflags{
   yes:bool;
@@ -41,41 +44,52 @@ f=defaultflags():$installerflags{
     model:"";
     skipmodel:false;
     ollamaurl:"http://localhost:11434";
-    installdir:"~/.loke"
+    installdir:t.lokedir()
   }
 };
+(* ── The flag parser ignored every flag, three ways over ──────────────────────────
+   1. `let i=0; if(i<argc){ … }` is a LOOP BODY WITH NO LOOP. Only `args.get(0)` was ever
+      examined, so a flag in any other position could not be seen at all.
+   2. Each branch then did `flags.yes==true` — a COMPARISON, discarded. toke has no assignment
+      to a struct field (T-26), so even the one argument that WAS examined recorded nothing.
+   3. The value-taking flags read `args.get(i)` — the flag's OWN position — where they meant
+      `args.get(i+1)`. So `--model qwen2.5:7b` would have set the model to the string
+      `"--model"` had the assignment worked.
+
+   Net effect: `parseinstallerflags` returned `defaultflags()` for every input. `--yes`,
+   `--model`, `--skip-model`, `--ollama-url` and `--install-dir` were all silently ignored, and
+   an unattended install that passed `--yes` still waited for a prompt.
+
+   Rewritten as a real loop over a `mut` struct local, rebuilt each time a flag matches — which
+   is the only form toke allows — with the value read from `i+1` and the index advanced past it
+   so a value can never be re-read as the next flag. An unknown argument is skipped rather than
+   silently consuming the one after it. *)
 f=parseinstallerflags(args:@str):$installerflags{
-  let flags=defaultflags();
-  let i=0;
-  let argc=args.len;
-  if(i<argc){
+  let flags=mut.defaultflags();
+  let argc=args.len as i64;
+  let i=mut.0;
+  lp(let guard=0;i<argc;guard=guard){
     let arg=args.get(i);
+    let hasvalue=i+1<argc;
     if(str.eq(arg;"--yes")){
-      flags.yes=true
+      flags=$installerflags{ yes:true; model:flags.model; skipmodel:flags.skipmodel; ollamaurl:flags.ollamaurl; installdir:flags.installdir };
+      i=i+1
+    }el if(str.eq(arg;"--skip-model")){
+      flags=$installerflags{ yes:flags.yes; model:flags.model; skipmodel:true; ollamaurl:flags.ollamaurl; installdir:flags.installdir };
+      i=i+1
+    }el if(str.eq(arg;"--model") && hasvalue){
+      flags=$installerflags{ yes:flags.yes; model:args.get(i+1); skipmodel:flags.skipmodel; ollamaurl:flags.ollamaurl; installdir:flags.installdir };
+      i=i+2
+    }el if(str.eq(arg;"--ollama-url") && hasvalue){
+      flags=$installerflags{ yes:flags.yes; model:flags.model; skipmodel:flags.skipmodel; ollamaurl:args.get(i+1); installdir:flags.installdir };
+      i=i+2
+    }el if(str.eq(arg;"--install-dir") && hasvalue){
+      flags=$installerflags{ yes:flags.yes; model:flags.model; skipmodel:flags.skipmodel; ollamaurl:flags.ollamaurl; installdir:args.get(i+1) };
+      i=i+2
     }el{
-      if(str.eq(arg;"--model")){
-        if(i+1<argc){
-          flags.model=args.get(i)
-        }el{};
-      }el{
-        if(str.eq(arg;"--skip-model")){
-          flags.skipmodel=true
-        }el{
-          if(str.eq(arg;"--ollama-url")){
-            if(i+1<argc){
-              flags.ollamaurl=args.get(i)
-            }el{};
-          }el{
-            if(str.eq(arg;"--install-dir")){
-              if(i+1<argc){
-                flags.installdir=args.get(i)
-              }el{};
-            }el{};
-          };
-        };
-      };
-    };
-  }el{};
+      i=i+1
+    }
+  };
   <flags
 };
 f=detecthw():$hwinfo{
@@ -83,67 +97,51 @@ f=detecthw():$hwinfo{
   let cores=sys.cpucount();
   let arm=sys.isarm64();
   let arch=mut."x86_64"; if(arm){arch="arm64"}el{};
-  let chip=mut.str.concat("CPU ";str.concat(str.fromint(cores);str.concat("-core (";str.concat(arch;")")))); if(arm){
-    chip=str.concat("Apple Silicon (";str.concat(arch;")"))
+  let chip=mut."CPU \(str.fromint(cores))-core (\(arch))"; if(arm){
+    chip="Apple Silicon (\(arch))"
   }el{};
-  let disk=sys.diskfreegb("~");
-  <$hwinfo{chip:chip;arch:arch;ramgb:ram;diskfreegb:disk}
+  <$hwinfo{chip:chip;arch:arch;ramgb:ram;diskfreegb:sys.diskfreegb("~")}
 };
 f=printhwsummary(hw:$hwinfo):i64{
   out.printline("");
   out.printline("  Hardware detected:");
   out.printline(str.concat("    Chip:      ";hw.chip));
-  out.printline(str.concat("    Memory:    ";str.concat(str.fromint(hw.ramgb);" GB")));
-  out.printline(str.concat("    Disk:      ";str.concat(str.fromint(hw.diskfreegb);" GB available")));
-  out.printline("")
+  out.printline("    Memory:    \(str.fromint(hw.ramgb)) GB");
+  out.printline("    Disk:      \(str.fromint(hw.diskfreegb)) GB available");
+  out.printline("");
+  (* A procedure. `i64` and 0 is toke's convention for one (W1020); it fell off its end
+     until LS1.1m. *)
+  <0
 };
 f=recommendmodel(ramgb:i64):$modelrec{
   if(ramgb>64){
     <$modelrec{modelid:"qwen2.5:32b";sizegb:20.0;toks:"5-15"}
+  }el if(ramgb>32){
+    <$modelrec{modelid:"qwen2.5:14b";sizegb:9.0;toks:"10-25"}
+  }el if(ramgb>16){
+    <$modelrec{modelid:"qwen2.5:7b";sizegb:4.5;toks:"20-40"}
+  }el if(ramgb>8){
+    <$modelrec{modelid:"qwen2.5:3b";sizegb:2.0;toks:"30-50"}
   }el{
-    if(ramgb>32){
-      <$modelrec{modelid:"qwen2.5:14b";sizegb:9.0;toks:"10-25"}
-    }el{
-      if(ramgb>16){
-        <$modelrec{modelid:"qwen2.5:7b";sizegb:4.5;toks:"20-40"}
-      }el{
-        if(ramgb>8){
-          <$modelrec{modelid:"qwen2.5:3b";sizegb:2.0;toks:"30-50"}
-        }el{
-          <$modelrec{modelid:"qwen2.5:1.5b";sizegb:1.0;toks:"40-60"}
-        };
-      };
-    };
+    <$modelrec{modelid:"qwen2.5:1.5b";sizegb:1.0;toks:"40-60"}
   };
 };
+(* These five delegate to core.installer, which already does the work and already
+   compiles. The legacy bodies called std.process.run, std.process.runwithoutput,
+   std.process.spawn with three arguments, std.http.download, std.http.gettimeout with
+   two arguments and std.sys.monotonicms — of which only spawn exists, and with a
+   different arity. So none of this had ever run, while core.installer.detect,
+   .install, .start, .pull and .verify were doing the same jobs correctly a directory
+   away. Whether cli.installer should exist at all once it is this thin is a question
+   for the backlog; it still owns the flag parsing and the interactive prompts. *)
 f=checkollamainstalled():bool{
-  let result=proc.run("ollama";"--version");
-  mt result {
-    $ok:v true;
-    $err:e false
-  };
+  <detect.detectollamainstalled().ok
 };
 f=checkollamarunning(url:str):bool{
-  let apiurl=str.concat(url;"/api/version");
-  let result=http.gettimeout(apiurl;3000);
-  mt result {
-    $ok:resp resp.status=200;
-    $err:e false
-  }
+  <detect.detectollamarunning().ok
 };
-f=checkmodelpulledresp(resp:i64;modelid:str):bool{
-  let r=mut.false;
-  if(resp.status=200){r=str.contains(resp.body;modelid)}el{};
-  <r
-};
-
 f=checkmodelpulled(url:str;modelid:str):bool{
-  let apiurl=str.concat(url;"/api/tags");
-  let result=http.gettimeout(apiurl;3000);
-  mt result {
-    $ok:resp checkmodelpulledresp(resp;modelid);
-    $err:e false
-  }
+  <detect.detectmodelpulled(modelid).ok
 };
 f=progressbar(pct:i64;width:i64):str{
   let filled=pct * width / 100;
@@ -154,153 +152,77 @@ f=progressbar(pct:i64;width:i64):str{
 };
 f=installollama(installdir:str):bool{
   out.printline("  Downloading Ollama (90 MB)...");
-  let bindir=str.concat(installdir;"/bin");
-  let mkdirresult=file.mkdir(bindir);
-  let mkdirok=mt mkdirresult {
-    $ok:v true;
-    $err:e false
-  };
-  if(mkdirok=false){
-    out.printerror(str.concat("Could not create ";bindir));
-    <false
-  }el{};
-  let downloadurl="https://ollama.com/download/Ollama-darwin.zip";
-  let zippath=str.concat(installdir;"/ollama-download.zip");
-  let dlresult=http.download(downloadurl;zippath);
-  let dlok=mt dlresult {
-    $ok:v true;
-    $err:e false
-  };
-  if(dlok=false){
-    out.printerror("Download failed");
+  let result=install.installollama();
+  if(result.success){
+    out.printline("  \(progressbar(100;32)) 100%");
+    <true
+  }el{
+    out.printerror(result.message);
     out.printline("  Download Ollama manually from https://ollama.com/download");
     <false
-  }el{};
-  out.printline(str.concat("  ";str.concat(progressbar(100;32);" 100%")));
-  let extractresult=proc.run("unzip";str.concat("-o ";str.concat(zippath;str.concat(" -d ";bindir))));
-  let extractok=mt extractresult {
-    $ok:v true;
-    $err:e false
-  };
-  if(extractok=false){
-    out.printerror("Extraction failed");
-    <false
-  }el{};
-  let verify=proc.run(str.concat(bindir;"/ollama");"--version");
-  let verifyok=mt verify {
-    $ok:v true;
-    $err:e false
-  };
-  if(verifyok=false){
-    out.printerror("Ollama installed but verification failed");
-    <false
-  }el{};
-  <true
+  }
 };
+
 f=startollamaserver():bool{
   out.printline("  Starting Ollama server...");
-  let spawnresult=proc.spawn("ollama";@("serve");true);
-  let spawnok=mt spawnresult {
-    $ok:pid true;
-    $err:e false
-  };
-  if(spawnok=false){
-    out.printerror("Could not start Ollama");
-    <false
-  }el{};
-  let attempts=mut.0;
-  let healthy=mut.false;
-  lp(let lv=0;attempts<30;lv=lv){
-    let check=http.gettimeout("http://localhost:11434/api/version";1000);
-    let checkok=mt check {
-      $ok:resp resp.status=200;
-      $err:e false
-    };
-    if(checkok){
-      healthy=true;
-      attempts=30
-    }el{
-      proc.sleep(500);
-      attempts=attempts+1
-    };
-  };
-  if(healthy){
+  let result=start.startollama();
+  if(result.success){
     out.printline("  Starting Ollama server... running on :11434");
     <true
   }el{
-    out.printerror("Ollama failed to start within 15s");
+    out.printerror(result.message);
     <false
   }
 };
+
 f=pullmodel(modelid:str):bool{
-  out.printline(str.concat("  Pulling ";str.concat(modelid;"...")));
-  let result=proc.runwithoutput("ollama";str.concat("pull ";modelid));
-  let pullok=mt result {
-    $ok:output true;
-    $err:e false
-  };
-  if(pullok){
-    out.printline(str.concat("  ";str.concat(progressbar(100;32);" 100%")));
-    <true
+  out.printline("  Pulling \(modelid)...");
+  let progress=pull.pullmodel(modelid);
+  if(progress.len>0){
+    if(str.eq(progress.get(progress.len-1).status;"error")){
+      out.printerror(str.concat("Pull failed for ";modelid));
+      out.printline("  Try manually: `ollama pull \(modelid)`");
+      <false
+    }el{
+      (* F10.43: what ollama reported, not a bar drawn at 100%. The output is read once
+         the pull has exited, so progress is not shown while it runs. *)
+      let pct=pull.lastpercenttext(progress);
+      if(str.len(pct) > 0){
+        out.printline("  Pulled \(modelid): ollama exited 0, last progress it printed \(pct)")
+      }el{
+        out.printline("  Pulled \(modelid): ollama exited 0 (it printed no percentage)")
+      };
+      <true
+    }
   }el{
-    out.printerror(str.concat("Pull failed for ";modelid));
-    out.printline(str.concat("  Try manually: `ollama pull ";str.concat(modelid;"`")));
+    out.printerror(str.concat("Pull produced no progress for ";modelid));
     <false
   }
 };
+
 f=verifymodel(url:str;modelid:str):$verifyresult{
   out.printline("  Verifying...");
-  let apiurl=str.concat(url;"/api/generate");
-  let body=str.concat("{\"model\":\"";str.concat(modelid;"\",\"prompt\":\"What is 2 + 2? Reply with just the number.\",\"stream\":false}"));
-  let start=sys.monotonicms();
-  let result=http.postjson(apiurl;body;15000);
-  let elapsed=sys.monotonicms() - start;
-  let ok=mt result {
-    $ok:resp resp.status=200;
-    $err:e false
-  };
-  if(ok=false){
-    <$verifyresult{success:false;latencyms:0}
-  }el{};
-  let respbody=mt result {
-    $ok:resp resp.body;
-    $err:e ""
-  };
-  if(str.contains(respbody;"4")){
-    <$verifyresult{success:true;latencyms:elapsed}
-  }el{};
-  let start2=sys.monotonicms();
-  let retry=http.postjson(apiurl;body;10000);
-  let elapsed2=sys.monotonicms() - start2;
-  let retryok=mt retry {
-    $ok:resp2 str.contains(resp2.body;"4");
-    $err:e2 false
-  };
-  if(retryok){
-    <$verifyresult{success:true;latencyms:elapsed2}
-  }el{
-    <$verifyresult{success:false;latencyms:0}
-  }
+  let result=verify.verifywithretry(modelid;2);
+  <$verifyresult{success:result.success;latencyms:result.latencyms}
 };
+
 f=promptyn(question:str;defaultyes:bool):bool{
   let suffix=mut."[y/N]"; if(defaultyes){suffix="[Y/n]"}el{};
-  out.printline(str.concat("  ";str.concat(question;str.concat(" ";str.concat(suffix;" ")))));
-  let answer=std.readline();
+  out.printline("  \(question) \(suffix) ");
+  (* `std.readline()` named no module at all — `std` is not an alias, and the member
+     does not exist under any of them. std.io.readln is the real one. *)
+  let answer=io.readln();
   if(str.eq(answer;"")){
     <defaultyes
+  }el if(str.eq(str.tolower(answer);"y")){
+    <true
+  }el if(str.eq(str.tolower(answer);"yes")){
+    <true
   }el{
-    if(str.eq(str.tolower(answer);"y")){
-      <true
-    }el{
-      if(str.eq(str.tolower(answer);"yes")){
-        <true
-      }el{
-        <false
-      };
-    };
+    <false
   };
 };
-f=runinteractive(flags:$installerflags):i32{
+f=runinteractive(flags:$installerflags):i64{
   let cid=log.newcorrelationid();
   log.info("installer: starting interactive flow";"cli.installer";cid);
 
@@ -313,19 +235,16 @@ f=runinteractive(flags:$installerflags):i32{
 
   if(running){
     out.printline(str.concat("  Checking for Ollama... ✓ running on ";ollamaurl))
+  }el if(installed){
+    out.printline("  Checking for Ollama... installed but not running.")
   }el{
-    if(installed){
-      out.printline("  Checking for Ollama... installed but not running.")
-    }el{
-      out.printline("  Checking for Ollama... not found.")
-    };
+    out.printline("  Checking for Ollama... not found.")
   };
-  if(running=false){
-    if(installed=false){
-      let doinstall=promptyn("loke needs a local model server. Install Ollama?";true);
-      if(doinstall){
+  if(running==false){
+    if(installed==false){
+      if(promptyn("loke needs a local model server. Install Ollama?";true)){
         let ok=installollama(flags.installdir);
-        if(ok=false){
+        if(ok==false){
           <1
         }el{};
       }el{
@@ -333,8 +252,7 @@ f=runinteractive(flags:$installerflags):i32{
         <0
       };
     }el{};
-    let started=startollamaserver();
-    if(started=false){
+    if(startollamaserver()==false){
       <1
     }el{};
   }el{};
@@ -350,13 +268,13 @@ f=runinteractive(flags:$installerflags):i32{
   let sizestr=str.fromfloat(rec.sizegb);
   let alreadypulled=checkmodelpulled(ollamaurl;modelid);
   if(alreadypulled){
-    out.printline(str.concat("  Model ";str.concat(modelid;" already pulled.")))
+    out.printline("  Model \(modelid) already pulled.")
   }el{
-    out.printline(str.concat("  Recommended model: ";str.concat(modelid;str.concat(" (";str.concat(sizestr;" GB)")))));
-    let dopull=promptyn(str.concat("Pull ";str.concat(modelid;"?"));true);
+    out.printline("  Recommended model: \(modelid) (\(sizestr) GB)");
+    let dopull=promptyn("Pull \(modelid)?";true);
     if(dopull){
       let ok=pullmodel(modelid);
-      if(ok=false){
+      if(ok==false){
         <1
       }el{};
     }el{
@@ -366,19 +284,18 @@ f=runinteractive(flags:$installerflags):i32{
   };
   let vresult=verifymodel(ollamaurl;modelid);
   if(vresult.success){
-    out.printline(str.concat("  Verifying... ✓ ";str.concat(modelid;str.concat(" responded in ";str.concat(str.fromint(vresult.latencyms);"ms")))));
+    out.printline("  Verifying... ✓ \(modelid) responded in \(str.fromint(vresult.latencyms))ms");
     out.printline("");
     out.printline("  ✓ loke is ready. Run `loke ask \"hello\"` to get started.");
     log.info("installer: complete";"cli.installer";cid);
     <0
   }el{
-    out.printerror(str.concat("Model loaded but not responding. Try: `ollama run ";str.concat(modelid;"` in your terminal")));
+    out.printerror("Model loaded but not responding. Try: `ollama run \(modelid)` in your terminal");
     <1
   };
 };
-f=runnoninteractive(flags:$installerflags):i32{
-  let cid=log.newcorrelationid();
-  log.info("installer: starting non-interactive flow";"cli.installer";cid);
+f=runnoninteractive(flags:$installerflags):i64{
+  log.info("installer: starting non-interactive flow";"cli.installer";log.newcorrelationid());
 
   let hw=detecthw();
   printhwsummary(hw);
@@ -387,16 +304,15 @@ f=runnoninteractive(flags:$installerflags):i32{
   let running=checkollamarunning(ollamaurl);
   let installed=checkollamainstalled();
 
-  if(running=false){
-    if(installed=false){
+  if(running==false){
+    if(installed==false){
       out.printline("  Installing Ollama...");
       let ok=installollama(flags.installdir);
-      if(ok=false){
+      if(ok==false){
         <1
       }el{};
     }el{};
-    let started=startollamaserver();
-    if(started=false){
+    if(startollamaserver()==false){
       <1
     }el{};
   }el{
@@ -406,23 +322,21 @@ f=runnoninteractive(flags:$installerflags):i32{
     out.printline("  ✓ loke configured (model skipped).");
     <0
   }el{};
-  let rec=recommendmodel(hw.ramgb);
-  let modelid=mut.rec.modelid; if(str.eq(flags.model;"")){}el{
+  let modelid=mut.recommendmodel(hw.ramgb).modelid; if(str.eq(flags.model;"")){}el{
     modelid=flags.model
   };
-  let alreadypulled=checkmodelpulled(ollamaurl;modelid);
-  if(alreadypulled=false){
-    out.printline(str.concat("  Pulling ";str.concat(modelid;"...")));
+  if(checkmodelpulled(ollamaurl;modelid)==false){
+    out.printline("  Pulling \(modelid)...");
     let ok=pullmodel(modelid);
-    if(ok=false){
+    if(ok==false){
       <1
     }el{};
   }el{
-    out.printline(str.concat("  Model ";str.concat(modelid;" already available.")))
+    out.printline("  Model \(modelid) already available.")
   };
   let vresult=verifymodel(ollamaurl;modelid);
   if(vresult.success){
-    out.printline(str.concat("  ✓ ";str.concat(modelid;str.concat(" responded in ";str.concat(str.fromint(vresult.latencyms);"ms")))));
+    out.printline("  ✓ \(modelid) responded in \(str.fromint(vresult.latencyms))ms");
     out.printline("  ✓ loke is ready.");
     <0
   }el{
@@ -430,17 +344,14 @@ f=runnoninteractive(flags:$installerflags):i32{
     <1
   };
 };
-f=runskipmodel(flags:$installerflags):i32{
-  let cid=log.newcorrelationid();
-  log.info("installer: skip-model flow";"cli.installer";cid);
+f=runskipmodel(flags:$installerflags):i64{
+  log.info("installer: skip-model flow";"cli.installer";log.newcorrelationid());
 
-  let hw=detecthw();
-  printhwsummary(hw);
+  printhwsummary(detecthw());
 
   let ollamaurl=flags.ollamaurl;
-  let running=checkollamarunning(ollamaurl);
 
-  if(running){
+  if(checkollamarunning(ollamaurl)){
     out.printline(str.concat("  Ollama reachable at ";ollamaurl))
   }el{
     out.printline(str.concat("  Warning: Ollama not reachable at ";ollamaurl));
@@ -450,13 +361,13 @@ f=runskipmodel(flags:$installerflags):i32{
   out.printline("  No model was pulled. Point loke at an existing model or run `loke init` later.");
   <0
 };
-f=run(args:@str):i32{
+f=run(args:@str):i64{
   let flagargs=mut.@();
   let i=0;
   let argc=args.len;
   let foundinit=mut.false;
   if(i<argc){
-    if(foundinit=false){
+    if(foundinit==false){
       if(str.eq(args.get(i);"init")){
         foundinit=true
       }el{
@@ -468,11 +379,9 @@ f=run(args:@str):i32{
   let flags=parseinstallerflags(flagargs);
   if(flags.skipmodel){
     <runskipmodel(flags)
+  }el if(flags.yes){
+    <runnoninteractive(flags)
   }el{
-    if(flags.yes){
-      <runnoninteractive(flags)
-    }el{
-      <runinteractive(flags)
-    };
+    <runinteractive(flags)
   };
 };

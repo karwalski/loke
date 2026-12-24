@@ -1,0 +1,193 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=test.integration.brokerlateserver;
+
+i=t:std.test;
+i=str:std.str;
+i=file:std.file;
+i=process:std.process;
+i=argv:std.args;
+i=time:std.time;
+i=std:std.process;
+i=server:mcpbroker.server;
+i=reach:shared.reachability;
+
+(* MK6.22, MK6.23, MK6.24 — a default MCP server that starts after the broker, judged over the broker's own
+   listener (mcpbroker.server.start). This binary runs itself with `broker <port>` for that,
+   because the broker's main is linked into no binary. The broker reads config.toml from HOME, which
+   run_tests.sh makes a throwaway.
+
+   RED BEFORE THE FIX: seedregistry probed the defaults once, before the loop, so a server that
+   started later was never on tools/list however long it had been up.
+
+   The stand-in listens on mcp-memory's default port, 11437, and a server that accepts and never
+   answers on mcp-toke's, 11460. If either port is taken the test cannot run and exits 77. *)
+
+f=readfile(p:str):str{
+  <mt file.read(p) { $ok:v v; $err:e "" }
+};
+
+f=start(args:@str):$handle{
+  <mt process.spawn(args) { $ok:h h; $err:e 0 }
+};
+
+f=stop(h:$handle):i64{
+  if(h!=0){ process.kill(h); process.wait(h); }el{};
+  <0
+};
+
+f=waitup(port:i64):bool{
+  let up=mut.false;
+  lp(let k=0;k<100 && !up;k=k+1){
+    up=reach.localserviceup("http://127.0.0.1:\(port)");
+    if(!up){ time.sleepms(100) }el{}
+  };
+  <up
+};
+
+f=list(url:str):str{
+  <reach.localpost(url;"/";"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+};
+
+(* tools/list, asked until it does or does not name `tool`, for at most 20 seconds. *)
+f=listeduntil(url:str;tool:str;want:bool):bool{
+  let seen=mut.!want;
+  let until=time.nowms()+20000;
+  lp(let lv=0;seen!=want && time.nowms()<until;lv=lv){
+    seen=str.contains(list(url);tool);
+    if(seen!=want){ time.sleepms(500) }el{}
+  };
+  <seen
+};
+
+f=runbroker(port:str):i64{
+  let n=mt str.toint(port){$ok:v v;$err:e 0};
+  if(server.start(n as i32)){ <0 }el{ <1 }
+};
+
+(* Detectors that answer nothing, on a port the broker does not use. *)
+f=writeconfig(port:i64):bool{
+  let dead="http://127.0.0.1:\(reach.nextdeadport(port))";
+  let dir=str.concat(std.homedir();"/.loke");
+  file.mkdir(dir);
+  <mt file.write(str.concat(dir;"/config.toml");"[providers]\nollama_url = \"\(dead)\"\n\n[privacy]\npresidio_url = \"\(dead)\"\n") { $ok:v true; $err:e false }
+};
+
+f=run(args:@str):str{
+  let h=start(args);
+  let out=mt process.stdout(h) { $ok:o o; $err:e "" };
+  if(h!=0){ process.wait(h); }el{};
+  <out
+};
+
+(* A tools/list through curl with one more header: the status and the body. *)
+f=listwith(url:str;header:str):str{
+  <run(@("curl";"-q";"-s";"--noproxy";"*";"-m";"15";"-w";" status=%{http_code}";"-H";header;"--data-raw";"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";url))
+};
+
+f=main():i64{
+  let args:@str=argv.all();
+  if(args.len>2){
+    if(str.eq(args.get(1);"broker")){ <runbroker(args.get(2)) }el{}
+  }el{};
+  let pass=mut.0;
+  let fail=mut.0;
+  if(reach.localserviceup("http://127.0.0.1:11437") || reach.localserviceup("http://127.0.0.1:11460")){
+    t.assert(false;"PRECONDITION: 11437 or 11460 is in use, so this test cannot run here");
+    process.exit(77)
+  }el{};
+  let hex:str=str.randhex(8);
+  let base="/tmp/loke_brokerlate_\(hex)";
+  let logp="\(base).log";
+  let port=reach.deadport();
+  let url="http://127.0.0.1:\(port)";
+  if(t.assert(writeconfig(port);"config.toml is written")){pass=pass+1}el{fail=fail+1};
+  let broker=start(@(args.get(0);"broker";str.fromint(port)));
+  if(t.assert(waitup(port);"the broker is listening")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(!str.contains(list(url);"memory.echo");"with no server up, no tool of one is listed")){pass=pass+1}el{fail=fail+1};
+
+  let rec=start(@("env";"RECORDER_PORT=11437";"python3";"scripts/lib/http_recorder.py";logp;"\(base).port"));
+  if(t.assert(waitup(11437);"mcp-memory's stand-in started after the broker")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(listeduntil(url;"memory.echo";true);"its tools appear on tools/list")){pass=pass+1}el{fail=fail+1};
+  let call=reach.localpost(url;"/";"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"memory.echo\",\"arguments\":{\"x\":1}}}");
+  if(t.assert(str.contains(call;"tool-answer");"and are callable (\(call))")){pass=pass+1}el{fail=fail+1};
+
+  (* F3.9f. A request longer than one 4095-octet read arrives upstream whole; one the client cuts
+     short, which std.http drops, is not served. RED BEFORE THE FIX: only the first read was used,
+     so the first was not JSON, nor was any request whose headers and body arrive apart, as
+     localpost sends them. *)
+  let long=str.repeat("word ";3000);
+  let bigcall=reach.localpost(url;"/";"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"memory.echo\",\"arguments\":{\"x\":\"\(long)end-marker\"}}}");
+  if(t.assert(str.contains(bigcall;"tool-answer") && str.contains(readfile(logp);"end-marker");"a 15 KB call arrives whole (\(str.len(bigcall) as i64) octets answered)")){pass=pass+1}el{fail=fail+1};
+  let cut=start(@("python3";"-c";"import socket,sys\ns=socket.create_connection(('127.0.0.1',int(sys.argv[1])),10)\ns.sendall(b'POST / HTTP/1.1\\r\\nContent-Length: 90\\r\\n\\r\\n{\"method\":\"tools/list\"}')\ns.shutdown(1)\nprint(s.recv(9999).decode())";str.fromint(port)));
+  let cutanswer=mt process.stdout(cut) { $ok:o o; $err:e "" };
+  process.wait(cut);
+  if(t.assert(!str.contains(cutanswer;"200") && !str.contains(cutanswer;"memory.echo");"a call cut short is not answered (\(cutanswer))")){pass=pass+1}el{fail=fail+1};
+
+  (* MK6.24. A page on another site, or a name rebound to loopback, is refused before the call is
+     read. RED BEFORE THE FIX: each was answered with the tools. *)
+  let evil=listwith(url;"Origin: https://evil.example");
+  if(t.assert(str.contains(evil;"status=403") && str.contains(evil;"cross_origin_refused") && !str.contains(evil;"memory.echo");"a foreign Origin is refused 403 (\(evil))")){pass=pass+1}el{fail=fail+1};
+  let rebound=listwith(url;"Host: attacker.example:11436");
+  if(t.assert(str.contains(rebound;"status=403") && str.contains(rebound;"cross_origin_refused");"so is a foreign Host (\(rebound))")){pass=pass+1}el{fail=fail+1};
+  let own=listwith(url;"Origin: http://127.0.0.1:11432");
+  if(t.assert(str.contains(own;"status=200") && str.contains(own;"memory.echo");"moke's own page is answered (\(own))")){pass=pass+1}el{fail=fail+1};
+
+  (* MK6.23. RED BEFORE THE FIX: each of these held every other client. *)
+  let nul=start(@("python3";"-c";"import socket,sys\ns=socket.create_connection(('127.0.0.1',int(sys.argv[1])),15)\nb=b'{\"method\":\"tools/list\"}'+bytes(1)+b' '*20\ns.sendall(b'POST / HTTP/1.1\\r\\nConnection: close\\r\\nContent-Length: '+str(len(b)).encode()+b'\\r\\n\\r\\n'+b)\nprint(b''.join(iter(lambda:s.recv(9999),b'')).decode())";str.fromint(port)));
+  let nulanswer=mt process.stdout(nul) { $ok:o o; $err:e "" };
+  process.wait(nul);
+  if(t.assert(str.contains(nulanswer;"400") && str.contains(nulanswer;"incomplete");"a body holding a NUL octet is refused at once (\(nulanswer))")){pass=pass+1}el{fail=fail+1};
+  let stalled=start(@("python3";"-c";"import socket,sys,time\np=int(sys.argv[1])\na=socket.create_connection(('127.0.0.1',p))\nb=socket.create_connection(('127.0.0.1',p))\nb.sendall(b'POST / HTTP/1.1\\r\\nContent-Length: 90\\r\\n\\r\\n{')\nprint('up',flush=True)\ntime.sleep(60)";str.fromint(port)));
+  time.sleepms(1500);
+  let h0=time.nowms();
+  if(t.assert(str.contains(list(url);"memory.echo") && time.nowms()-h0<6000;"two stalled clients do not hold another (\(time.nowms()-h0) ms)")){pass=pass+1}el{fail=fail+1};
+  stop(stalled);
+
+  (* The rate is bounded: ten lists in a row probe the server at most once more. *)
+  let p0=str.split(readfile(logp);"GET /health").len as i64;
+  lp(let k=0;k<10;k=k+1){ list(url) };
+  let p1=str.split(readfile(logp);"GET /health").len as i64;
+  if(t.assert(p1-p0<=1;"ten lists in a row probe it at most once (\(p1-p0))")){pass=pass+1}el{fail=fail+1};
+
+  (* A server that accepts and never answers does not hold the accept loop. *)
+  let hung=start(@("python3";"-c";"import socket,time\ns=socket.socket()\ns.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\ns.bind(('127.0.0.1',11460))\ns.listen(50)\ntime.sleep(120)"));
+  if(t.assert(waitup(11460);"a server that never answers is on mcp-toke's port")){pass=pass+1}el{fail=fail+1};
+  let slowest=mut.0;
+  let end=time.nowms()+13000;
+  let kept=mut.true;
+  lp(let lv=0;time.nowms()<end;lv=lv){
+    let t0=time.nowms();
+    if(!str.contains(list(url);"memory.echo")){ kept=false }el{};
+    let took=time.nowms()-t0;
+    if(took>slowest){ slowest=took }el{};
+    time.sleepms(300)
+  };
+  if(t.assert(slowest<4000;"it holds a tools/list for no more than its probe's bound (\(slowest) ms)")){pass=pass+1}el{fail=fail+1};
+  if(t.assert(kept;"and the answering server stays listed meanwhile")){pass=pass+1}el{fail=fail+1};
+  stop(hung);
+
+  (* MK6.23. One that answers /health and hangs on /mcp is healthy, and still does not hold a list. *)
+  let half=start(@("python3";"-c";"import http.server,time\nclass H(http.server.BaseHTTPRequestHandler):\n  def do_GET(s):\n    s.send_response(200);s.send_header('Content-Length','2');s.end_headers();s.wfile.write(b'ok')\n  def do_POST(s):\n    time.sleep(120)\n  def log_message(s,*a): pass\nclass S(http.server.ThreadingHTTPServer):\n  allow_reuse_address=True\nS(('127.0.0.1',11460),H).serve_forever()"));
+  if(t.assert(waitup(11460);"a server that hangs on /mcp is on mcp-toke's port")){pass=pass+1}el{fail=fail+1};
+  time.sleepms(10500);
+  let q0=time.nowms();
+  let halflist=list(url);
+  let qtook=time.nowms()-q0;
+  if(t.assert(str.contains(halflist;"memory.echo") && qtook>=4500 && qtook<15000;"its /mcp is given up on, and the other server's tools are listed (\(qtook) ms)")){pass=pass+1}el{fail=fail+1};
+  stop(half);
+
+  stop(rec);
+  if(t.assert(!listeduntil(url;"memory.echo";false);"a server that stops drops out of tools/list")){pass=pass+1}el{fail=fail+1};
+  let rec2=start(@("env";"RECORDER_PORT=11437";"python3";"scripts/lib/http_recorder.py";logp;"\(base).port"));
+  if(t.assert(listeduntil(url;"memory.echo";true);"and comes back when it starts again")){pass=pass+1}el{fail=fail+1};
+
+  stop(rec2);
+  stop(broker);
+  file.delete(logp);
+  file.delete("\(logp).headers");
+  file.delete("\(logp).bodies");
+  file.delete("\(base).port");
+  <fail
+};

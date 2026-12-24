@@ -1,0 +1,275 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=core.privacy.entityvocab;
+
+i=str:std.str;
+i=sh:shared.types;
+i=rx:core.privacy.regex;
+i=pr:core.privacy.presidio;
+i=nr:core.privacy.ner;
+
+(* RG1.7. ONE entity-type vocabulary for detectors and policy presets.
+
+   The detection layers and the presets were written apart and do not share names. The
+   regex layer reports its pattern names (au_tfn, credit_card, api_key), the NER layer the
+   labels its prompt asks for (PERSON, MEDICAL, FINANCIAL), the privacy-filter sidecar its
+   labels as core.privacy.sidecarclient.lokeentitytype renames them (PERSON, SECRET,
+   FINANCIAL), and Presidio its own (US_SSN, EMAIL_ADDRESS). The presets name what a
+   regulation names: tfn, medicare, bsb, bank_account, credit_card, api_key, password. So
+   a preset that blocks "tfn" could never match a detection called "au_tfn", and one that
+   blocks "password" could never match the sidecar's SECRET, even once presets are enforced.
+
+   This module is where the two meet, and the only place. The presets keep the names a
+   regulation uses and the detectors keep the names they report; presettypes maps every
+   detector type to the preset types it satisfies, and blocks is the one test an enforcing
+   caller makes. layertypes declares what each layer emits, and core.privacy.filterregistry
+   builds its entitytypes text from it, so the registry's declaration cannot drift from
+   this mapping. undetected lists, by name, every type a preset names that no layer emits:
+   a known gap is declared and printed by the tests, never silently unmatched.
+
+   tests/unit/privacy/test_entity_vocab.tk asserts that every entity type every registered
+   preset names is either emitted by some layer or declared here as undetected, and that
+   nothing is both. tests/integration/test_preset_detection.tk asserts that each blocked
+   type of each Australian preset that the regex layer covers is detected on a corpus
+   example. *)
+
+(* The layers, by the ids core.privacy.filterregistry gives them. Not imported from there:
+   the registry imports this module. *)
+f=layerids():@str{
+  <@("regex";"ner";"presidio";"openai-privacy-filter")
+};
+
+(* The regex layer emits its pattern names: core.privacy.regex.getpatterns is the truth,
+   so a pattern added there is in the vocabulary without a second edit. *)
+f=regextypes():@str{
+  let out=mut.@();
+  let pats=rx.getpatterns();
+  lp(let i=0;i<pats.len;i=i+1){
+    out=out.push(pats.get(i).name)
+  };
+  <out
+};
+
+(* What each layer reports. NER: the six labels its prompt in core.privacy.ner asks the
+   model for. Presidio: the labels core.privacy.presidio rates; Presidio can report others,
+   which are kept as reported and map to nothing here, so they block nothing until they are
+   added. The sidecar: the eight labels core.privacy.sidecarclient.lokeentitytype produces. *)
+f=layertypes(layerid:str):@str{
+  if(str.eq(layerid;"regex")){ <regextypes() }el{};
+  if(str.eq(layerid;"ner")){ <@("PERSON";"ORGANIZATION";"LOCATION";"DATE";"MEDICAL";"FINANCIAL") }el{};
+  if(str.eq(layerid;"presidio")){ <@("CREDIT_CARD";"US_SSN";"AU_TFN";"PERSON";"EMAIL_ADDRESS";"PHONE_NUMBER";"LOCATION";"ORGANIZATION") }el{};
+  if(str.eq(layerid;"openai-privacy-filter")){ <@("PERSON";"EMAIL_ADDRESS";"PHONE_NUMBER";"ADDRESS";"URL";"DATE";"FINANCIAL";"SECRET") }el{};
+  <@()
+};
+
+(* A layer's types as the comma-separated text $privacyfilter.entitytypes carries. *)
+f=layertypetext(layerid:str):str{
+  let types=layertypes(layerid);
+  let out=mut."";
+  lp(let i=0;i<types.len;i=i+1){
+    if(i>0){ out=str.concat(out;",") }el{};
+    out=str.concat(out;types.get(i))
+  };
+  <out
+};
+
+(* RG1.7d. ONE rating per detector type, read from the layer that declares it.
+
+   core.privacy.pipeline used to keep its own lists of type names in maxsensitivity,
+   countrestricted and countconfidential, apart from what the layers declare, and they had
+   drifted: getpatterns declares phone_au, phone_us and au_abn CONFIDENTIAL and
+   countconfidential counted them so, but maxsensitivity had no branch for them and rated a
+   prompt holding only a phone number INTERNAL. The pipeline now asks this function and
+   nothing else, so the request's rating is each detection's own declared sensitivity:
+
+     - a regex type: its $patterndef.sensitivity in core.privacy.regex.getpatterns, so a
+       pattern added or re-rated there is rated the same by the pipeline with no second edit;
+     - a Presidio type: core.privacy.presidio.mapsensitivity;
+     - a NER type: core.privacy.ner.nersensitivity;
+     - a sidecar type, as core.privacy.sidecarclient.lokeentitytype names it: sidecartype,
+       below (that module imports the filter registry, which imports this one, so its
+       table cannot live there).
+
+   Where two declarations name the same type (PERSON is Presidio's, NER's and the sidecar's;
+   AU_TFN is Presidio's and, lower-cased, the regex layer's) the HIGHER is taken: a type is
+   never rated below what any layer that reports it says. Names are matched without regard
+   to case, which can only raise a rating. A type no layer declares is INTERNAL, as it was:
+   an entity with an unfamiliar label is still an entity.
+
+   tests/unit/privacy/test_type_sensitivity.tk asserts, for every type every layer emits,
+   that the pipeline's rating of it equals this and is at least the declaring layer's own. *)
+f=sidecartype(utype:str):$sensitivitylevel{
+  if(str.eq(utype;"SECRET")){ <sh.restricted() }el{};
+  if(str.eq(utype;"PERSON") || str.eq(utype;"EMAIL_ADDRESS") || str.eq(utype;"PHONE_NUMBER")){ <sh.confidential() }el{};
+  if(str.eq(utype;"ADDRESS") || str.eq(utype;"FINANCIAL")){ <sh.confidential() }el{};
+  if(str.eq(utype;"URL") || str.eq(utype;"DATE")){ <sh.internal() }el{};
+  <sh.public()
+};
+
+(* The regex layer's declaration for pattern name k, or PUBLIC when no pattern has it. *)
+f=regexdeclared(k:str):$sensitivitylevel{
+  let pats=rx.getpatterns();
+  let found=mut.sh.public();
+  lp(let i=0;i<pats.len;i=i+1){
+    let p=pats.get(i);
+    if(str.eq(p.name;k)){ found=p.sensitivity }el{}
+  };
+  <found
+};
+
+f=nerdeclared(utype:str):$sensitivitylevel{
+  let label=nr.nersensitivity(utype);
+  if(str.eq(label;"restricted")){ <sh.restricted() }el{};
+  if(str.eq(label;"confidential")){ <sh.confidential() }el{};
+  <sh.internal()
+};
+
+f=higher(a:$sensitivitylevel;b:$sensitivitylevel):$sensitivitylevel{
+  if(sh.senshigher(a;b)){ <a }el{};
+  <b
+};
+
+f=typesensitivity(dtype:str):$sensitivitylevel{
+  let utype=str.toupper(dtype);
+  <higher(higher(regexdeclared(sh.strlower(dtype));higher(pr.mapsensitivity(utype);nerdeclared(utype)));higher(sidecartype(utype);sh.internal()))
+};
+
+(* The preset types a detection of type dtype satisfies, matched without regard to case.
+   One detector type may satisfy several: the sidecar's SECRET is a password or an API key,
+   and a card number is also financial information. An over-wide mapping blocks more,
+   which is the safe direction; a missing one lets a blocked type through. An unknown type
+   satisfies nothing. *)
+f=presettypes(dtype:str):@str{
+  let k=sh.strlower(dtype);
+  if(str.eq(k;"email") || str.eq(k;"email_address")){ <@("email") }el{};
+  if(str.eq(k;"phone_au") || str.eq(k;"phone_us") || str.eq(k;"phone_number")){ <@("phone") }el{};
+  if(str.eq(k;"credit_card")){ <@("credit_card";"financial") }el{};
+  if(str.eq(k;"ip_v4")){ <@("ip_address") }el{};
+  if(str.eq(k;"au_tfn")){ <@("tfn";"national_id") }el{};
+  if(str.eq(k;"au_abn")){ <@("abn") }el{};
+  if(str.eq(k;"ssn_us") || str.eq(k;"us_ssn")){ <@("ssn";"national_id") }el{};
+  if(str.eq(k;"url")){ <@("url") }el{};
+  if(str.eq(k;"api_key")){ <@("api_key") }el{};
+  if(str.eq(k;"secret")){ <@("api_key";"password") }el{};
+  if(str.eq(k;"au_medicare")){ <@("medicare";"national_id") }el{};
+  if(str.eq(k;"au_bsb")){ <@("bsb";"financial") }el{};
+  if(str.eq(k;"bank_account")){ <@("bank_account";"financial") }el{};
+  (* RG1.7a. The passport pattern's shape includes the UK's nine digits, so a passport
+     detection satisfies uk-gdpr's uk_passport as well. The licence pattern does not match
+     the UK's sixteen-character licence, so it satisfies drivers_licence only. *)
+  if(str.eq(k;"au_crn")){ <@("crn") }el{};
+  if(str.eq(k;"passport")){ <@("passport";"uk_passport") }el{};
+  if(str.eq(k;"driver_licence")){ <@("drivers_licence") }el{};
+  if(str.eq(k;"au_super_member")){ <@("super_member";"financial") }el{};
+  (* RG1.7a. The UK and Singapore identifiers the uk-gdpr and sg-pdpa presets block. A
+     GB driver number is a driver licence number too. *)
+  if(str.eq(k;"uk_nhs_number")){ <@("nhs_number") }el{};
+  if(str.eq(k;"uk_nino")){ <@("nino";"national_id") }el{};
+  if(str.eq(k;"uk_sort_code")){ <@("sort_code";"financial") }el{};
+  if(str.eq(k;"uk_driving_licence")){ <@("uk_driving_licence";"drivers_licence") }el{};
+  if(str.eq(k;"sg_nric")){ <@("nric";"national_id") }el{};
+  (* The sidecar reports an account number as FINANCIAL, so FINANCIAL satisfies a
+     bank_account block as well as a financial one. *)
+  if(str.eq(k;"financial")){ <@("financial";"bank_account") }el{};
+  if(str.eq(k;"person") || str.eq(k;"name")){ <@("name") }el{};
+  if(str.eq(k;"address") || str.eq(k;"location")){ <@("address") }el{};
+  (* A date may be a date of birth. *)
+  if(str.eq(k;"date")){ <@("dob") }el{};
+  if(str.eq(k;"medical")){ <@("health") }el{};
+  if(str.eq(k;"organization")){ <@("organisation") }el{};
+  <@()
+};
+
+f=contains(list:@str;want:str):bool{
+  let found=mut.false;
+  lp(let i=0;i<list.len;i=i+1){
+    if(str.eq(list.get(i);want)){ found=true }el{}
+  };
+  <found
+};
+
+(* Does a detection of type dtype hit a preset's blocked list? The one test an enforcing
+   caller makes; nothing compares a preset name with a detector name anywhere else. *)
+f=blocks(blocked:@str;dtype:str):bool{
+  let mine=presettypes(dtype);
+  let hit=mut.false;
+  lp(let i=0;i<mine.len;i=i+1){
+    if(contains(blocked;mine.get(i))){ hit=true }el{}
+  };
+  <hit
+};
+
+(* The layers whose reported types satisfy preset type ptype, as "layer:type" items, comma
+   separated; "" when none does. *)
+f=emitters(ptype:str):str{
+  let out=mut."";
+  let ids=layerids();
+  lp(let l=0;l<ids.len;l=l+1){
+    let layer=ids.get(l);
+    let types=layertypes(layer);
+    lp(let i=0;i<types.len;i=i+1){
+      let dtype=types.get(i);
+      if(contains(presettypes(dtype);ptype)){
+        if(str.len(out)>0){ out=str.concat(out;",") }el{};
+        out="\(out)\(layer):\(dtype)"
+      }el{}
+    }
+  };
+  <out
+};
+
+f=emitted(ptype:str):bool{
+  <str.len(emitters(ptype))>0
+};
+
+(* Does the regex layer, the one layer every request runs, satisfy ptype? *)
+f=regexemits(ptype:str):bool{
+  let types=regextypes();
+  let hit=mut.false;
+  lp(let i=0;i<types.len;i=i+1){
+    if(contains(presettypes(types.get(i));ptype)){ hit=true }el{}
+  };
+  <hit
+};
+
+(* Every type a registered preset names that NO layer emits. Each is a block or an
+   anonymisation rule that cannot fire, declared so the tests print it rather than letting
+   it pass unseen.
+
+   RG1.7a gave crn, passport (and uk_passport), drivers_licence and super_member
+   context-gated regex detectors. What stays, and why:
+     biometric and the special categories (genetic, racial, political, religion,
+     sexual_orientation, trade_union, criminal), with inferred, emotion,
+     protected_class and social_scoring: these are what a text is ABOUT, not a string
+     in it. No pattern can find "a statement of someone's religion"; a keyword list
+     would flag every mention of a church or a union and still miss the paraphrase,
+     and calling that detection would be a claim loke cannot back. They need a model
+     layer that labels them, measured on labelled corpus cases; none does yet (the NER
+     prompt asks for six labels, none of these).
+     insurance, medical_record, zip, geolocation: no format common enough to match.
+   nhs_number, nino, sort_code, uk_driving_licence and nric left this list when they were
+   given regex detectors (RG1.7a, 2026-10-01). *)
+f=undetected():@str{
+  <@(
+    "biometric";"genetic";"racial";"political";"religion";"sexual_orientation";"trade_union";
+    "criminal";"inferred";"emotion";"protected_class";"social_scoring";
+    "insurance";"medical_record";"zip";"geolocation"
+  )
+};
+
+f=isundetected(ptype:str):bool{
+  <contains(undetected();ptype)
+};
+
+(* The names in a preset's list that are neither emitted by some layer nor declared
+   undetected: a misspelling, or a type added to a preset with no thought for detection.
+   Empty is the only acceptable answer. *)
+f=unknownnames(names:@str):@str{
+  let out=mut.@();
+  lp(let i=0;i<names.len;i=i+1){
+    let n=names.get(i);
+    if(!emitted(n) && !isundetected(n)){ out=out.push(n) }el{}
+  };
+  <out
+};

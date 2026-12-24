@@ -1,0 +1,164 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=moke.finance.xlsximport;
+i=str:std.str;
+i=x:std.xlsx;
+i=ft:moke.finance.types;
+i=mp:moke.finance.mapping;
+i=mn:moke.finance.money;
+
+(* MK21.3a - read a bank statement saved as an XLSX workbook into cells, through the SAME
+   mapping step as the CSV import (MK21.3): readxlsx proposes a $columnmapping, unconfirmed,
+   and moke.finance.mapping.applymapping fills the named fields once the user confirms it.
+
+   The workbook is read by std.xlsx, which reads the archive through std.zip with its caps.
+   std.xlsx does the three things a hand-rolled reader gets wrong (spreadsheet-export.xlsx
+   carries all three): text cells resolved from the shared-string pool, date serials typed by
+   styles.xml and rendered ISO (with the 1900 leap-year rule), and sparse rows and columns
+   placed by their own reference into a rectangle, so a mostly-empty Reference column cannot
+   shift the Amount column left.
+
+   A statement workbook carries title rows above its header, so the header is the first row
+   whose names map a date and an amount (one signed column, or debit and credit). Rows above
+   it are searched for the statement's own "Opening balance" and "Closing balance", taken as
+   the next number to the right of the label, for MK21.5's reconciliation. Rows below it with
+   no cell filled in are skipped; every other row becomes a $rawrow whose cells are the
+   resolved values (path "xlsx", confidence 1.0, located by sheet, row and column). A formula
+   cell gives its cached value.
+
+   A date cell's text is the ISO date std.xlsx resolved; a date typed as TEXT stays as written,
+   and the proposed pattern is decided by those text dates alone (mapping.guessdateformat).
+
+   Session-only: the bytes come from the caller and nothing is written, logged or sent. An
+   error names the kind of failure, never a cell's value. *)
+
+f=failed(file:str;why:str):$importresult{
+  <$importresult{file:file;filekind:"xlsx";ok:false;error:why;mapping:ft.emptymapping();rows:@();rejected:@();opening:ft.nobalance();closing:ft.nobalance()}
+};
+
+(* The class of failure only: the message std.zip or std.xlsx attaches may quote a part name,
+   which is harmless, but a class is all the user needs and it can carry nothing else. *)
+f=errkind(e:$xlsxerr):str{
+  <mt e {
+    $badworkbook:m "the file is not a readable workbook";
+    $badpart:m "a part of the workbook is missing or malformed";
+    $nosheet:m "the workbook has no such sheet";
+    $toolarge:m "the workbook is larger than an import allows";
+    $io:m "the workbook could not be read"
+  }
+};
+
+f=cellloc(file:str;sheet:str;row:i64;col:i64):$sourceloc{
+  <$sourceloc{file:file;filekind:"xlsx";sheet:sheet;page:0;line:row;column:col;x:0.0;y:0.0;w:0.0;h:0.0}
+};
+
+f=texts(row:@$xlsxcell):@str{
+  let out=mut.@();
+  lp(let c=0;c<row.len;c=c+1){
+    out=out.push(row.get(c).value)
+  };
+  <out
+};
+
+f=filled(row:@$xlsxcell):bool{
+  let any=mut.false;
+  lp(let c=0;c<row.len;c=c+1){
+    if(str.trim(row.get(c).value).len>0){
+      any=true
+    }el{}
+  };
+  <any
+};
+
+f=isheader(row:@$xlsxcell):bool{
+  let nm=mp.namemapping(texts(row));
+  <nm.date>=0 && nm.amountstyle.len>0
+};
+
+(* The figure to the right of a cell whose text contains label, in the rows above the header. One
+   that is not a whole number of cents is not found, with its text kept: the search never goes on
+   to the next figure, which belongs to another label. *)
+f=stated(file:str;sheet:str;rows:@(@$xlsxcell);upto:i64;label:str):$statedbalance{
+  lp(let r=0;r<upto;r=r+1){
+    let row=rows.get(r);
+    lp(let c=0;c<row.len;c=c+1){
+      if(str.contains(mp.lc(row.get(c).value);label)){
+        lp(let k=c+1;k<row.len;k=k+1){
+          let cell=row.get(k);
+          let v=mn.read(cell.value);
+          if(v.number){
+            <$statedbalance{found:v.ok;cents:v.cents;raw:ft.exactfield(cell.value;"xlsx";cellloc(file;sheet;cell.row;cell.col))}
+          }el{}
+        }
+      }el{}
+    }
+  };
+  <ft.nobalance()
+};
+
+f=cellsof(file:str;sheet:str;row:@$xlsxcell):@$rawfield{
+  let out=mut.@();
+  lp(let c=0;c<row.len;c=c+1){
+    let cell=row.get(c);
+    out=out.push(ft.exactfield(cell.value;"xlsx";cellloc(file;sheet;cell.row;cell.col)))
+  };
+  <out
+};
+
+f=fromrows(file:str;sheet:str;rows:@(@$xlsxcell)):$importresult{
+  let h=mut.0-1;
+  lp(let r=0;r<rows.len && h<0;r=r+1){
+    if(isheader(rows.get(r))){
+      h=r
+    }el{}
+  };
+  if(h<0){
+    <failed(file;"no row names a date and an amount column")
+  }el{};
+  let hrow=rows.get(h);
+  let out=mut.@();
+  let samples=mut.@();
+  lp(let r=h+1;r<rows.len;r=r+1){
+    let row=rows.get(r);
+    if(filled(row)){
+      out=out.push($rawrow{loc:cellloc(file;sheet;row.get(0).row;0);cells:cellsof(file;sheet;row);date:ft.absentfield();description:ft.absentfield();amount:ft.absentfield();debit:ft.absentfield();credit:ft.absentfield();balance:ft.absentfield();currency:ft.absentfield()});
+      samples=samples.push(texts(row))
+    }el{}
+  };
+  if(out.len==0){
+    <failed(file;"the sheet has a header but no rows to import")
+  }el{};
+  <$importresult{file:file;filekind:"xlsx";ok:true;error:"";mapping:mp.proposemapping(texts(hrow);samples;hrow.get(0).row);rows:out;rejected:@();opening:stated(file;sheet;rows;h;"opening balance");closing:stated(file;sheet;rows;h;"closing balance")}
+};
+
+f=fromsheet(file:str;b:$xlsxbook;sheet:str):$importresult{
+  <mt x.rows(b;sheet) {
+    $ok:rows fromrows(file;sheet;rows);
+    $err:e failed(file;errkind(e))
+  }
+};
+
+f=frombook(file:str;b:$xlsxbook;sheet:str):$importresult{
+  let names=x.sheets(b);
+  let res=mut.failed(file;"the workbook has no sheets");
+  if(sheet.len>0){
+    res=fromsheet(file;b;sheet)
+  }el if(names.len>0){
+    res=fromsheet(file;b;names.get(0))
+  }el{};
+  x.close(b);
+  <res
+};
+
+(* Read one sheet of a workbook held in memory; sheet "" means the first tab. file is the
+   name shown to the user and recorded in every location; it is not opened. *)
+f=readxlsx(file:str;data:@(byte);sheet:str):$importresult{
+  if(data.len==0){
+    <failed(file;"the file is empty")
+  }el{};
+  <mt x.open(data) {
+    $ok:b frombook(file;b;sheet);
+    $err:e failed(file;errkind(e))
+  }
+};

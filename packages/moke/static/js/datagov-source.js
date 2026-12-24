@@ -5,8 +5,9 @@
  * Search datasets, filter by format/organisation/tags, download CSV data,
  * and auto-configure API connections.
  *
- * All network requests go through the loke proxy to avoid CORS issues.
- * No external dependencies.
+ * All network requests go through moke's own /api/proxy (moke-proxy.js),
+ * which fetches only hosts on the operator's allowlist (MOKE_PROXY_ALLOW).
+ * Mounted on the Connections page (MK19.8). No external dependencies.
  */
 (function () {
   'use strict';
@@ -15,7 +16,11 @@
   // Constants
   // ---------------------------------------------------------------------------
 
-  var BASE_URL = 'https://data.gov.au/api/3/action';
+  // Verified 2026-09-19: the CKAN base is /data/api/3/action. The previous
+  // value, /api/3/action, returns 404 with an HTML body — so every search
+  // through this module failed. It was never noticed because the module was not
+  // mounted by any page until MK19.8; test-moke-connections.js pins the base.
+  var BASE_URL = 'https://data.gov.au/data/api/3/action';
 
   /**
    * Pre-populated suggested datasets for quick access.
@@ -51,64 +56,35 @@
   // ---------------------------------------------------------------------------
 
   /**
-   * Resolve the loke proxy URL. Falls back to current origin if LOKE_URL is
-   * not set on the window.
+   * moke's proxy (MK19.9, moke-proxy.js). These used to post to
+   * an /api/proxy on loke's port with the target in a custom header: loke has
+   * no such endpoint, so every call failed. moke's own /api/proxy decides what
+   * may be fetched; a host the operator has not allowlisted is refused, and the
+   * reason reaches the caller as the Error's message.
    */
-  function proxyUrl() {
-    var base = (window.LOKE_URL || '') || '';
-    return base.replace(/\/+$/, '') + '/api/proxy';
+  function mokeProxy() {
+    if (!window.MokeProxy) throw new Error('moke-proxy.js is not loaded on this page');
+    return window.MokeProxy;
   }
 
   /**
-   * Make a GET request through the loke proxy.
+   * GET a JSON document through moke's proxy.
    *
    * @param {string} targetUrl - The upstream URL to fetch.
    * @returns {Promise<*>} Parsed JSON response body.
    */
   async function proxyGet(targetUrl) {
-    var response = await fetch(proxyUrl(), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-        'X-Loke-Target': targetUrl,
-        'X-Loke-Method': 'GET'
-      },
-      body: JSON.stringify({ _proxyMethod: 'GET' })
-    });
-
-    if (!response.ok) {
-      var errText = await response.text();
-      throw new Error('Proxy request failed (' + response.status + '): ' + errText);
-    }
-
-    return response.json();
+    return mokeProxy().json({ url: targetUrl, method: 'GET', headers: { 'Accept': 'application/json' } });
   }
 
   /**
-   * Fetch raw text content through the loke proxy.
+   * GET raw text through moke's proxy.
    *
    * @param {string} targetUrl - The upstream URL to fetch.
    * @returns {Promise<string>} Response body as text.
    */
   async function proxyGetText(targetUrl) {
-    var response = await fetch(proxyUrl(), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'text/csv, text/plain, */*',
-        'X-Loke-Target': targetUrl,
-        'X-Loke-Method': 'GET'
-      },
-      body: JSON.stringify({ _proxyMethod: 'GET' })
-    });
-
-    if (!response.ok) {
-      var errText = await response.text();
-      throw new Error('Proxy request failed (' + response.status + '): ' + errText);
-    }
-
-    return response.text();
+    return mokeProxy().text({ url: targetUrl, method: 'GET', headers: { 'Accept': 'text/csv, text/plain, */*' } });
   }
 
   /**
@@ -918,7 +894,19 @@
         btn.textContent = 'Error';
         btn.style.borderColor = '#e57373';
         btn.style.color = '#e57373';
-        console.error('[MokeDataGov] CSV download error:', err);
+        // MK19.8: say why. A host nobody allowlisted is refused by moke's
+        // proxy, and "Error" alone would read as a fault in the data.
+        var holder = btn.parentNode;
+        var prior = holder && holder.querySelector('.datagov-csv-error');
+        if (prior) prior.remove();
+        if (holder) {
+          var note = document.createElement('div');
+          note.className = 'datagov-csv-error';
+          note.setAttribute('role', 'alert');
+          note.style.cssText = 'flex-basis:100%;color:#e57373;font-size:12px;margin-top:4px;';
+          note.textContent = 'Could not download: ' + err.message;
+          holder.appendChild(note);
+        }
 
         // Reset after delay
         setTimeout(function () {

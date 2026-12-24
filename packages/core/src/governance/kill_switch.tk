@@ -1,13 +1,16 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.governance.killswitch;
 
-i=t:shared.types;
-i=db:core.storage.db;
 i=set:core.storage.settings;
+i=au:core.storage.audit;
+i=db:std.db;
 i=str:std.str;
 i=log:shared.log;
+i=t:shared.types;
+i=op:core.privacy.orgpolicy;
+i=kss:core.governance.killswitchscopes;
 
 t=$killswitchstate{
   engaged:bool;
@@ -19,41 +22,32 @@ t=$killswitchstate{
 
 f=settingkey():str{ <"governance.kill_switch.engaged" };
 
+(* Every read takes its default from settings, not from a match arm.
+
+   This function used to read the engaged flag with set.getstr and fall back to "false"
+   in an $err arm. engage() writes that flag with set.setbool, so the row's value_type
+   is "bool", getstr refuses it as a type mismatch — and the $err arm never ran, because
+   toke takes the first arm of a match on X!$err regardless (T-18). The caller bound the
+   error payload as if it were the string, str.eq(...;"true") was false, and an ENGAGED
+   kill switch reported itself DISENGAGED. The control that blocks all LLM traffic did
+   nothing, silently.
+
+   set.get*or applies the default inside settings, on a plain row count, so there is no
+   result for this code to mis-unwrap. *)
 f=loadstate(store:i64):$killswitchstate{
-  let engagedstr=mt set.getstr(store;settingkey()) {
-    $ok:v v;
-    $err:e "false"
-  };
-  let engaged=str.eq(engagedstr;"true");
-  let engagedat=mt set.getint(store;"governance.kill_switch.engaged_at") {
-    $ok:v v;
-    $err:e 0
-  };
-  let engagedby=mt set.getstr(store;"governance.kill_switch.engaged_by") {
-    $ok:v v;
-    $err:e ""
-  };
-  let reason=mt set.getstr(store;"governance.kill_switch.reason") {
-    $ok:v v;
-    $err:e ""
-  };
-  let autoreleaseat=mt set.getint(store;"governance.kill_switch.auto_release_at") {
-    $ok:v v;
-    $err:e 0
-  };
   <$killswitchstate{
-    engaged:engaged;
-    engagedat:engagedat;
-    engagedby:engagedby;
-    reason:reason;
-    autoreleaseat:autoreleaseat
+    engaged:set.getboolor(store;settingkey();false);
+    engagedat:set.getintor(store;"governance.kill_switch.engaged_at";0);
+    engagedby:set.getstror(store;"governance.kill_switch.engaged_by";"");
+    reason:set.getstror(store;"governance.kill_switch.reason";"");
+    autoreleaseat:set.getintor(store;"governance.kill_switch.auto_release_at";0)
   }
 };
 
 f=engage(store:i64;reason:str;autoreleaseminutes:i32):bool{
-  let now=str.nowunix();
+  let now=t.nowi64();
   let autoreleaseat=mut.0; if(autoreleaseminutes > 0 as i32){
-    autoreleaseat=now+(str.toint(str.fromint(autoreleaseminutes))*60)
+    autoreleaseat=now+((mt str.toint(str.fromint(autoreleaseminutes)){$ok:okv okv;$err:errv 0})*60)
   }el{};
   set.setbool(store;settingkey();true;"governance");
   set.setint(store;"governance.kill_switch.engaged_at";now;"governance");
@@ -61,6 +55,7 @@ f=engage(store:i64;reason:str;autoreleaseminutes:i32):bool{
   set.setstr(store;"governance.kill_switch.reason";reason;"governance");
   set.setint(store;"governance.kill_switch.auto_release_at";autoreleaseat;"governance");
   log.warn(str.concat("Kill switch ENGAGED: ";reason);"kill-switch";"system");
+  auditscoped(store;"kill_switch_engaged";"global";"all");
   <true
 };
 
@@ -71,14 +66,14 @@ f=release(store:i64):bool{
   set.setstr(store;"governance.kill_switch.reason";"";"governance");
   set.setint(store;"governance.kill_switch.auto_release_at";0;"governance");
   log.info("Kill switch released";"kill-switch";"system");
+  auditscoped(store;"kill_switch_released";"global";"all");
   <true
 };
 
 f=checkautorelease(store:i64):bool{
   let state=loadstate(store);
   if(state.autoreleaseat > 0){
-    let now=str.nowunix();
-    if(now > state.autoreleaseat){
+    if(t.nowi64() > state.autoreleaseat){
       release(store);
       <true
     }el{
@@ -91,8 +86,528 @@ f=checkautorelease(store:i64):bool{
 
 f=isengaged(store:i64):bool{
   checkautorelease(store);
-  let state=loadstate(store);
-  <state.engaged
+  <loadstate(store).engaged
+};
+
+(* ── T10.1 / G1.6: per-provider scope ─────────────────────────────────────────────
+   One persisted flag per provider, beside the global one. A provider is blocked when the
+   global switch is engaged OR its own flag is. A global or provider flag that cannot be
+   read blocks, in blockedscope (G1.6, 2026-10-01); before, both defaulted to "not
+   engaged" on a read error. *)
+f=providers():@str{
+  <kss.providers()
+};
+
+f=providerkey(provider:str):str{
+  <str.concat("governance.kill_switch.provider.";provider)
+};
+
+f=isknownprovider(provider:str):bool{
+  let all=providers();
+  let found=mut.false;
+  lp(let i=0;i<all.len;i=i+1){
+    if(str.eq(all.get(i);provider)){ found=true }el{}
+  };
+  <found
+};
+
+(* G1.6a. The names of the provider `provider` is: ollama and local are two names for the one
+   Ollama server, so a switch on either is a switch on both, here and in the organisation
+   policy. Any other provider has its own name only. *)
+f=providernames(provider:str):@str{
+  if(str.eq(provider;"ollama") || str.eq(provider;"local")){ <@("ollama";"local") }el{};
+  <@(provider)
+};
+
+(* Whether the provider is switched off under any of its names, for a status display: a flag
+   that cannot be read is off. *)
+f=providerengaged(store:i64;provider:str):bool{
+  let names=providernames(provider);
+  let on=mut.false;
+  lp(let i=0;i<names.len;i=i+1){
+    if(set.getboolor(store;providerkey(names.get(i));false)){ on=true }el{}
+  };
+  <on
+};
+
+(* The same for a gate: a flag that cannot be read is engaged. *)
+f=providerblocked(provider:str):bool{
+  let names=providernames(provider);
+  let on=mut.false;
+  lp(let i=0;i<names.len;i=i+1){
+    if(flagfailclosed(providerkey(names.get(i)))){ on=true }el{}
+  };
+  <on
+};
+
+(* Refuses a provider name it does not know, so a typo cannot leave the real provider open
+   while reporting it blocked. Success is the flag reading back as set. *)
+f=engageprovider(store:i64;provider:str;reason:str):bool{
+  if(store==0 || !isknownprovider(provider)){ <refusechange(store;"provider") }el{};
+  set.setbool(store;providerkey(provider);true;"governance");
+  set.setstr(store;str.concat(providerkey(provider);".reason");reason;"governance");
+  log.warn("Kill switch ENGAGED for provider \(provider): \(reason)";"kill-switch";"system");
+  auditscoped(store;"kill_switch_engaged";"provider";provider);
+  <set.getboolor(store;providerkey(provider);false)
+};
+
+(* Releases the provider under every name it has, with an audit row for each name that was
+   engaged, so neither the switch nor the trail is left showing one of them on. Success is
+   every flag reading back as clear. *)
+f=releaseprovider(store:i64;provider:str):bool{
+  if(store==0 || !isknownprovider(provider)){ <refusechange(store;"provider") }el{};
+  let names=providernames(provider);
+  let ok=mut.true;
+  lp(let i=0;i<names.len;i=i+1){
+    let name:str=names.get(i);
+    let was=set.getboolor(store;providerkey(name);false);
+    set.setbool(store;providerkey(name);false;"governance");
+    set.setstr(store;str.concat(providerkey(name);".reason");"";"governance");
+    if(was || str.eq(name;provider)){
+      log.info(str.concat("Kill switch released for provider ";name);"kill-switch";"system");
+      auditscoped(store;"kill_switch_released";"provider";name)
+    }el{};
+    if(set.getboolor(store;providerkey(name);true)){ ok=false }el{}
+  };
+  <ok
+};
+
+(* ── G1.6: per-use-case and per-agent scope ───────────────────────────────────────
+   One persisted flag per use case and one per agent, beside the global and provider flags
+   and in the same settings table, so a switch survives a restart exactly as they do.
+
+   The use cases are the ones a request path actually passes to isblocked, and no others:
+   "browser-chat" (page.api.pipeline's POST), "cli-ask" (core.router.fallback.dispatchchain,
+   for loke ask), "cli-proxy" (cli.proxy) and "no-custody" (core.nocustody.dispatch.attempt).
+   core.governance.usecases has a
+   registry of other ids, and nothing on a request path consults it, so accepting one of
+   them here would report a use case switched off while nothing refuses it. Agent ids are
+   user-defined, so an agent id is checked for shape only: 1 to 64 characters of
+   [A-Za-z0-9._-], the form core.agents.templates uses.
+
+   Fail closed, as the global switch does. With no store every scope is blocked. A scoped
+   flag whose read FAILS (the settings table cannot be queried) reads as engaged, which
+   set.getboolor cannot do: it returns its default on an error, and the default for "is
+   this switched off" is false. A flag with no row is not engaged. *)
+f=usecases():@str{
+  <kss.usecases()
+};
+
+f=usecasekey(usecase:str):str{
+  <"governance.kill_switch.use_case.\(usecase)"
+};
+
+f=agentprefix():str{ <"governance.kill_switch.agent." };
+
+f=agentkey(agentid:str):str{
+  <"\(agentprefix())\(agentid)"
+};
+
+f=isknownusecase(usecase:str):bool{
+  let all=usecases();
+  let found=mut.false;
+  lp(let i=0;i<all.len;i=i+1){
+    if(str.eq(all.get(i);usecase)){ found=true }el{}
+  };
+  <found
+};
+
+f=agentchar(c:i64):bool{
+  <(c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==45 || c==46 || c==95
+};
+
+f=agentidvalid(agentid:str):bool{
+  let n=str.len(agentid);
+  if(n==0 || n>64){ <false }el{};
+  let ok=mut.true;
+  lp(let i=0;i<n;i=i+1){
+    if(agentchar(str.charat(agentid;i))==false){ ok=false }el{}
+  };
+  <ok
+};
+
+(* A flag read that fails is an engaged flag. db.many's error side is std's, not a user
+   sum, so its $err arm does run (T-18 is about user sums); set.getboolor relies on the same. *)
+f=flagfailclosed(key:str):bool{
+  <mt db.many("SELECT value,value_type FROM settings WHERE key=?";@(key)) {
+    $ok:rows set.boolrowsor(rows;false);
+    $err:e true
+  }
+};
+
+(* ── G1.6, 2026-12-23: the organisation's kill switch, delivered in a policy file ──────
+   core.privacy.orgpolicy's loke.policy.json (~/.loke, deployed for example by MDM) may carry
+   a `kill_switch` object: "global", "providers", "use_cases". It is read here on every check,
+   beside the settings flags and never written into them, so a local `loke kill-switch off`
+   (release, releaseprovider, releaseusecase) does not release it: only changing or removing
+   the file does. Fail closed: a policy file that cannot be applied refuses every send and
+   agent run (its switch is unknown), as the privacy pipeline refuses every run while it
+   stands; see globalblocked for the one read that leaves it to the pipeline.
+   A policy with enforced: false switches nothing off. There is no agent scope in the policy.
+
+   Nothing is fetched: remote policy delivery is a product decision not yet taken
+   (core.policy.loader). The file sits in the user's own loke directory, so, like the rest of
+   the organisation policy, it is not tamper-proof against the user.
+
+   Audited as policy-sourced engagements. Each check compares the policy's entries with the
+   ones last seen (a settings row), and each entry that appeared writes kill_switch_engaged,
+   each that went kill_switch_released, with the scope "policy_<scope>" in correlation_id
+   ("policy_global:all", "policy_provider:openai", "policy_use_case:cli-ask",
+   "policy_global:unreadable"). *)
+f=policyseenkey():str{ <"governance.kill_switch.policy_seen" };
+
+f=listed(items:@str;item:str):bool{
+  let found=mut.false;
+  lp(let i=0;i<items.len;i=i+1){
+    if(str.eq(items.get(i);item)){ found=true }el{}
+  };
+  <found
+};
+
+f=auditpolicyentry(store:i64;eventtype:str;entry:str):bool{
+  let parts=str.split(entry;":");
+  if(parts.len<2){ <false }el{};
+  <auditscoped(store;eventtype;"policy_\(parts.get(0))";parts.get(1))
+};
+
+(* Audit what changed in the policy's entries since the last check, and remember them. *)
+f=syncpolicy(store:i64;entries:@str):bool{
+  let now=str.join(",";entries);
+  let before=set.getstror(store;policyseenkey();"");
+  if(str.eq(now;before)){ <true }el{};
+  let old=mut.@();
+  if(str.len(before)>0){ old=str.split(before;",") }el{};
+  lp(let i=0;i<entries.len;i=i+1){
+    if(!listed(old;entries.get(i))){ auditpolicyentry(store;"kill_switch_engaged";entries.get(i)) }el{}
+  };
+  lp(let j=0;j<old.len;j=j+1){
+    if(!listed(entries;old.get(j))){ auditpolicyentry(store;"kill_switch_released";old.get(j)) }el{}
+  };
+  set.setstr(store;policyseenkey();now;"governance");
+  <true
+};
+
+(* The organisation policy's kill switch entries now (orgpolicy.killswitchentries), audited
+   against the last check when there is a store to audit in. *)
+f=policyentries(store:i64):@str{
+  let entries=op.killswitchentries(op.load(op.policypath()));
+  if(store!=0){ syncpolicy(store;entries) }el{};
+  <entries
+};
+
+(* Whether the policy switches the provider off under any of its names (G1.6a). *)
+f=policyprovider(entries:@str;provider:str):bool{
+  let names=providernames(provider);
+  let on=mut.false;
+  lp(let i=0;i<names.len;i=i+1){
+    if(listed(entries;"provider:\(names.get(i))")){ on=true }el{}
+  };
+  <on
+};
+
+(* Which of the policy's switches blocks this request, or "": "policy_unreadable",
+   "policy_global", "policy_provider" or "policy_use_case". *)
+f=policyscope(entries:@str;provider:str;usecase:str):str{
+  if(listed(entries;"global:unreadable")){ <"policy_unreadable" }el{};
+  if(listed(entries;"global:all")){ <"policy_global" }el{};
+  if(policyprovider(entries;provider)){ <"policy_provider" }el{};
+  if(listed(entries;"use_case:\(usecase)")){ <"policy_use_case" }el{};
+  <""
+};
+
+f=policyglobal(entries:@str):bool{
+  <listed(entries;"global:all") || listed(entries;"global:unreadable")
+};
+
+(* Whether the policy still switches off what a local release of scope ("global",
+   "provider", "use_case", "agent") and target has just released: for `loke kill-switch off`
+   to say that the release does not lift it. *)
+f=policyholds(scope:str;target:str):bool{
+  let entries=op.killswitchentries(op.load(op.policypath()));
+  if(policyglobal(entries)){ <true }el{};
+  if(str.eq(scope;"provider")){ <policyprovider(entries;target) }el{};
+  <listed(entries;"\(scope):\(target)")
+};
+
+(* The local global flag read for a gate: engaged, or not readable. *)
+f=localglobalblocked(store:i64):bool{
+  <isengaged(store) || flagfailclosed(settingkey())
+};
+
+(* G1.6. The global switch read for a request path: engaged, or not readable, locally, or
+   engaged by the organisation policy. isengaged answers "not engaged" when the settings
+   table cannot be read (set.getboolor's default), which is right for a status display and
+   wrong for a gate.
+
+   A policy file that cannot be applied is NOT read as engaged here, only in blockedscope
+   (every send) and isagentblocked. This is the guard page.api.pipeline asks ahead of the
+   scan, and on that path the privacy pipeline already refuses every run under such a file
+   with its fault named (F3b.8: 503, "organisation policy loke.policy.json cannot be
+   applied: ..."); answering the guard's bare 403 first would hide the fault. Nothing is
+   sent either way: the run is refused, and every hop asks blockedscope. *)
+f=globalblocked(store:i64):bool{
+  if(store==0){ <true }el{};
+  if(listed(policyentries(store);"global:all")){ <true }el{};
+  <localglobalblocked(store)
+};
+
+(* One audit_log row per change of a scoped switch and per refusal it causes where the
+   caller has no audit row of its own. The scope and its target are in correlation_id
+   ("use_case:browser-chat", "agent:daily-digest"), and the use case or provider in its own
+   column where there is one. A failed write is logged and does not undo the switch: an
+   engaged switch that could not be audited still blocks. *)
+f=auditscoped(store:i64;eventtype:str;scope:str;target:str):bool{
+  if(store==0){ <false }el{};
+  let ucol=mut.""; if(str.eq(scope;"use_case") || str.eq(scope;"policy_use_case")){ ucol=target }el{};
+  let pcol=mut.""; if(str.eq(scope;"provider") || str.eq(scope;"policy_provider")){ pcol=target }el{};
+  let ok=au.insertevent(store;$auditevent{eventtype:eventtype;usecase:ucol;modelid:"";provider:pcol;sensitivity:"";risktier:"";tokensin:0 as u32;tokensout:0 as u32;costusd:0.0;durationms:0 as u32;correlationid:"\(scope):\(target)"});
+  if(ok){}el{
+    log.error("kill switch: the audit row for \(eventtype) \(scope):\(target) could not be written";"kill-switch";"system")
+  };
+  <ok
+};
+
+(* GA5.32 - three event types, one meaning each. Before, recordrefusal wrote
+   kill_switch_refused for every caller with the correlation id `<scope>:<target>`, so one
+   name covered a browser request the use-case gate stopped (`use_case:browser-chat`) and
+   an agent run the executor refused (`agent:<id>`); core.governance.reportengine read the
+   colon as "a refused switch change", but nothing had ever audited a refused change, so the
+   colon dropped real refused requests from the compliance summary. Now:
+
+     kill_switch_refused         a REQUEST the switch stopped, keyed on the request's own
+                                 id, as page.api.pipeline's per-hop refusals always were
+                                 (recordevent). recordrefusedrequest is the gate's writer.
+     kill_switch_agent_refused   an agent run the switch stopped (core.agents.executor). No
+                                 request reaches a model, so no report counts it as one.
+     kill_switch_change_refused  a change to the switch that was refused: an unknown use
+                                 case or provider, a malformed agent id. Only the scope is
+                                 recorded (`<scope>:unrecognised`), never the target: it is
+                                 whatever the operator typed, and the trail keeps no free
+                                 text.
+
+   Rows written before GA5.32 keep their spelling: the trail is append-only and each row's
+   hash covers its event type. reportengine reads them by the convention they were
+   written under. *)
+f=auditplain(store:i64;eventtype:str;usecase:str;correlationid:str):bool{
+  if(store==0){ <false }el{};
+  let ok=au.insertevent(store;$auditevent{eventtype:eventtype;usecase:usecase;modelid:"";provider:"";sensitivity:"";risktier:"";tokensin:0 as u32;tokensout:0 as u32;costusd:0.0;durationms:0 as u32;correlationid:correlationid});
+  if(ok){}el{
+    log.error("kill switch: the audit row for \(eventtype) could not be written";"kill-switch";"system")
+  };
+  <ok
+};
+
+f=recordrefusedrequest(store:i64;usecase:str;requestid:str):bool{
+  <auditplain(store;"kill_switch_refused";usecase;requestid)
+};
+
+f=recordrefusedagent(store:i64;agentid:str):bool{
+  <auditscoped(store;"kill_switch_agent_refused";"agent";agentid)
+};
+
+f=recordrefusedchange(store:i64;scope:str):bool{
+  <auditplain(store;"kill_switch_change_refused";"";"\(scope):unrecognised")
+};
+
+(* A refused change is audited when there is a store to audit it in, and is still false. *)
+f=refusechange(store:i64;scope:str):bool{
+  if(store!=0){ recordrefusedchange(store;scope) }el{};
+  <false
+};
+
+f=engageusecase(store:i64;usecase:str;reason:str):bool{
+  if(store==0 || !isknownusecase(usecase)){ <refusechange(store;"use_case") }el{};
+  set.setbool(store;usecasekey(usecase);true;"governance");
+  set.setstr(store;"\(usecasekey(usecase)).reason";reason;"governance");
+  log.warn("Kill switch ENGAGED for use case \(usecase): \(reason)";"kill-switch";"system");
+  auditscoped(store;"kill_switch_engaged";"use_case";usecase);
+  <set.getboolor(store;usecasekey(usecase);false)
+};
+
+f=releaseusecase(store:i64;usecase:str):bool{
+  if(store==0 || !isknownusecase(usecase)){ <refusechange(store;"use_case") }el{};
+  set.setbool(store;usecasekey(usecase);false;"governance");
+  set.setstr(store;"\(usecasekey(usecase)).reason";"";"governance");
+  log.info("Kill switch released for use case \(usecase)";"kill-switch";"system");
+  auditscoped(store;"kill_switch_released";"use_case";usecase);
+  <!set.getboolor(store;usecasekey(usecase);true)
+};
+
+f=engageagent(store:i64;agentid:str;reason:str):bool{
+  if(store==0 || !agentidvalid(agentid)){ <refusechange(store;"agent") }el{};
+  set.setbool(store;agentkey(agentid);true;"governance");
+  set.setstr(store;"\(agentkey(agentid)).reason";reason;"governance");
+  log.warn("Kill switch ENGAGED for agent \(agentid): \(reason)";"kill-switch";"system");
+  auditscoped(store;"kill_switch_engaged";"agent";agentid);
+  <set.getboolor(store;agentkey(agentid);false)
+};
+
+f=releaseagent(store:i64;agentid:str):bool{
+  if(store==0 || !agentidvalid(agentid)){ <refusechange(store;"agent") }el{};
+  set.setbool(store;agentkey(agentid);false;"governance");
+  set.setstr(store;"\(agentkey(agentid)).reason";"";"governance");
+  log.info("Kill switch released for agent \(agentid)";"kill-switch";"system");
+  auditscoped(store;"kill_switch_released";"agent";agentid);
+  <!set.getboolor(store;agentkey(agentid);true)
+};
+
+f=isusecaseblocked(store:i64;usecase:str):bool{
+  if(store==0){ <true }el{};
+  if(listed(policyentries(store);"use_case:\(usecase)")){ <true }el{};
+  <flagfailclosed(usecasekey(usecase))
+};
+
+(* An agent is blocked by the global switch or by its own flag. An id that is not a valid
+   agent id cannot have been switched off or released, and is refused with the rest. *)
+f=isagentblocked(store:i64;agentid:str):bool{
+  if(store==0 || !agentidvalid(agentid)){ <true }el{};
+  if(isengaged(store) || policyglobal(policyentries(store))){ <true }el{};
+  <flagfailclosed(agentkey(agentid))
+};
+
+(* Which switch blocks this request, or "" when none does: "store" (no store, fail
+   closed), one of the organisation policy's (policyscope, G1.6 2026-12-23), "global",
+   "provider" or "use_case", in that order.
+
+   G1.6, 2026-10-01. The global and provider flags are read fail closed here, as the scoped
+   ones always were. isengaged and the provider read went through set.getboolor, whose
+   default on a READ ERROR is "not engaged", so with the settings table unreadable every
+   request path that asks isblocked (loke ask, the proxy, the browser hops, the no-custody
+   dispatch) read the switch as off. isengaged is still asked first, for its auto-release. *)
+f=blockedscope(store:i64;provider:str;usecase:str):str{
+  if(store==0){ <"store" }el{};
+  let fromorg=policyscope(policyentries(store);provider;usecase);
+  if(str.len(fromorg)>0){ <fromorg }el{};
+  if(localglobalblocked(store)){ <"global" }el{};
+  if(providerblocked(provider)){ <"provider" }el{};
+  if(isusecaseblocked(store;usecase)){ <"use_case" }el{};
+  <""
+};
+
+(* The global switch, the provider's flag or the use case's flag. *)
+f=isblocked(store:i64;provider:str;usecase:str):bool{
+  <str.len(blockedscope(store;provider;usecase))>0
+};
+
+f=keysof(rows:@$dbrow):@str{
+  let out=mut.@();
+  lp(let i=0;i<rows.len;i=i+1){
+    out=out.push(db.rowstr(rows.get(i);"key"))
+  };
+  <out
+};
+
+(* The agent a settings key switches off, or "" for any other key (".reason" rows). *)
+f=agentfromkey(key:str):str{
+  if(!str.startswith(key;agentprefix())){ <"" }el{};
+  let rest=str.trimprefix(key;agentprefix());
+  if(!agentidvalid(rest) || str.contains(rest;".reason")){ <"" }el{};
+  <rest
+};
+
+f=agentidsof(store:i64;keys:@str):@str{
+  let out=mut.@();
+  lp(let i=0;i<keys.len;i=i+1){
+    let a=agentfromkey(keys.get(i));
+    if(str.len(a)>0 && set.getboolor(store;agentkey(a);false)){ out=out.push(a) }el{}
+  };
+  <out
+};
+
+f=blockedagents(store:i64):@str{
+  if(store==0){ <@() }el{};
+  <mt db.many("SELECT key FROM settings WHERE key LIKE 'governance.kill_switch.agent.%' ORDER BY key";@()) {
+    $ok:rows agentidsof(store;keysof(rows));
+    $err:e @()
+  }
+};
+
+(* Every active entry: "global" when the global switch is engaged, then each blocked
+   provider by name (both names of the local Ollama server, whichever was switched off),
+   then "use_case:<id>" per blocked use case and "agent:<id>" per blocked agent. The organisation policy's are policyactive's. *)
+f=listactive(store:i64):@str{
+  let out=mut.@();
+  if(isengaged(store)){ out=out.push("global") }el{};
+  let all=providers();
+  lp(let i=0;i<all.len;i=i+1){
+    let p=all.get(i);
+    if(providerengaged(store;p)){ out=out.push(p) }el{}
+  };
+  let ucs=usecases();
+  lp(let j=0;j<ucs.len;j=j+1){
+    let u=ucs.get(j);
+    if(set.getboolor(store;usecasekey(u);false)){ out=out.push(str.concat("use_case:";u)) }el{}
+  };
+  let agents=blockedagents(store);
+  lp(let k=0;k<agents.len;k=k+1){
+    out=out.push(str.concat("agent:";agents.get(k)))
+  };
+  <out
+};
+
+f=policyitem(entry:str):str{ <"policy:\(entry)" };
+
+f=providerentry(name:str):str{ <"provider:\(name)" };
+
+(* A policy entry under each name of the provider it switches off; any other entry alone. *)
+f=entrynames(entry:str):@str{
+  if(!str.startswith(entry;"provider:")){ <@(entry) }el{};
+  <providernames(str.trimprefix(entry;"provider:")).map(&providerentry)
+};
+
+(* G1.6. The organisation policy's switches, as "policy:<scope>:<target>", for
+   `loke kill-switch status` beside listactive. A provider switched off under one of its names
+   is listed under each, as listactive lists it. *)
+f=policyactive(store:i64):@str{
+  let entries=policyentries(store);
+  let out=mut.@();
+  lp(let i=0;i<entries.len;i=i+1){
+    let names=entrynames(entries.get(i));
+    lp(let j=0;j<names.len;j=j+1){
+      let item=policyitem(names.get(j));
+      if(!listed(out;item)){ out=out.push(item) }el{}
+    }
+  };
+  <out
+};
+
+f=fallbackmessage(provider:str):str{
+  if(providernames(provider).len>1){
+    <"\(provider) is switched off by the kill switch, so this request was not sent. ollama and local are one provider, the local Ollama server. An administrator can release it with: loke kill-switch off --provider \(provider)"
+  }el{};
+  <"\(provider) is switched off by the kill switch, so this request was not sent. A local model can still answer, or an administrator can release the switch."
+};
+
+(* The message a refused request is given, naming the switch that refused it. *)
+f=refusalmessage(store:i64;provider:str;usecase:str):str{
+  let scope=blockedscope(store;provider;usecase);
+  let pol=op.filename();
+  if(str.eq(scope;"policy_unreadable")){
+    <"The organisation policy \(pol) cannot be applied, so the kill switch it may carry cannot be read and this request was not sent. The policy file must be corrected or removed."
+  }el{};
+  if(str.eq(scope;"policy_global")){
+    <"The organisation policy \(pol) switches off all AI traffic, so this request was not sent. A local loke kill-switch off does not release it."
+  }el{};
+  if(str.eq(scope;"policy_provider")){
+    <"The organisation policy \(pol) switches off \(provider), so this request was not sent. A local loke kill-switch off does not release it."
+  }el{};
+  if(str.eq(scope;"policy_use_case")){
+    <"The organisation policy \(pol) switches off the \(usecase) use case, so this request was not sent to any model. A local loke kill-switch off does not release it."
+  }el{};
+  if(str.eq(scope;"use_case")){
+    <"The \(usecase) use case is switched off by the kill switch, so this request was not sent to any model. An administrator can release it with: loke kill-switch off --use-case \(usecase)"
+  }el{};
+  if(str.eq(scope;"global")){
+    <"The kill switch is engaged for all AI traffic, so this request was not sent. An administrator can release it with: loke kill-switch off"
+  }el{};
+  if(str.eq(scope;"store")){
+    <"The kill switch could not be read, so this request was not sent: an unreadable switch is treated as engaged."
+  }el{};
+  <fallbackmessage(provider)
+};
+
+f=agentrefusalmessage(agentid:str):str{
+  <"Agent \(agentid) is switched off by the kill switch, so it was not run. An administrator can release it with: loke kill-switch off --agent \(agentid)"
 };
 
 f=formatwidget(state:$killswitchstate):str{
@@ -101,23 +616,11 @@ f=formatwidget(state:$killswitchstate):str{
 ";
     let line2="| Status: ENGAGED               |
 ";
-    let reasonpadded=str.padright(str.concat("| Reason: ";state.reason);36);
-    let line3=str.concat(reasonpadded;"|
+    let line3=str.concat(t.strpad("| Reason: \(state.reason)";36);"|
 ");
     let line4="| All LLM traffic blocked       |
 ";
-    let line5="| [Release]                     |
-";
-    let line6="+-------------------------------+";
-    <str.concat(
-      str.concat(
-        str.concat(
-          str.concat(
-            str.concat(line1;line2);
-            line3);
-          line4);
-        line5);
-      line6)
+    <"\(line1)\(line2)\(line3)\(line4)| [Release]                     |\n+-------------------------------+"
   }el{
     let line1="+-Kill Switch-------------------+
 ";
@@ -126,10 +629,6 @@ f=formatwidget(state:$killswitchstate):str{
     let line3="| [Engage] - stops all traffic  |
 ";
     let line4="+-------------------------------+";
-    <str.concat(
-      str.concat(
-        str.concat(line1;line2);
-        line3);
-      line4)
+    <"\(line1)\(line2)\(line3)\(line4)"
   }
 };

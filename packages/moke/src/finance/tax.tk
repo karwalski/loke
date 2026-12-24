@@ -1,0 +1,503 @@
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
+
+m=moke.finance.tax;
+i=str:std.str;
+i=ft:moke.finance.types;
+i=fc:moke.finance.category;
+i=cf:moke.finance.confidence;
+
+(* MK21.9 - tax preparation support, framed honestly.
+
+   What this does: place each transaction in its Australian financial year (1 July to 30 June,
+   labelled FY2025-26 for the year that starts on 1 July 2025), total the outgoings of the
+   categories the USER chose as candidates, and write a worksheet that shows its working. Every
+   total is an NC1.6 $financefigure whose method names the rows it summed, by their index in the
+   session's $transaction list, and how each row got its category (the rule id, or "set by you").
+
+   What this deliberately does not do: decide that anything is deductible. Which categories are
+   candidates is the user's choice and nothing here has a built-in list of them. The worksheet is
+   labelled as an estimate for the user or their accountant to check, never says an expense is
+   deductible, and produces nothing shaped like a lodgement. The receipt and substantiation
+   requirement is put as a question to the user, not as a statement about their affairs.
+
+   Figures: computed here, locally, in integer cents. No figure comes from a model. A total whose
+   rows are in doubt (a transaction with conflicting category assignments, or one resting on
+   low-confidence extraction by MK21.5's own test that the user has not reviewed) is
+   "unresolved" and carries no value; a
+   candidate with no rows in the year is "no-data".
+
+   The model's only role is explainpayload: a request to describe what a budget category
+   generally covers, carrying the category name and nothing else, and only for the ten default
+   names (a name the user typed may itself be personal). Nothing here sends it; explanationok
+   screens a reply before it may be shown.
+
+   Session-only, like the rest of moke.finance (MK21.2 is undecided): nothing is written to disk
+   or the database, logged or sent. A method carries indexes, counts, category names and the
+   year's own dates, never a merchant, account number, amount or balance. The rendered worksheet
+   shows the totals to the user and lists rows by index only, never by merchant. *)
+
+(* One Australian financial year. startyear is the calendar year in which it begins on 1 July;
+   label is "FY2025-26"; firstdate and lastdate are ISO; span is the words for the heading. *)
+t=$financialyear{
+  startyear:i64;
+  label:str;
+  firstdate:str;
+  lastdate:str;
+  span:str
+};
+
+(* One candidate category's working. outgoings totals its debits (negative cents, as in
+   moke.finance.types) over debitrows; credits (for example a returned purchase) are totalled
+   separately over creditrows and NOT taken off outgoings: whether and how they offset is for the
+   user or their accountant. rowhow says how each debit row got this category, in the same order
+   as debitrows. inquestion lists the rows that make a figure unresolved. *)
+t=$taxline{
+  category:str;
+  outgoings:$financefigure;
+  credits:$financefigure;
+  debitrows:@i64;
+  rowhow:@str;
+  creditrows:@i64;
+  inquestion:@i64
+};
+
+(* The worksheet for one financial year. total is the sum of the candidate lines' outgoings,
+   unresolved if any line is. inyear counts the transactions dated in the year; outsideyear
+   those dated in another year; undated those whose date is not ISO. uncategorised counts the
+   year's transactions with no category; conflicted the year's transactions whose assignments
+   disagree; strayassignments the assignments that point at no transaction. *)
+t=$taxworksheet{
+  year:$financialyear;
+  candidates:@str;
+  lines:@$taxline;
+  total:$financefigure;
+  inyear:i64;
+  outsideyear:i64;
+  undated:i64;
+  uncategorised:i64;
+  conflicted:i64;
+  strayassignments:i64
+};
+
+(* A transaction's category after reading every assignment that names it. conflict is true
+   when two assignments disagree or one is malformed; then category is "" and the transaction is
+   in no total. *)
+t=$txcategory{
+  category:str;
+  how:str;
+  conflict:bool;
+  touched:@str
+};
+
+f=cut(s:str;a:i64;b:i64):str{
+  <mt str.slice(s;a;b){$ok:v v;$err:e ""}
+};
+
+f=pad2(n:i64):str{
+  if(n<10){<"0\(n)"}el{};
+  <"\(n)"
+};
+
+(* The value of a run of ASCII digits, -1 when s is empty or holds anything else. *)
+f=digits(s:str):i64{
+  let n=str.len(s) as i64;
+  if(n==0){<0-1}el{};
+  let v=mut.0;
+  let ok=mut.true;
+  lp(let i=0;i<n;i=i+1){
+    let c=str.charat(s;i);
+    if(c>47 && c<58){v=v*10+(c-48)}el{ok=false}
+  };
+  if(ok){<v}el{<0-1}
+};
+
+(* ── Financial years ─────────────────────────────────────────────────────────────── *)
+
+(* The start year of the Australian financial year an ISO date (YYYY-MM-DD) falls in: a date
+   from 1 July onwards belongs to the year starting that July, a date up to 30 June to the year
+   that started the July before. -1 when the date is not ISO. *)
+f=fystartyear(iso:str):i64{
+  if(str.len(iso)!=10){<0-1}el{};
+  let y=digits(cut(iso;0;4));
+  let mo=digits(cut(iso;5;7));
+  let d=digits(cut(iso;8;10));
+  if(str.charat(iso;4)!=45 || str.charat(iso;7)!=45){<0-1}el{};
+  if(y<1 || mo<1 || mo>12 || d<1 || d>31){<0-1}el{};
+  if(mo>=7){<y}el{};
+  <y-1
+};
+
+f=fylabel(startyear:i64):str{
+  <"FY\(startyear)-\(pad2((startyear+1)%100))"
+};
+
+f=yearof(startyear:i64):$financialyear{
+  let next=startyear+1;
+  <$financialyear{startyear:startyear;label:fylabel(startyear);firstdate:"\(startyear)-07-01";lastdate:"\(next)-06-30";span:"1 July \(startyear) to 30 June \(next)"}
+};
+
+(* The label of the year a date falls in, "" when the date is not ISO. *)
+f=fyfor(iso:str):str{
+  let y=fystartyear(iso);
+  if(y<0){<""}el{};
+  <fylabel(y)
+};
+
+f=hasint(xs:@i64;v:i64):bool{
+  lp(let i=0;i<xs.len;i=i+1){
+    if(xs.get(i)==v){<true}el{}
+  };
+  <false
+};
+
+(* Every financial year the transactions touch, earliest first. Undated transactions add none. *)
+f=yearsof(txs:@$transaction):@i64{
+  let ys=mut.@();
+  lp(let i=0;i<txs.len;i=i+1){
+    let y=fystartyear(txs.get(i).date);
+    if(y>=0 && !hasint(ys;y)){ys=ys.push(y)}el{}
+  };
+  let out=mut.@();
+  let left:@i64=ys;
+  lp(let k=0;k<left.len;k=k+1){
+    let best=mut.0;
+    let found=mut.false;
+    lp(let j=0;j<left.len;j=j+1){
+      let v=left.get(j);
+      if(!hasint(out;v) && (!found || v<best)){
+        best=v;
+        found=true
+      }el{}
+    };
+    out=out.push(best)
+  };
+  <out
+};
+
+(* The 0-based indexes of the transactions dated in the year starting startyear. *)
+f=indexesin(txs:@$transaction;startyear:i64):@i64{
+  let out=mut.@();
+  lp(let i=0;i<txs.len;i=i+1){
+    if(fystartyear(txs.get(i).date)==startyear){out=out.push(i)}el{}
+  };
+  <out
+};
+
+(* ── Category assignments ────────────────────────────────────────────────────────── *)
+
+f=hasstr(xs:@str;v:str):bool{
+  lp(let i=0;i<xs.len;i=i+1){
+    if(str.eq(xs.get(i);v)){<true}el{}
+  };
+  <false
+};
+
+f=hascategory(xs:@str;name:str):bool{
+  lp(let i=0;i<xs.len;i=i+1){
+    if(fc.samecategory(xs.get(i);name)){<true}el{}
+  };
+  <false
+};
+
+(* Whether an assignment keeps the contract's shape: rule names its rule, user names none, none
+   carries neither category nor rule. *)
+f=wellformed(a:$categoryassignment):bool{
+  if(str.eq(a.how;"rule")){<a.ruleid.len>0 && a.category.len>0}el{};
+  if(str.eq(a.how;"user")){<a.ruleid.len==0 && a.category.len>0}el{};
+  if(str.eq(a.how;"none")){<a.ruleid.len==0 && a.category.len==0}el{};
+  <false
+};
+
+(* The words for how an assignment set a category, for a method: never a statement value. *)
+f=howwords(a:$categoryassignment):str{
+  if(str.eq(a.how;"rule")){<"rule \(a.ruleid)"}el{};
+  <"set by you"
+};
+
+(* Read every assignment naming transaction ix. Assignments that agree on a category are one
+   (a rule and the user agreeing is not a conflict; the user's words win in the method). Two
+   different categories, or a malformed assignment, is a conflict: the transaction then counts
+   in no total, and every category it was given is in touched so those lines can say so. *)
+f=categoryof(assigns:@$categoryassignment;ix:i64):$txcategory{
+  let cat=mut."";
+  let how=mut."";
+  let bad=mut.false;
+  let touched=mut.@();
+  lp(let i=0;i<assigns.len;i=i+1){
+    let a:$categoryassignment=assigns.get(i);
+    if(a.txindex==ix){
+      if(a.category.len>0 && !hascategory(touched;a.category)){touched=touched.push(a.category)}el{};
+      if(!wellformed(a)){bad=true}el{
+        if(a.category.len>0){
+          if(cat.len==0){
+            cat=a.category;
+            how=howwords(a)
+          }el{
+            if(!fc.samecategory(cat;a.category)){bad=true}el{
+              if(str.eq(a.how;"user")){how="set by you"}el{}
+            }
+          }
+        }el{}
+      }
+    }el{}
+  };
+  if(bad){<$txcategory{category:"";how:"";conflict:true;touched:touched}}el{};
+  <$txcategory{category:cat;how:how;conflict:false;touched:touched}
+};
+
+f=strays(assigns:@$categoryassignment;n:i64):i64{
+  let k=mut.0;
+  lp(let i=0;i<assigns.len;i=i+1){
+    let ix=assigns.get(i).txindex;
+    if(ix<0 || ix>=n){k=k+1}el{}
+  };
+  <k
+};
+
+(* Candidate names as the user gave them, each once, with "" (uncategorised) left out: an
+   uncategorised transaction is never a candidate. *)
+f=cleancandidates(cands:@str):@str{
+  let out=mut.@();
+  lp(let i=0;i<cands.len;i=i+1){
+    let c=cands.get(i);
+    if(c.len>0 && !hascategory(out;c)){out=out.push(c)}el{}
+  };
+  <out
+};
+
+(* ── The worksheet ───────────────────────────────────────────────────────────────── *)
+
+f=rowlist(rows:@i64;hows:@str):str{
+  let parts=mut.@();
+  lp(let i=0;i<rows.len;i=i+1){
+    let n=rows.get(i);
+    if(hows.len==rows.len){parts=parts.push("#\(n) (\(hows.get(i)))")}el{parts=parts.push("#\(n)")}
+  };
+  <str.join(", ";parts)
+};
+
+(* Whether a transaction rests on extraction MK21.5 would flag (the same test, path and
+   confidence, that moke.finance.confidence applies) and the user has not reviewed it. *)
+f=lowconfidence(tx:$transaction;reviews:@$review):bool{
+  <cf.reasonfor(tx.path;tx.confidence;true).len>0 && !cf.reviewcleared(tx;reviews)
+};
+
+f=line(txs:@$transaction;cats:@$txcategory;reviews:@$review;yr:$financialyear;cat:str):$taxline{
+  let dr=mut.@();
+  let hw=mut.@();
+  let cr=mut.@();
+  let doubt=mut.@();
+  let lowrows=mut.0;
+  let clashrows=mut.0;
+  let out=mut.0;
+  let inn=mut.0;
+  lp(let i=0;i<txs.len;i=i+1){
+    let tx:$transaction=txs.get(i);
+    let tc:$txcategory=cats.get(i);
+    if(fystartyear(tx.date)==yr.startyear){
+      if(tc.conflict && hascategory(tc.touched;cat)){
+        doubt=doubt.push(i);
+        clashrows=clashrows+1
+      }el{};
+      if(fc.samecategory(tc.category;cat)){
+        if(tx.amountcents<0){
+          dr=dr.push(i);
+          hw=hw.push(tc.how);
+          out=out+tx.amountcents
+        }el{};
+        if(tx.amountcents>0){
+          cr=cr.push(i);
+          inn=inn+tx.amountcents
+        }el{};
+        if(lowconfidence(tx;reviews)){
+          doubt=doubt.push(i);
+          lowrows=lowrows+1
+        }el{}
+      }el{}
+    }el{}
+  };
+  let drs:@i64=dr;
+  let hws:@str=hw;
+  let crs:@i64=cr;
+  let label="\(cat) outgoings, \(yr.label)";
+  let crlabel="\(cat) credits, \(yr.label)";
+  let doubtwhy=if(clashrows>0){"\(clashrows) transactions dated \(yr.span) have conflicting category assignments, one of them \(cat); choose one category for each before this can be totalled"}el{"\(lowrows) of the rows categorised \(cat) rest on low-confidence extraction that has not been reviewed; review them before this can be totalled"};
+  let og=if(clashrows>0 || lowrows>0){
+    fc.unresolvedfigure(label;doubtwhy)
+  }el{
+    if(drs.len==0){
+      fc.nodatafigure(label;"no debits dated \(yr.span) are categorised \(cat)")
+    }el{
+      fc.resolvedfigure(label;out;"sum of the \(drs.len) debits dated \(yr.span) categorised \(cat): rows \(rowlist(drs;hws))")
+    }
+  };
+  let none:@str=@();
+  let cg=if(clashrows>0 || lowrows>0){
+    fc.unresolvedfigure(crlabel;doubtwhy)
+  }el{
+    if(crs.len==0){
+      fc.nodatafigure(crlabel;"no credits dated \(yr.span) are categorised \(cat)")
+    }el{
+      fc.resolvedfigure(crlabel;inn;"sum of the \(crs.len) credits dated \(yr.span) categorised \(cat), kept apart from the outgoings: rows \(rowlist(crs;none))")
+    }
+  };
+  <$taxline{category:cat;outgoings:og;credits:cg;debitrows:drs;rowhow:hws;creditrows:crs;inquestion:doubt}
+};
+
+(* The worksheet for the year starting startyear. txs is the session's transaction list (after
+   MK21.6 deduplication, the active ones); assigns are category assignments by txindex into it;
+   candidates are the categories the user chose to review, in their order; reviews are MK21.5's,
+   one per import, and an empty list means nothing has been reviewed. *)
+f=worksheet(txs:@$transaction;assigns:@$categoryassignment;candidates:@str;reviews:@$review;startyear:i64):$taxworksheet{
+  let yr=yearof(startyear);
+  let cats=mut.@();
+  let inyear=mut.0;
+  let outside=mut.0;
+  let undated=mut.0;
+  let uncat=mut.0;
+  let clash=mut.0;
+  lp(let i=0;i<txs.len;i=i+1){
+    let tc:$txcategory=categoryof(assigns;i);
+    cats=cats.push(tc);
+    let y=fystartyear(txs.get(i).date);
+    if(y<0){undated=undated+1}el{
+      if(y==startyear){
+        inyear=inyear+1;
+        if(tc.conflict){clash=clash+1}el{
+          if(tc.category.len==0){uncat=uncat+1}el{}
+        }
+      }el{outside=outside+1}
+    }
+  };
+  let cs:@$txcategory=cats;
+  let cands=cleancandidates(candidates);
+  let lines=mut.@();
+  let sum=mut.0;
+  let open=mut.0;
+  let resolved=mut.0;
+  lp(let k=0;k<cands.len;k=k+1){
+    let ln:$taxline=line(txs;cs;reviews;yr;cands.get(k));
+    lines=lines.push(ln);
+    if(str.eq(ln.outgoings.state;"unresolved")){open=open+1}el{};
+    if(str.eq(ln.outgoings.state;"resolved")){
+      resolved=resolved+1;
+      sum=sum+ln.outgoings.cents
+    }el{}
+  };
+  let totlabel="candidate categories' outgoings, \(yr.label)";
+  let total=if(open>0){
+    fc.unresolvedfigure(totlabel;"\(open) of the \(cands.len) candidate categories could not be totalled, so neither can their sum")
+  }el{
+    if(resolved==0){
+      fc.nodatafigure(totlabel;"none of the \(cands.len) candidate categories has a debit dated \(yr.span)")
+    }el{
+      fc.resolvedfigure(totlabel;sum;"sum of the outgoings of the \(resolved) candidate categories with data, each shown with its rows above")
+    }
+  };
+  <$taxworksheet{year:yr;candidates:cands;lines:lines;total:total;inyear:inyear;outsideyear:outside;undated:undated;uncategorised:uncat;conflicted:clash;strayassignments:strays(assigns;txs.len)}
+};
+
+(* ── Rendering ───────────────────────────────────────────────────────────────────── *)
+
+(* Cents as a dollar magnitude with thousands commas: -123456 is "$1,234.56". The sign is
+   carried by the words around it (outgoings, credits), not by the number. *)
+f=dollars(cents:i64):str{
+  let c=if(cents<0){0-cents}el{cents};
+  let whole=c/100;
+  let frac=pad2(c%100);
+  let digs=str.fromint(whole);
+  let n=str.len(digs) as i64;
+  let parts=mut.@();
+  let first=n%3;
+  if(first>0){parts=parts.push(cut(digs;0;first))}el{};
+  lp(let i=first;i<n;i=i+3){parts=parts.push(cut(digs;i;i+3))};
+  <"$\(str.join(",";parts)).\(frac)"
+};
+
+(* One figure as the worksheet shows it: a value only when resolved. *)
+f=showfigure(fg:$financefigure):str{
+  if(str.eq(fg.state;"resolved")){<"\(dollars(fg.cents)) (computed on this device)"}el{};
+  if(str.eq(fg.state;"no-data")){<"no data"}el{};
+  <"unresolved, no figure shown"
+};
+
+(* The estimate label at the head of every worksheet. It says what the worksheet is and is not
+   without making any statement about how an amount is treated. *)
+f=disclaimer():str{
+  <"ESTIMATE ONLY, for you or your accountant to check. The categories below are the ones you chose to review; listing a category here records your choice and says nothing about how any of these amounts is treated for tax. Nothing here has been checked against your circumstances, and every figure was computed on this device from your imported transactions: none came from a model."
+};
+
+(* The substantiation prompt, put as a question to the user about the rows they can see. *)
+f=receiptprompt(n:i64):str{
+  <"Do you have a receipt, invoice or other record for each of these \(n) rows, showing what it was for? Ask your accountant which records they will want to see."
+};
+
+f=renderline(ln:$taxline):str{
+  let parts=mut.@();
+  parts=parts.push("Category: \(ln.category)");
+  parts=parts.push("  Outgoings: \(showfigure(ln.outgoings))");
+  parts=parts.push("  Working: \(ln.outgoings.method)");
+  if(str.eq(ln.credits.state;"resolved")){
+    parts=parts.push("  Credits in this category, not taken off the outgoings: \(showfigure(ln.credits))");
+    parts=parts.push("  Working: \(ln.credits.method)")
+  }el{};
+  if(str.eq(ln.outgoings.state;"resolved")){
+    parts=parts.push("  Records: \(receiptprompt(ln.debitrows.len))")
+  }el{};
+  <str.join("\n";parts)
+};
+
+(* The worksheet as text for the user. Rows appear by index only. *)
+f=render(ws:$taxworksheet):str{
+  let yr:$financialyear=ws.year;
+  let parts=mut.@();
+  parts=parts.push("Candidate categories worksheet, \(yr.label) (\(yr.span))");
+  parts=parts.push(disclaimer());
+  parts=parts.push("Rows are numbered by their place in your imported transactions, starting at #0.");
+  parts=parts.push("");
+  if(ws.lines.len==0){parts=parts.push("You have not chosen any categories to review.")}el{};
+  lp(let i=0;i<ws.lines.len;i=i+1){
+    parts=parts.push(renderline(ws.lines.get(i)));
+    parts=parts.push("")
+  };
+  parts=parts.push("Total of the candidate categories' outgoings: \(showfigure(ws.total))");
+  parts=parts.push("  Working: \(ws.total.method)");
+  parts=parts.push("Transactions dated in \(yr.label): \(ws.inyear). Dated in other years and left out: \(ws.outsideyear). Without a readable date: \(ws.undated).");
+  parts=parts.push("Transactions in \(yr.label) with no category, in no total: \(ws.uncategorised). With conflicting categories, in no total: \(ws.conflicted).");
+  if(ws.strayassignments>0){parts=parts.push("Category assignments that point at no transaction, ignored: \(ws.strayassignments).")}el{};
+  <str.join("\n";parts)
+};
+
+(* ── The model's role: a general description of a category, nothing more ───────────── *)
+
+(* Phrases that would state or imply that an expense is deductible, or that look like a
+   lodgement. Neither the worksheet nor a model's description may contain any of them. *)
+f=assertionphrases():@str{
+  <@("is deductible";"are deductible";"tax deductible";"tax-deductible";"fully deductible";"you can claim";"you may claim";"you could claim";"can be claimed";"claimable";"lodge";"lodgment";"tax return";"tax refund";"write off";"write-off")
+};
+
+f=assertsdeductibility(text:str):bool{
+  let low=str.lower(text);
+  let ps=assertionphrases();
+  lp(let i=0;i<ps.len;i=i+1){
+    if(str.contains(low;ps.get(i))){<true}el{}
+  };
+  <false
+};
+
+(* The whole request a model may be sent to describe a category: the category name inside
+   fixed text, nothing else. Only the ten default category names are allowed, matched exactly;
+   any other name (one the user typed, which may name a person, a business or an account) gives
+   "", meaning do not send. *)
+f=explainpayload(category:str):str{
+  if(!hasstr(fc.defaultcategories();category)){<""}el{};
+  <"In two or three plain sentences, describe what kinds of everyday spending a household budget usually groups under the category \"\(category)\". Speak generally. Do not discuss tax treatment."
+};
+
+(* Whether a model's description may be shown: non-empty, short, and free of any assertion
+   phrase. A reply that fails is dropped, not edited. *)
+f=explanationok(text:str):bool{
+  let n=str.len(str.trim(text)) as i64;
+  <n>0 && n<=1200 && !assertsdeductibility(text)
+};

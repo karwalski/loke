@@ -1,18 +1,32 @@
-// Copyright 2026 loke contributors
-// SPDX-License-Identifier: Apache-2.0
+(* Copyright 2026 loke contributors
+   SPDX-License-Identifier: Apache-2.0 *)
 
 m=core.memory.search;
 
 
 
-i=t:shared.types;
-i=memtypes:core.memory.types;
 i=db:std.db;
 i=str:std.str;
 i=log:shared.log;
-i=json:std.json;
+i=u8:shared.utf8;
+i=t:shared.types;
+i=memtypes:core.memory.types;
+
+(* A query's rows and whether it ran; see readrows (MK6.8). *)
+t=$rowsread{
+  rows:@$dbrow;
+  ok:bool
+};
 
 
+
+(* Declared i64!$lokeerr, not void!$lokeerr, and returns $ok(0).
+
+   toke lowers a `void!$err` success type to LLVM `void`, so any call site that binds
+   the result — a match arm, for instance — emits `alloca void` and clang rejects the
+   module with "void type only allowed for function results". Filed as T-5 in
+   docs/upstream/toke-issues.md, same family as T-1 ($ok(<bool>)): only an i64-width
+   success type survives the `!$err` lowering today. *)
 f=stopwords():@str{
   <@(
     "the";"a";"an";"and";"or";"but";"in";"on";"at";"to";"for";"of";"with";"by";
@@ -26,8 +40,8 @@ f=stopwords():@str{
 f=isstopword(word:str):bool{
   let stops=stopwords();
   let found=mut.false;
-  lp(let i=0;i<str.arraylen(stops);i=i+1){ let sw=str.arrayget(stops;i);
-    if(str.eq(sw;word)){
+  lp(let i=0;i<str.arraylen(stops);i=i+1){ 
+    if(str.eq(stops.get(i);word)){
       found=true
     }
   };
@@ -38,9 +52,9 @@ f=isstopword(word:str):bool{
 f=extractkeywords(text:str):@str{
   let words=str.split(str.tolower(text);" ");
   let keywords=mut.@();
-  lp(let i=0;i<str.arraylen(words);i=i+1){ let w=str.arrayget(words;i);
+  lp(let i=0;i<str.arraylen(words);i=i+1){ let w=words.get(i);
     let longenough=str.len(w) > 3;
-    let notstop=!$isstopword(w);
+    let notstop=!isstopword(w);
     if(longenough && notstop){ keywords=keywords.append(w) }el{}
   };
   <keywords
@@ -48,135 +62,156 @@ f=extractkeywords(text:str):@str{
 
 
 
-f=indexdrawer(palace:i64;drawer:i64):void!$lokeerr{
-  let keywords=extractkeywords(drawer.content);
-  lp(let i=0;i<str.arraylen(keywords);i=i+1){ let kw=str.arrayget(keywords;i);
-    mt db.execparams(
-      palace.conn;
-      "INSERT OR REPLACE INTO memory_index (drawer_id, keyword, weight) VALUES (?, ?, 1.0)";
-      @(drawer.id;kw)
-    ) {
-      $ok:v void;
-      $err:e log.warn(str.concat("failed to index keyword: ";kw);"search";"system")
-    }
+(* MK6.6. search reads memory_index and nothing wrote it, so a memory stored through any path
+   could never be found by memory.search, memory.facts or a context's L2 and L3 layers. The
+   old `indexdrawer` was never called; it read `.content` and `.id` off an i64 and returned
+   from inside its loop after the first keyword. storage.storedrawertx now calls this inside
+   the drawer's transaction, so a drawer and its keywords are written together. The keyword
+   itself is not logged: it is a word of the memory's content. *)
+f=indexkeywords(drawerid:str;content:str):bool{
+  let keywords=extractkeywords(content);
+  let ok=mut.true;
+  lp(let i=0;i<keywords.len;i=i+1){
+    let kw:str=keywords.get(i);
+    let wrote=mt db.exec("INSERT OR REPLACE INTO memory_index (drawer_id, keyword, weight) VALUES (?, ?, 1.0)";@(drawerid;kw)) {
+      $ok:v true;
+      $err:e false
+    };
+    if(!wrote){ ok=false }el{}
   };
-  <$ok(void)
+  if(!ok){ log.warn("memory index: a keyword insert failed";"search";"system") }el{};
+  <ok
 };
 
 
-f=searchbuildsingleresult(rows:i64;entry:i64;results:i64):void{
+f=firstn(scores:@$searchscore;n:i64):@$searchscore{
+  let out=mut.@();
+  lp(let i=0;i<scores.len;i=i+1){
+    if(i<n){
+      out=out.push(scores.get(i))
+    }el{}
+  };
+  <out
+};
+
+(* Returns the extended list, the same way searchaccumulatescores does. It used to
+   take `results` as an i64, append with `let results=results.append(result)` — a new
+   branch-local binding — and return void, so every search returned no results at
+   all however many drawers matched. *)
+f=searchbuildsingleresult(rows:@$dbrow;entry:$searchscore;results:@$searchresult):@$searchresult{
   if(rows.len > 0){
     let row=rows.get(0);
-    let content=json.str(row;"content");
-    let excerpt=mut.content;
-    if(str.len(content) > 200){
-      excerpt=str.slice(content;0;200)
-    }el{};
-    let result=$searchresult{
-      drawerid:json.str(row;"id");
-      location:$drawerlocation{
-        wing:json.str(row;"wing");
-        hall:json.str(row;"hall");
-        room:json.str(row;"room")
+    <results.push($searchresult{
+      drawerid:db.rowstr(row;"id");
+      location:$palacelocation{
+        wing:db.rowstr(row;"wing");
+        hall:db.rowstr(row;"hall");
+        room:db.rowstr(row;"room")
       };
-      contentexcerpt:excerpt;
+      (* At most 200 BYTES, never inside a UTF-8 character (F10.49). *)
+      contentexcerpt:u8.prefix(db.rowstr(row;"content");200);
       relevancescore:entry.score;
-      createdat:json.str(row;"created_at")
-    };
-    let results=results.append(result)
+      createdat:db.rowstr(row;"created_at")
+    })
+  }el{
+    <results
   }
 };
-
-f=searchaccumulatescores(rows:i64;scored:i64):void{
-  lp(let ri=0;ri<str.arraylen(rows);ri=ri+1){ let row=str.arrayget(rows;ri);
-    let did=json.str(row;"drawer_id");
-    let scr=json.getfloat(row;"score");
+f=searchaccumulatescores(rows:@$dbrow;scored:@$searchscore):@$searchscore{
+  (* Returns the updated list. The old body tried to mutate the caller's array and to
+     mutate an element in place — entry.score==entry.score+scr and a bare
+     scored.append(...) — neither of which does anything in a value-semantics language.
+     So multi-keyword relevance never accumulated. LS1.1a. *)
+  let out=mut.scored;
+  lp(let ri=0;ri<rows.len;ri=ri+1){
+    let row=rows.get(ri);
+    let did=db.rowstr(row;"drawer_id");
+    let scr=db.rowi64(row;"score") as f64;
+    let merged=mut.@($searchscore);
     let found=mut.false;
-    lp(let ei=0;ei<str.arraylen(scored);ei=ei+1){ let entry=str.arrayget(scored;ei);
+    lp(let ei=0;ei<out.len;ei=ei+1){
+      let entry=out.get(ei);
       if(str.eq(entry.drawerid;did)){
-        entry.score=entry.score + scr;
-        found=true
+        found=true;
+        merged=merged.push($searchscore{drawerid:entry.drawerid;score:entry.score+scr})
+      }el{
+        merged=merged.push(entry)
       }
     };
-    if(!$found){
-      scored.append($searchscore{drawerid:did;score:scr})
+    if(found){
+      out=merged
+    }el{
+      out=out.push($searchscore{drawerid:did;score:scr})
     }
+  };
+  <out
+};
+
+(* ── MK6.8: a failed search is reported, not read as "nothing found" ───────────────
+   search and searchinwing returned `@($searchresult)!$lokeerr`, and every caller matched it,
+   which takes the first arm whatever the value is (T-18): the `$err` arms in the MCP server
+   and in context's L2 and L3 could never run. They were never given anything to run on
+   either: every `db.many` here mapped its own failure to "no rows", so a search against a
+   palace whose tables could not be read answered `$ok` with an empty list, the same answer
+   as a query that matched nothing.
+
+   So a query that fails now fails the search. The answer is a `$searchfound` whose `failure`
+   names what failed, with no results, and `succeeded` is the predicate a caller branches on.
+   `palace` is unused, as it always was (std.db has one connection); it stays so that the
+   callers need not change what they pass. *)
+f=readrows(sql:str;params:@str):$rowsread{
+  <mt db.many(sql;params) {
+    $ok:rows $rowsread{rows:rows;ok:true};
+    $err:e $rowsread{rows:@();ok:false}
   }
 };
 
-f=search(palace:i64;query:str;limit:u32):@($searchresult)!$lokeerr{
-  let keywords=extractkeywords(query);
-  if(keywords.len = 0){
-    <$ok(@())
-  }el{
-    
-    let scored=@();
-    lp(let ki=0;ki<str.arraylen(keywords);ki=ki+1){ let kw=str.arrayget(keywords;ki);
-      let likekw=str.concat(kw;"%");
-      mt db.queryparams(
-        palace.conn;
-        "SELECT drawer_id, SUM(weight) as score FROM memory_index WHERE keyword LIKE ? GROUP BY drawer_id";
-        @($likekw)
-      ) {
-        $ok:rows searchaccumulatescores(rows;scored);
-        $err:v void
-      }
-    };
-
-
-    let sorted=scored;
-    let limits=str.fromint(limit);
-    let top=sorted.take(limit);
-
-
-    let results=@();
-    lp(let ti=0;ti<str.arraylen(top);ti=ti+1){ let entry=str.arrayget(top;ti);
-      mt db.queryparams(
-        palace.conn;
-        "SELECT id,wing,hall,room,content,created_at FROM memory_drawers WHERE id=?";
-        @(entry.drawerid)
-      ) {
-        $ok:rows searchbuildsingleresult(rows;entry;results);
-        $err:v void
-      }
-    };
-    <$ok(results)
-  }
+f=succeeded(r:$searchfound):bool{
+  <str.len(r.failure)==0
 };
 
+f=searchfailed(what:str):$searchfound{
+  log.warn("memory search failed: \(what)";"search";"system");
+  <$searchfound{results:@();failure:what}
+};
 
-f=searchinwing(palace:i64;query:str;wing:str;limit:u32):@($searchresult)!$lokeerr{
+(* An empty `wing` searches every wing. *)
+f=runsearch(query:str;wing:str;limit:u32):$searchfound{
   let keywords=extractkeywords(query);
-  if(keywords.len = 0){
-    <$ok(@())
-  }el{
-    let scored=@();
-    lp(let ki=0;ki<str.arraylen(keywords);ki=ki+1){ let kw=str.arrayget(keywords;ki);
-      let likekw=str.concat(kw;"%");
-      mt db.queryparams(
-        palace.conn;
-        "SELECT mi.drawer_id, SUM(mi.weight) as score FROM memory_index mi JOIN memory_drawers md ON mi.drawer_id=md.id WHERE mi.keyword LIKE ? AND md.wing=? GROUP BY mi.drawer_id";
-        @(likekw;wing)
-      ) {
-        $ok:rows searchaccumulatescores(rows;scored);
-        $err:v void
-      }
+  if(keywords.len == 0){ <$searchfound{results:@();failure:""} }el{};
+  let scored=mut.@($searchscore);
+  lp(let ki=0;ki<keywords.len;ki=ki+1){
+    let likekw=str.concat(keywords.get(ki);"%");
+    let q=mut.$rowsread{rows:@();ok:false};
+    if(str.len(wing)==0){
+      q=readrows("SELECT drawer_id, SUM(weight) as score FROM memory_index WHERE keyword LIKE ? GROUP BY drawer_id";@(likekw))
+    }el{
+      q=readrows("SELECT mi.drawer_id, SUM(mi.weight) as score FROM memory_index mi JOIN memory_drawers md ON mi.drawer_id=md.id WHERE mi.keyword LIKE ? AND md.wing=? GROUP BY mi.drawer_id";@(likekw;wing))
     };
+    if(!q.ok){ <searchfailed("the keyword index could not be read") }el{};
+    scored=searchaccumulatescores(q.rows;scored)
+  };
 
-    let sorted=scored;
-    let top=sorted.take(limit);
+  (* `.take(n)` is not a toke array method — it emitted a call to an undefined
+     `_take` and the only error was "Undefined symbols" at link time (T-7).
+     firstn clamps to the array length, so a limit above it is safe. *)
+  let top=firstn(scored;limit as i64);
 
-    let results=@();
-    lp(let ti=0;ti<str.arraylen(top);ti=ti+1){ let entry=str.arrayget(top;ti);
-      mt db.queryparams(
-        palace.conn;
-        "SELECT id,wing,hall,room,content,created_at FROM memory_drawers WHERE id=?";
-        @(entry.drawerid)
-      ) {
-        $ok:rows searchbuildsingleresult(rows;entry;results);
-        $err:v void
-      }
-    };
-    <$ok(results)
-  }
+  let results=mut.@();
+  lp(let ti=0;ti<top.len;ti=ti+1){
+    let entry:$searchscore=top.get(ti);
+    let d=readrows("SELECT id,wing,hall,room,content,created_at FROM memory_drawers WHERE id=?";@(entry.drawerid));
+    if(!d.ok){ <searchfailed("a matched drawer could not be read") }el{};
+    results=searchbuildsingleresult(d.rows;entry;results)
+  };
+  <$searchfound{results:results;failure:""}
+};
+
+f=search(palace:i64;query:str;limit:u32):$searchfound{
+  <runsearch(query;"";limit)
+};
+
+f=searchinwing(palace:i64;query:str;wing:str;limit:u32):$searchfound{
+  if(str.len(wing)==0){ <searchfailed("searchinwing was given no wing") }el{};
+  <runsearch(query;wing;limit)
 };

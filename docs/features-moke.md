@@ -1,12 +1,14 @@
 # moke — Feature Document
 
-**Version:** 0.2.0
-**Generated:** 2026-05-20
+**Version:** 0.4.0 · **Revised:** 2026-12-24
 **License:** Apache 2.0
 
 moke is a data analysis demo application that exercises loke's privacy pipeline, governance controls, and LLM integration end-to-end. It serves as a reference implementation, integration test scaffold, and the primary demo for loke's capabilities.
 
-moke runs on port 11432 via `ooke-toke serve` and communicates with loke on port 11430 for LLM inference and privacy filtering.
+moke runs on port 11432 and sends its LLM requests to loke on port 11430.
+
+> **No figure shown in moke's UI is a published measurement.** The project publishes figures only from
+> [metrics-baseline.md](metrics-baseline.md). The mapping from claim to code to proof is [claims.md](claims.md).
 
 ---
 
@@ -19,12 +21,19 @@ moke runs on port 11432 via `ooke-toke serve` and communicates with loke on port
 | **Pipeline transparency** | Collapsible pipeline console logs each stage (anonymise, routing, compute, restore) with timestamps. |
 | **Kill switch** | Governance page has an engage/release toggle. When active, a pulsing red banner blocks all LLM traffic. |
 | **Feedback system** | Thumbs up/down buttons on every LLM response. Feedback stored locally, exportable via settings. Feedback score shown on governance dashboard. |
-| **Cost tracking** | Session stats show token counts (in/out), cost estimate, and savings vs cloud. Governance dashboard shows cumulative cost and local/cloud ratio. |
+| **Cost tracking** | Session stats show the token counts (in/out) and cost loke reports with each reply. The governance savings view shows the bytes loke's optimiser measured per request and the local/cloud ratio; token and cost savings read "not measured". |
 | **Model routing** | Settings page configures Anthropic/OpenAI keys. Pipeline auto-routes: if API key present, uses Claude; otherwise falls back to Ollama (local). |
-| **Governance dashboard** | Full risk breakdown (low/medium/high), request log with risk badges, compliance report generation, regulatory presets. |
-| **Memory palace** | Hierarchical wing/hall/room/drawer navigation with semantic search, AAAK compression, and persistent storage. |
+| **Governance dashboard** | Full risk breakdown (low/medium/high), request log with risk badges, compliance report generation, and the regulatory presets listed from loke's preset registry with each rule's status (not enforced on the request path). |
+| **Memory palace** | Hierarchical wing/hall/room/drawer navigation with keyword search, AAAK compression, and persistent storage. |
 | **MCP tools** | Tool browser, broker status, memory operations — invoke MCP tools with JSON args and see results. |
 | **Data type detection** | 26-detector cascade identifies PII, dates, currency, percentages, IDs, booleans, geo coordinates, URLs, and more. |
+
+**Limits.**
+
+- The governance page's risk breakdown, request log, privacy score and downloaded reports cover the current
+  browser session and reset on reload. `loke report generate` reports over the persisted audit trail.
+- Token and cost savings read "not measured". The token counts and cost shown are the ones loke reports.
+- If no detection layer completes, loke answers 503 and nothing is sent.
 
 ---
 
@@ -73,30 +82,39 @@ Landing page with categorised dataset cards. One-click loading into the analysis
 
 **Dataset Categories:**
 
-**Government & Public Sector (3 datasets):**
+Synthetic datasets contain fabricated names and identifiers and are not government data. This table is taken from
+`packages/moke/static/data/manifest.json`, which also holds unlisted variants.
 
-| Dataset | Rows | Columns | Sensitivity | Patterns |
-|---------|------|---------|-------------|----------|
-| Medicare Benefits Schedule | 500 | 28 | CONFIDENTIAL | Seasonal flu spike (July), bulk billing rate by state, gap amounts by specialty, follow-up flags |
-| Sydney Water Quality | 200 | 25 | PUBLIC | Seasonal temperature variation, 3 sensors with deteriorating pH, 2 turbidity alerts, weather correlation |
-| ABS Employment Statistics | 30 | 22 | PUBLIC | National employment data |
+**Public sector (7):**
 
-**IT Operations (8 datasets):**
+| Dataset | Kind | Rows | Columns | Sensitivity |
+|---|---|---|---|---|
+| ABS Employment | synthetic | 30 | 22 | PUBLIC |
+| Medicare Benefits Schedule | synthetic | 500 | 28 | CONFIDENTIAL |
+| Opal Card Journeys | synthetic | 30 | 24 | INTERNAL |
+| Property Transactions | synthetic | 30 | 25 | CONFIDENTIAL |
+| NSW Public Schools | synthetic | 30 | 22 | INTERNAL |
+| Sydney Water Quality | synthetic | 200 | 25 | INTERNAL |
+| Australian Road Deaths Database — Fatalities | real | 4,000 | 11 | PUBLIC |
 
-| Dataset | Rows | Columns | Sensitivity | Patterns |
-|---------|------|---------|-------------|----------|
-| IT Server Hardware | 200 | 34 | CONFIDENTIAL | 12 overloaded (>90% CPU), 8 expired warranties, 5 unpatched, 3 untested DR servers across SYD-1/SYD-2/MEL-1/BNE-1 |
-| IT Performance Metrics | 10,000 | 12 | INTERNAL | Daily CPU spikes 09:00-10:00, memory leak on 3 servers, disk latency degradation, correlated network/error spikes. Generated via seeded PRNG. |
-| IT Incidents & Alerts | 500 | 14 | CONFIDENTIAL | Recurring P1 on 2 servers (same root cause), P2 cluster during maintenance windows, >15% SLA breach rate for network category |
-| IT Change Management | 300 | 11 | INTERNAL | Emergency changes correlate with P1 incidents, Friday deployments have 3x rollback rate |
-| IT Application Performance | 2,000 | 13 | INTERNAL | Version 2.3.1 latency regression, one endpoint with 5x error rate, apdex drops during peak hours |
-| IT Asset & Cost | 48 | 14 | CONFIDENTIAL | 20% of servers consume 60% of costs, 5 servers past depreciation still running |
+**IT Operations (8):**
 
-**Customer Intelligence (1 dataset):**
+| Dataset | Kind | Rows | Columns | Sensitivity |
+|---|---|---|---|---|
+| IT Server Performance Metrics (Banksia Digital) | synthetic | 10,000 | 12 | CONFIDENTIAL |
+| IT Server Hardware (Banksia Digital) | synthetic | 200 | 34 | CONFIDENTIAL |
+| IT Application Performance (Banksia Digital) | synthetic | 2,000 | 13 | CONFIDENTIAL |
+| IT Asset & Cost (Banksia Digital) | synthetic | 48 | 14 | CONFIDENTIAL |
+| IT Change Management (Banksia Digital) | synthetic | 300 | 11 | CONFIDENTIAL |
+| IT Incidents & Alerts (Banksia Digital) | synthetic | 500 | 14 | CONFIDENTIAL |
+| Wattle & Co Web Platform | synthetic | 50 | 12 | CONFIDENTIAL |
+| Wattle & Co Users | synthetic | 50 | 10 | CONFIDENTIAL |
 
-| Dataset | Rows | Columns | Sensitivity | Patterns |
-|---------|------|---------|-------------|----------|
-| Customer Intelligence | 1,000 | 26 | CONFIDENTIAL | 5 segments: Growth (400), At-risk (200), Dormant (180), Whales (20, LTV $15K-58K), Regular (170), Anomalies (30, disposable emails) |
+**Customer Intelligence (1):**
+
+| Dataset | Kind | Rows | Columns | Sensitivity |
+|---|---|---|---|---|
+| Customer Behaviour Analysis | synthetic | 1,000 | 26 | CONFIDENTIAL |
 
 **Cross-Dataset Relationships:**
 Foreign key registry linking server_id across Hardware ↔ Metrics ↔ Incidents ↔ Changes ↔ Assets. Natural language query suggestions for cross-dataset analysis (e.g., "Show incidents for servers with >90% CPU utilisation").
@@ -127,7 +145,7 @@ Each detector returns `{type, subtype, confidence, stats}`.
 
 **Schema Panel (Left):**
 - Column cards showing detected type with icon and colour
-- Type-specific summary stats: date range for dates, sum/mean for currency, true/false ratio for booleans, unique count for categoricals, min/max for numerics, PII lock icon for sensitive fields
+- Type-specific summary stats: date range for dates, sum/mean for currency, true/false ratio for booleans, unique count for categoricals, min/max for numerics; PII lock (MK20.3b, `static/js/moke-pii-lock.js`): every column the dataset declares as personal information, plus columns a heuristic suspects (explicit identifier headers, person identifiers such as `patient_id`, person names judged from the values, emails, formatted phone numbers). Dates and bare numeric ids are not read as phone numbers. The lock is advisory; loke's privacy filter still checks every prompt
 - Column type override (click to change)
 - Sensitivity badge
 
@@ -152,12 +170,16 @@ Each detector returns `{type, subtype, confidence, stats}`.
 **Session Stats:**
 - Requests count
 - Tokens in/out
-- Cost estimate
+- Cost, as loke reports it per reply
 - Local vs cloud ratio
-- Estimated savings vs cloud-only
+- Saved vs cloud: "not measured"
+
+The savings view shows only the bytes loke's optimiser measured (**VM1.7**, **CB1.5**).
 
 **Privacy Review (Pre-Send):**
-Before sending to the LLM, shows the privacy confirmation modal (see Confirm section below). Users see exactly what data leaves and what stays local.
+Before sending to the LLM, shows the privacy confirmation modal (see Confirm section below). Users see what the request will contain.
+
+The modal shows what the pipeline reported. When no detection layer completes, loke refuses the request.
 
 ---
 
@@ -195,7 +217,11 @@ Colour-coded header: RESTRICTED (red), CONFIDENTIAL (red), INTERNAL (amber), PUB
 Three-phase pipeline combining LLM design with local computation.
 
 **Phase 1 — LLM Design:**
-User question + dataset schema sent to loke's pipeline endpoint. LLM returns Dashboard DDL (Domain Definition Language) describing card layout, chart types, metrics, queries.
+The user's question is sent to loke's pipeline endpoint. The LLM returns Dashboard DDL (Domain
+Definition Language) describing card layout, chart types, metrics and queries.
+
+The prompt carries the no-custody schema profile, not rows. Each card shows whether its values were resolved
+from local data, unresolved, or have no data; values invented by the model are not rendered.
 
 **Phase 2 — Local Computation:**
 Client-side query execution — zero data egress. Supports: groupBy, bucketDates, metric calculations (sum, avg, min, max, count), filters on numeric/categorical columns.
@@ -270,8 +296,21 @@ Toggle to immediately block all external LLM traffic. Pulsing red banner when ac
 - Request count
 - Local vs cloud ratio (pie chart)
 
+**Regulatory Presets (RG1.9):**
+The preset selector, the selected preset's fields and rules, and a table of every preset are built
+from `GET /api/presets`, which moke derives at run time from loke's preset registry
+(`core.policy.presets.registry` through `core.policy.presets.catalog`). The page holds no preset of
+its own, so a preset added to the registry, such as `apra-cps-234` and `apra-cps-230`, is listed
+without a template change. Each rule shows the status its description declares: evaluable (loke's
+policy code can decide it), documentation only, UNIMPLEMENTED, or not classified. None is shown as
+enforced, because **presets are not enforced on the request path** (RG1.1), and the page says so.
+Saving a selection writes `governance.policy` to loke's settings, which nothing in loke reads.
+
 **Compliance Reporting:**
-Generate reports as inline, CSV, or JSON. Templates for: EU GDPR, AU Privacy Act, HIPAA, CCPA, UK GDPR, Singapore PDPA.
+Generate reports as inline, CSV, or JSON from four templates (general audit, privacy compliance, cost analysis, model usage), each labelled with the selected regulatory preset (EU GDPR, AU Privacy Act, HIPAA, CCPA, UK GDPR, Singapore PDPA).
+
+> **These reports cover the current session, and they are not compliance evidence.** The preset name only labels
+> the report. `loke report generate` reads the persisted ledger; this page does not call it.
 
 **External Integration Connectors (10 presets):**
 PagerDuty, Datadog, Grafana, Splunk, Elastic, Slack, Microsoft Teams, Opsgenie, ServiceNow, Custom webhook.
@@ -303,7 +342,7 @@ loke version, Ollama status, proxy health, connection test.
 **Input Methods:**
 1. **File upload** — drag-drop CSV/TSV with auto-delimiter detection
 2. **Paste** — raw data with header/delimiter detection
-3. **Built-in datasets** — 9 reference datasets with one-click load
+3. **Built-in datasets** — the datasets listed above, with one-click load
 
 **Type Inference:**
 Numeric, categorical (≤15 unique), datetime, text. PII detection by column name patterns and regex.
@@ -318,10 +357,29 @@ Sortable preview table, column type badges, pagination, column rename.
 **File:** `templates/connections.tkt`
 
 **Connection Form:**
-Name, URL, method (GET/POST/PUT/DELETE), auth type (None/API Key/Bearer/Basic/OAuth 2.0), headers (key-value table), query parameters, request body (JSON, POST/PUT only).
+Name, URL, method (GET/POST), auth type (None/API Key/Bearer/Basic/OAuth 2.0), headers (key-value table), query parameters, request body (POST only).
 
 **Test Connection:**
-One-click test with latency measurement. Response status badge, headers, body preview (first 500 chars).
+One-click test with latency measurement. Response status badge, content type, body preview (first 500 chars).
+
+**moke's proxy (`POST /api/proxy`, MK19.9):**
+The page cannot fetch a third-party API itself, so moke's server fetches it. That is a
+server-side request forgery risk on a machine also running loke, Ollama and a database, so
+the proxy refuses by default. It fetches only:
+- `https://` URLs on port 443, whose host is on the allowlist in `MOKE_PROXY_ALLOW`
+  (comma-separated host names, exact match, no wildcards). Unset, the allowlist is empty and
+  every request is refused with the reason.
+- names that are not local or internal (`localhost`, `*.local`, `*.internal`,
+  `metadata.google.internal`, single-label names) and never an IP literal, however encoded.
+- names whose every resolved address is public: loopback, private, link-local, CGNAT, cloud
+  metadata, unique-local and IPv4-mapped forms of them are refused. The fetch then connects to
+  the address that was checked, so a second DNS answer cannot redirect it.
+
+Redirects are reported, never followed. A response is capped at 4 MiB and 15 seconds, and must
+be text. The request must come from this machine's own pages (Host, Origin and a JSON body
+are checked). The fetch is made by the system `curl`, and names are resolved with `getent` or
+`dscacheutil`; without them the proxy refuses rather than fetching unchecked. The proxy sends
+only what is typed into the connection form; it is not a path to an LLM provider.
 
 **Save & Load:**
 Connections persisted to localStorage. Credentials stored server-side via loke (never in browser).
@@ -357,9 +415,9 @@ Hierarchical navigation: Wings (Work, Reference, Personal, Learning) → Halls �
 
 ### System Monitor
 
-**File:** `templates/sysmon.tkt`
+**File:** `pages/sysmon.tk` (JSON endpoint, no template)
 
-System health monitoring and diagnostics.
+`GET /sysmon` answers machine figures as JSON: CPU count and busy share, total, used and free RAM, and the Ollama and loke processes (null when not found). It is loke's own `/sysmon` when loke answers, otherwise moke's measurement through `core.monitoring.sysmon` with the loke entry null. No page renders it yet (BG1.2).
 
 ---
 
@@ -425,19 +483,18 @@ Governance review
     → governance.tkt (risk breakdown, request log, compliance reports)
 ```
 
-**Key principle:** All sensitive data processing happens client-side. External LLMs only receive anonymised data via loke's privacy filter. ML analysis runs entirely in the browser with zero data egress.
+**Key principle:** profiling, dashboard computation and ML run in the browser. Prompts go through loke, which
+replaces what its detection layers find before anything is forwarded; detection is not complete.
 
 ---
 
-## GA3 UX Enhancements — Completed
-
-The following UX improvements from the GA3 epic are now implemented across moke:
+## Interface features
 
 **Graduated Warning System (GA3.2):** Four-level warning display applied throughout moke — Info (non-interruptive, shown in pipeline view), Advisory (subtle indicator, dismissible), Warning (clear banner, requires acknowledgement), Block (cannot proceed without decision). Applied to PII detection, cost thresholds, sensitivity changes, and policy violations.
 
 **Simple/Advanced View Toggle (GA3.3):** The chat page now offers a "Simple View / Advanced View" toggle. Simple mode shows only chat bubbles and the send button. Advanced mode reveals the schema panel, pipeline console, session stats, and data preview. Defaults to Simple for new users.
 
-**Pre-Send Cost Estimation (GA3.4):** Before sending a prompt, moke displays the estimated token count and cost based on the selected model pricing (e.g., "This will cost ~$0.003 (245 tokens)"). Users see cost before confirming, preventing accidental overspend.
+**Pre-Send Size (GA3.4):** Before sending, moke shows the size of the question as typed. Token count and cost are not estimated; they are shown once loke reports them with the reply.
 
 **Cancel In-Flight Request (GA3.5):** A "Cancel" button is now visible during LLM processing, allowing users to abort requests that take too long.
 
